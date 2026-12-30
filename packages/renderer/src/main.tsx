@@ -1091,6 +1091,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       if (targetEl) {
         scrolledFocusedIdRef.current = focusedMessageId;
         targetEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        targetEl.focus({ preventScroll: true });
       }
     });
     return () => {

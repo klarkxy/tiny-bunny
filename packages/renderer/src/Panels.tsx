@@ -48,6 +48,14 @@ import {
   X,
 } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { AccessibleTabItem, FilterChipItem } from './AccessiblePrimitives';
+import {
+  AccessibleTabs,
+  FilterChipGroup,
+  getAccessibleTabId,
+  LiveStatusRegion,
+  useViewFocusRestore,
+} from './AccessiblePrimitives';
 import { CliAccountPanel } from './CliAccountPanel';
 import type { CliChatDrawerTab } from './CliChatPanels';
 import { CliExtensionsPanel } from './CliExtensionsPanel';
@@ -59,6 +67,28 @@ const BOARD_TABS: Record<BoardTab, string> = {
   library: '抽屉',
   miniapps: '小程序',
 };
+const BOARD_TAB_ITEMS: readonly AccessibleTabItem<BoardTab>[] = (
+  Object.keys(BOARD_TABS) as BoardTab[]
+).map((value) => ({
+  value,
+  label: BOARD_TABS[value],
+}));
+const BOARD_TABS_ID_PREFIX = 'board-tabs';
+const BOARD_TABPANEL_ID = 'board-tabpanel';
+
+function escapeCssAttrValue(value: string): string {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(value);
+  }
+  return value.replace(/["\\]/gu, '\\$&');
+}
+
+function formatHistoryExcerpt(text: string, maxLength = 24): string {
+  const normalized = text.replace(/\s+/gu, ' ').trim();
+  if (!normalized) return '该条记录';
+  if (normalized.length <= maxLength) return normalized;
+  return `${normalized.slice(0, maxLength)}…`;
+}
 
 const TASK_STATE_LABELS: Record<Task['state'], string> = {
   queued: '排队中',
@@ -275,6 +305,10 @@ export const Board = memo(function Board({
   >(null);
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null);
   const locateSeqRef = useRef(0);
+  const boardAsideRef = useRef<HTMLElement | null>(null);
+  const taskDetailHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const archivedHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const lastSelectedTaskIdRef = useRef<string | null>(null);
   const miniappsById = useMemo(() => {
     const map = new Map<string, MiniApp>();
     for (const app of board.miniapps) {
@@ -398,22 +432,6 @@ export const Board = memo(function Board({
   );
 
   const prevActiveProjectIdRef = useRef<string | undefined>(activeProjectId);
-  useEffect(() => {
-    if (prevActiveProjectIdRef.current === activeProjectId) return;
-    prevActiveProjectIdRef.current = activeProjectId;
-    locateSeqRef.current += 1;
-    setLocateState({ status: 'idle' });
-    setArchivedSegmentView(null);
-    const latest = latestHistoryFiltersRef.current;
-    if (latest.projectMode === 'current' && onQueryHistoryRef.current) {
-      dispatchHistorySearch(
-        latest.query,
-        latest.scope,
-        latest.artifactsOnly,
-        'current',
-      );
-    }
-  }, [activeProjectId, dispatchHistorySearch]);
 
   useEffect(() => {
     return () => {
@@ -446,6 +464,7 @@ export const Board = memo(function Board({
     setQuery(value);
     locateSeqRef.current += 1;
     setLocateState({ status: 'idle' });
+    skipArchivedRestore();
     setArchivedSegmentView(null);
     if (searchTimerRef.current !== undefined) {
       clearTimeout(searchTimerRef.current);
@@ -467,6 +486,7 @@ export const Board = memo(function Board({
     setHistoryScope(nextScope);
     locateSeqRef.current += 1;
     setLocateState({ status: 'idle' });
+    skipArchivedRestore();
     setArchivedSegmentView(null);
     if (searchTimerRef.current !== undefined) {
       clearTimeout(searchTimerRef.current);
@@ -484,6 +504,7 @@ export const Board = memo(function Board({
     setHistoryProjectMode(nextMode);
     locateSeqRef.current += 1;
     setLocateState({ status: 'idle' });
+    skipArchivedRestore();
     setArchivedSegmentView(null);
     if (searchTimerRef.current !== undefined) {
       clearTimeout(searchTimerRef.current);
@@ -497,6 +518,7 @@ export const Board = memo(function Board({
     setHistoryArtifactsOnly(next);
     locateSeqRef.current += 1;
     setLocateState({ status: 'idle' });
+    skipArchivedRestore();
     setArchivedSegmentView(null);
     if (searchTimerRef.current !== undefined) {
       clearTimeout(searchTimerRef.current);
@@ -631,6 +653,91 @@ export const Board = memo(function Board({
     tab === 'tasks' && selectedTaskId
       ? (board.tasks.find((t) => t.id === selectedTaskId) ?? null)
       : null;
+  if (selectedTask) {
+    lastSelectedTaskIdRef.current = selectedTask.id;
+  }
+
+  const {
+    captureTrigger: captureTaskTrigger,
+    skipNextRestore: skipTaskRestore,
+  } = useViewFocusRestore({
+    active: Boolean(selectedTask),
+    targetRef: taskDetailHeadingRef,
+    fallbackRef: boardAsideRef,
+    resolveTrigger: () => {
+      const taskId = lastSelectedTaskIdRef.current;
+      if (!taskId || !boardAsideRef.current) return null;
+      return boardAsideRef.current.querySelector<HTMLElement>(
+        `[data-task-id="${escapeCssAttrValue(taskId)}"]`,
+      );
+    },
+  });
+
+  const {
+    captureTrigger: captureArchivedTrigger,
+    skipNextRestore: skipArchivedRestore,
+  } = useViewFocusRestore({
+    active: Boolean(archivedSegmentView),
+    targetRef: archivedHeadingRef,
+    fallbackRef: boardAsideRef,
+  });
+
+  useEffect(() => {
+    if (prevActiveProjectIdRef.current === activeProjectId) return;
+    prevActiveProjectIdRef.current = activeProjectId;
+    locateSeqRef.current += 1;
+    setLocateState({ status: 'idle' });
+    skipArchivedRestore();
+    setArchivedSegmentView(null);
+    const latest = latestHistoryFiltersRef.current;
+    if (latest.projectMode === 'current' && onQueryHistoryRef.current) {
+      dispatchHistorySearch(
+        latest.query,
+        latest.scope,
+        latest.artifactsOnly,
+        'current',
+      );
+    }
+  }, [activeProjectId, dispatchHistorySearch, skipArchivedRestore]);
+
+  const focusedLibraryIdRef = useRef<string | null>(null);
+  const hasHighlightedArtifact = Boolean(
+    highlightedLibraryId &&
+      board.library.some((item) => item.id === highlightedLibraryId),
+  );
+
+  useEffect(() => {
+    if (
+      tab !== 'library' ||
+      !highlightedLibraryId ||
+      selectedTask ||
+      !hasHighlightedArtifact
+    ) {
+      focusedLibraryIdRef.current = null;
+      return;
+    }
+    if (focusedLibraryIdRef.current === highlightedLibraryId) return;
+    const focusHighlightedArtifact = () => {
+      const container = boardAsideRef.current;
+      if (!container) return;
+      const targetEl = container.querySelector<HTMLElement>(
+        `[data-library-id="${escapeCssAttrValue(highlightedLibraryId)}"]`,
+      );
+      if (!targetEl) return;
+      focusedLibraryIdRef.current = highlightedLibraryId;
+      targetEl.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+      targetEl.focus({ preventScroll: true });
+    };
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.requestAnimationFrame === 'function'
+    ) {
+      const raf = window.requestAnimationFrame(focusHighlightedArtifact);
+      return () => window.cancelAnimationFrame(raf);
+    }
+    focusHighlightedArtifact();
+    return undefined;
+  }, [tab, highlightedLibraryId, selectedTask, hasHighlightedArtifact]);
 
   // Task detail async state (isolated per selected task + viewed session via sequence counters).
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -827,6 +934,45 @@ export const Board = memo(function Board({
         : null;
     const stoppable = canStopTask(selectedTask);
 
+    const childSessionItems: FilterChipItem[] = [];
+    if (selectedTask.sessionId) {
+      const mainSessionId = selectedTask.sessionId;
+      childSessionItems.push({
+        id: mainSessionId,
+        label: '主任务记录',
+        pressed: !viewingChild,
+        onClick: () => {
+          setActiveSessionId(mainSessionId);
+          void loadTaskMessages(mainSessionId, {
+            clearPrevious: mainSessionId !== messagesSessionId,
+          });
+        },
+      });
+    }
+    for (const child of selectedTask.childSessions ?? []) {
+      childSessionItems.push({
+        id: child.sessionId,
+        label: `${child.title}（只读）`,
+        pressed: viewingChild?.sessionId === child.sessionId,
+        onClick: () => {
+          setActiveSessionId(child.sessionId);
+          void loadTaskMessages(child.sessionId, {
+            clearPrevious: child.sessionId !== messagesSessionId,
+          });
+        },
+      });
+    }
+
+    const sessionStatusMessage = !viewedSessionId
+      ? '该任务尚未产生独立执行会话记录。'
+      : messagesLoading && displayedTaskMessages.length === 0
+        ? `正在读取${viewingChild ? '子会话' : '任务'}记录…`
+        : messagesLoading && displayedTaskMessages.length > 0
+          ? `正在刷新${viewingChild ? '子会话' : '任务'}记录…`
+          : !displayedMessagesError && displayedTaskMessages.length === 0
+            ? `该${viewingChild ? '子会话' : '任务'}暂无可回看的对话摘要。`
+            : null;
+
     return (
       <aside aria-label="任务详情">
         <header>
@@ -837,7 +983,13 @@ export const Board = memo(function Board({
           >
             <ArrowLeft /> 任务
           </button>
-          <strong className="truncate">{selectedTask.title}</strong>
+          <h2
+            ref={taskDetailHeadingRef}
+            tabIndex={-1}
+            className="truncate task-detail-title"
+          >
+            {selectedTask.title}
+          </h2>
           <button
             type="button"
             className="ml-auto"
@@ -858,7 +1010,7 @@ export const Board = memo(function Board({
                 data-state={selectedTask.state}
                 aria-hidden="true"
               />
-              <strong>现在做到哪了</strong>
+              <h3>现在做到哪了</h3>
               {selectedTask.spaceName && (
                 <span className="provider-badge">{selectedTask.spaceName}</span>
               )}
@@ -910,54 +1062,19 @@ export const Board = memo(function Board({
 
             {selectedTask.childSessions &&
               selectedTask.childSessions.length > 0 && (
-                <fieldset
-                  className="account-actions border-0 m-0 p-0"
-                  aria-label="执行子会话（只读）"
-                >
-                  {selectedTask.sessionId &&
-                    (() => {
-                      const targetId = selectedTask.sessionId;
-                      return (
-                        <button
-                          type="button"
-                          className={`mini-btn ${!viewingChild ? 'primary-soft' : ''}`}
-                          onClick={() => {
-                            setActiveSessionId(targetId);
-                            void loadTaskMessages(targetId, {
-                              clearPrevious: targetId !== messagesSessionId,
-                            });
-                          }}
-                        >
-                          主任务记录
-                        </button>
-                      );
-                    })()}
-                  {selectedTask.childSessions.map((child) => (
-                    <button
-                      key={child.sessionId}
-                      type="button"
-                      className={`mini-btn ${viewingChild?.sessionId === child.sessionId ? 'primary-soft' : ''}`}
-                      onClick={() => {
-                        setActiveSessionId(child.sessionId);
-                        void loadTaskMessages(child.sessionId, {
-                          clearPrevious: child.sessionId !== messagesSessionId,
-                        });
-                      }}
-                    >
-                      {child.title}（只读）
-                    </button>
-                  ))}
-                </fieldset>
+                <FilterChipGroup
+                  label="执行子会话（只读）"
+                  items={childSessionItems}
+                />
               )}
 
-            {viewedSessionId ? (
-              messagesLoading && displayedTaskMessages.length === 0 ? (
-                <p className="account-hint">
-                  正在读取{viewingChild ? '子会话' : '任务'}记录…
-                </p>
-              ) : displayedMessagesError ? (
-                <div className="account-banner" role="alert" data-tone="error">
-                  <span>{displayedMessagesError}</span>
+            <LiveStatusRegion
+              politeness="assertive"
+              className="account-banner"
+              dataTone="error"
+              message={viewedSessionId ? displayedMessagesError : null}
+              action={
+                viewedSessionId ? (
                   <button
                     type="button"
                     className="mini-btn"
@@ -965,8 +1082,20 @@ export const Board = memo(function Board({
                   >
                     重试
                   </button>
-                </div>
-              ) : displayedTaskMessages.length > 0 ? (
+                ) : undefined
+              }
+            />
+            <LiveStatusRegion
+              politeness="polite"
+              className="account-hint"
+              message={sessionStatusMessage}
+              visuallyHidden={Boolean(
+                messagesLoading && displayedTaskMessages.length > 0,
+              )}
+            />
+            {viewedSessionId &&
+              !displayedMessagesError &&
+              displayedTaskMessages.length > 0 && (
                 <div className="provider-list">
                   {displayedTaskMessages.map((msg) => (
                     <div key={msg.id} className="provider-item">
@@ -992,22 +1121,15 @@ export const Board = memo(function Board({
                     </div>
                   ))}
                 </div>
-              ) : (
-                <p className="account-hint">
-                  该{viewingChild ? '子会话' : '任务'}暂无可回看的对话摘要。
-                </p>
-              )
-            ) : (
-              <p className="account-hint">该任务尚未产生独立执行会话记录。</p>
-            )}
+              )}
           </div>
 
           {/* Q2: 需要我决定什么？ */}
           <div className="account-card">
             <div className="account-card-head">
-              <strong>
-                <ShieldAlert size={14} /> 需要我决定什么
-              </strong>
+              <h3>
+                <ShieldAlert size={14} aria-hidden="true" /> 需要我决定什么
+              </h3>
               {relevantPendingCards.length > 0 && (
                 <span className="provider-badge ml-auto">
                   {relevantPendingCards.length} 项待处理
@@ -1045,12 +1167,31 @@ export const Board = memo(function Board({
           {/* Q3: 改了什么（Diff）？ */}
           {(() => {
             const diffTarget = resolveDiffConversationId(selectedTask);
+            const hasDiffFiles = Boolean(
+              diffLoaded && sessionDiff && sessionDiff.files.length > 0,
+            );
+            const diffStatusMessage = !cliBridges
+              ? '当前核心服务未启用文件变更查询能力。'
+              : diffLoading
+                ? '正在读取文件变更…'
+                : diffError
+                  ? null
+                  : !diffLoaded
+                    ? diffTarget.taskScoped
+                      ? '点击右上角「查看任务变更」按需读取该任务修改的文件差异。'
+                      : '后台子任务尚未暴露独立差异句柄；可点击右上角查看当前主对话工作区累计变更。'
+                    : !sessionDiff || sessionDiff.files.length === 0
+                      ? sessionDiff?.truncated
+                        ? '变更位于受保护或工作区外路径，已按安全策略隐藏。'
+                        : '暂无可展示的工作区文件改动。'
+                      : `${diffTarget.taskScoped ? '任务变更' : '当前主对话工作区累计变更'}：共 ${sessionDiff.files.length} 个文件${sessionDiff.truncated ? '（部分已截断）' : ''}`;
             return (
               <div className="account-card">
                 <div className="account-card-head">
-                  <strong>
-                    <FileDiff size={14} /> 改了什么（文件变更）
-                  </strong>
+                  <h3>
+                    <FileDiff size={14} aria-hidden="true" />{' '}
+                    改了什么（文件变更）
+                  </h3>
                   {cliBridges && (
                     <button
                       type="button"
@@ -1071,17 +1212,12 @@ export const Board = memo(function Board({
                     </button>
                   )}
                 </div>
-                {!cliBridges ? (
-                  <p className="account-hint">
-                    当前核心服务未启用文件变更查询能力。
-                  </p>
-                ) : diffError ? (
-                  <div
-                    className="account-banner"
-                    role="alert"
-                    data-tone="error"
-                  >
-                    <span>{diffError}</span>
+                <LiveStatusRegion
+                  politeness="assertive"
+                  className="account-banner"
+                  dataTone="error"
+                  message={cliBridges ? diffError : null}
+                  action={
                     <button
                       type="button"
                       className="mini-btn"
@@ -1091,20 +1227,15 @@ export const Board = memo(function Board({
                     >
                       重试
                     </button>
-                  </div>
-                ) : !diffLoaded ? (
-                  <p className="account-hint">
-                    {diffTarget.taskScoped
-                      ? '点击右上角「查看任务变更」按需读取该任务修改的文件差异。'
-                      : '后台子任务尚未暴露独立差异句柄；可点击右上角查看当前主对话工作区累计变更。'}
-                  </p>
-                ) : !sessionDiff || sessionDiff.files.length === 0 ? (
-                  <p className="account-hint">
-                    {sessionDiff?.truncated
-                      ? '变更位于受保护或工作区外路径，已按安全策略隐藏。'
-                      : '暂无可展示的工作区文件改动。'}
-                  </p>
-                ) : (
+                  }
+                />
+                <LiveStatusRegion
+                  politeness="polite"
+                  className="account-hint"
+                  message={diffStatusMessage}
+                  visuallyHidden={Boolean(hasDiffFiles && !diffLoading)}
+                />
+                {cliBridges && !diffError && hasDiffFiles && sessionDiff && (
                   <div className="provider-list">
                     <small>
                       {diffTarget.taskScoped
@@ -1133,7 +1264,16 @@ export const Board = memo(function Board({
                           )}
                         </div>
                         {file.patch && (
-                          <pre className="diff-patch">{file.patch}</pre>
+                          <textarea
+                            readOnly
+                            className="diff-patch"
+                            rows={Math.min(
+                              10,
+                              Math.max(2, file.patch.split('\n').length),
+                            )}
+                            aria-label={`${file.relativePath} 文件差异`}
+                            value={file.patch}
+                          />
                         )}
                         {file.truncated && (
                           <small>（该文件差异已截断展示）</small>
@@ -1149,7 +1289,7 @@ export const Board = memo(function Board({
           {/* Q4: 成果在哪，能否用 MiniApp 打开继续改？ */}
           <div className="account-card">
             <div className="account-card-head">
-              <strong>成果与后续施工</strong>
+              <h3>成果与后续施工</h3>
             </div>
             {deliverableEntries.length === 0 && evidenceEntries.length === 0 ? (
               <p className="account-hint">该任务暂未产出归档成果。</p>
@@ -1196,6 +1336,7 @@ export const Board = memo(function Board({
                                 <button
                                   type="button"
                                   className="mini-btn primary-soft"
+                                  aria-label={`用 ${openAction.app.name} 打开「${title}」继续改`}
                                   onClick={() =>
                                     onOpenArtifact
                                       ? void onOpenArtifact(ref.id, 'miniapp')
@@ -1210,6 +1351,7 @@ export const Board = memo(function Board({
                                 <button
                                   type="button"
                                   className="mini-btn primary-soft"
+                                  aria-label={`打开链接「${title}」`}
                                   onClick={() =>
                                     void onOpenArtifact(ref.id, 'link')
                                   }
@@ -1222,6 +1364,7 @@ export const Board = memo(function Board({
                                   <button
                                     type="button"
                                     className="mini-btn primary-soft"
+                                    aria-label={`打开文件「${title}」`}
                                     onClick={() =>
                                       void onOpenArtifact(ref.id, 'system')
                                     }
@@ -1233,6 +1376,7 @@ export const Board = memo(function Board({
                                 <button
                                   type="button"
                                   className="mini-btn"
+                                  aria-label={`将「${title}」交给 Bunny`}
                                   onClick={() =>
                                     onTellBunny(
                                       `请帮我基于成果「${title}」（任务：${selectedTask.title}）继续处理：`,
@@ -1287,9 +1431,9 @@ export const Board = memo(function Board({
           {onTellBunny && (
             <div className="account-card tell-bunny-card">
               <div className="account-card-head">
-                <strong>
-                  <MessageSquarePlus size={14} /> 告诉 Bunny
-                </strong>
+                <h3>
+                  <MessageSquarePlus size={14} aria-hidden="true" /> 告诉 Bunny
+                </h3>
               </div>
               <p className="account-hint">
                 后台任务详情为只读；补充说明将带任务引用填入主对话输入框，由你确认后发送。
@@ -1325,29 +1469,111 @@ export const Board = memo(function Board({
   }
 
   // ---------------- LEVEL 1: BOARD LIST ----------------
+  const spaceFilterItems: FilterChipItem[] = [
+    {
+      id: '__all__',
+      label: '全部',
+      pressed: selectedSpaceId === null,
+      onClick: () => setSelectedSpaceId(null),
+    },
+    ...spaceFilters.map((space) => ({
+      id: space.id,
+      label: space.label,
+      pressed: selectedSpaceId === space.id,
+      onClick: () => setSelectedSpaceId(space.id),
+    })),
+  ];
+
+  const historyScopeItems: FilterChipItem[] = (
+    ['all', 'bunny', 'miniapp'] as const
+  ).map((scopeOption) => ({
+    id: scopeOption,
+    label:
+      scopeOption === 'all'
+        ? '全部'
+        : scopeOption === 'bunny'
+          ? 'Bunny'
+          : '小程序',
+    pressed: historyScope === scopeOption,
+    onClick: () => handleScopeFilterChange(scopeOption),
+  }));
+
+  const historyArtifactFilterItems: FilterChipItem[] = [
+    {
+      id: 'artifacts-only',
+      label: '含产物',
+      pressed: historyArtifactsOnly,
+      onClick: handleArtifactsFilterToggle,
+    },
+  ];
+
+  const historyProjectScopeItems: FilterChipItem[] = [
+    {
+      id: 'current',
+      label: activeProjectId ? '当前项目' : '当前工作区',
+      pressed: historyProjectMode === 'current',
+      onClick: () => handleProjectModeChange('current'),
+    },
+    {
+      id: 'all',
+      label: '跨项目',
+      pressed: historyProjectMode === 'all',
+      onClick: () => handleProjectModeChange('all'),
+    },
+  ];
+
+  const historySearchStatusMessage =
+    onQueryHistory && historyPage
+      ? historyQueryPending
+        ? '正在搜索历史…'
+        : historyPage.items.length > 0
+          ? `已找到 ${historyPage.totalMatched} 条历史记录`
+          : query.trim() ||
+              historyScope !== 'all' ||
+              historyArtifactsOnly ||
+              historyProjectMode === 'current'
+            ? '没找到，换个词或切换筛选条件试试。'
+            : '还没有已归档的对话历史。'
+      : onQueryHistory && historyQueryPending
+        ? '正在搜索历史…'
+        : historyResults.length === 0
+          ? query.trim()
+            ? '没找到，换个词试试。'
+            : '还没有已归档的对话历史。'
+          : null;
+
+  const historySearchStatusHidden = Boolean(
+    onQueryHistory &&
+      historyPage &&
+      !historyQueryPending &&
+      historyPage.items.length > 0,
+  );
+
+  const historyLocateStatusMessage =
+    locateState.status === 'loading'
+      ? '正在加载前后文…'
+      : locateState.status === 'not-found'
+        ? '该历史记录已被删除或不再存在，已刷新列表。'
+        : null;
+
+  const historyLocateErrorMessage =
+    locateState.status === 'error' ? locateState.message : null;
+
   return (
-    <aside aria-label="看板">
+    <aside ref={boardAsideRef} tabIndex={-1} aria-label="看板">
       <header>
-        <div
-          className="flex items-center gap-1"
-          role="tablist"
-          aria-label="看板分类"
-        >
-          {(Object.keys(BOARD_TABS) as BoardTab[]).map((t) => (
-            <button
-              key={t}
-              type="button"
-              role="tab"
-              aria-selected={tab === t}
-              onClick={() => {
-                onSelectTask(null);
-                show(t);
-              }}
-            >
-              {BOARD_TABS[t]}
-            </button>
-          ))}
-        </div>
+        <AccessibleTabs
+          items={BOARD_TAB_ITEMS}
+          value={tab}
+          onChange={(nextTab) => {
+            skipTaskRestore();
+            onSelectTask(null);
+            show(nextTab);
+          }}
+          label="看板分类"
+          idPrefix={BOARD_TABS_ID_PREFIX}
+          panelId={BOARD_TABPANEL_ID}
+        />
         <button
           type="button"
           className="ml-auto"
@@ -1359,30 +1585,14 @@ export const Board = memo(function Board({
         </button>
       </header>
 
-      <div className="pages">
+      <div
+        className="pages"
+        role="tabpanel"
+        id={BOARD_TABPANEL_ID}
+        aria-labelledby={getAccessibleTabId(BOARD_TABS_ID_PREFIX, tab)}
+      >
         {(tab === 'tasks' || tab === 'library') && spaceFilters.length > 0 && (
-          <fieldset
-            className="account-actions border-0 m-0 p-0"
-            aria-label="按空间筛选"
-          >
-            <button
-              type="button"
-              className={`mini-btn ${selectedSpaceId === null ? 'primary-soft' : ''}`}
-              onClick={() => setSelectedSpaceId(null)}
-            >
-              全部
-            </button>
-            {spaceFilters.map((space) => (
-              <button
-                key={space.id}
-                type="button"
-                className={`mini-btn ${selectedSpaceId === space.id ? 'primary-soft' : ''}`}
-                onClick={() => setSelectedSpaceId(space.id)}
-              >
-                {space.label}
-              </button>
-            ))}
-          </fieldset>
+          <FilterChipGroup label="按空间筛选" items={spaceFilterItems} />
         )}
 
         {tab === 'tasks' &&
@@ -1407,13 +1617,16 @@ export const Board = memo(function Board({
                   const deliverableCount = task.artifacts.filter(
                     (a) => a.role !== 'evidence',
                   ).length;
-                  const childSessionCount = task.childSessions?.length ?? 0;
                   return (
                     <button
                       key={task.id}
                       type="button"
                       className="row task-list-row"
-                      onClick={() => onSelectTask(task.id)}
+                      data-task-id={task.id}
+                      onClick={(e) => {
+                        captureTaskTrigger(e.currentTarget);
+                        onSelectTask(task.id);
+                      }}
                     >
                       <i data-state={task.state} aria-hidden="true" />
                       <div className="min-w-0 flex-1">
@@ -1436,16 +1649,18 @@ export const Board = memo(function Board({
                             max={p.total}
                           />
                         )}
-                        {(deliverableCount > 0 || childSessionCount > 0) && (
+                        {(deliverableCount > 0 ||
+                          (task.childSessions?.length ?? 0) > 0) && (
                           <small>
                             {deliverableCount > 0
                               ? `已产出 ${deliverableCount} 项成果`
                               : ''}
-                            {deliverableCount > 0 && childSessionCount > 0
+                            {deliverableCount > 0 &&
+                            (task.childSessions?.length ?? 0) > 0
                               ? ' · '
                               : ''}
-                            {childSessionCount > 0
-                              ? `${childSessionCount} 个子会话`
+                            {(task.childSessions?.length ?? 0) > 0
+                              ? `${task.childSessions?.length} 个子会话`
                               : ''}
                           </small>
                         )}
@@ -1504,19 +1719,14 @@ export const Board = memo(function Board({
                 </>
               );
               const isHighlighted = highlightedLibraryId === item.id;
-              const highlightStyle = isHighlighted
-                ? {
-                    outline: '2px solid var(--accent, #2563eb)',
-                    outlineOffset: 2,
-                    borderRadius: 8,
-                  }
-                : undefined;
+              const highlightedAttr = isHighlighted ? 'true' : undefined;
               return openAction.kind === 'miniapp' ? (
                 <button
                   type="button"
                   className="row"
                   key={item.id}
-                  style={highlightStyle}
+                  data-library-id={item.id}
+                  data-library-highlighted={highlightedAttr}
                   onClick={() => {
                     setHighlightedLibraryId(null);
                     if (onOpenArtifact) {
@@ -1533,14 +1743,17 @@ export const Board = memo(function Board({
                 <details
                   key={item.id}
                   open={isHighlighted}
-                  style={highlightStyle}
                   onToggle={(e) => {
                     if (isHighlighted && !e.currentTarget.open) {
                       setHighlightedLibraryId(null);
                     }
                   }}
                 >
-                  <summary className="row">
+                  <summary
+                    className="row"
+                    data-library-id={item.id}
+                    data-library-highlighted={highlightedAttr}
+                  >
                     {body}
                     <ChevronRight className="ml-auto" />
                   </summary>
@@ -1558,6 +1771,7 @@ export const Board = memo(function Board({
                         <button
                           type="button"
                           className="mini-btn primary-soft"
+                          aria-label={`打开链接「${item.title}」`}
                           onClick={() => void onOpenArtifact(item.id, 'link')}
                         >
                           打开链接
@@ -1567,6 +1781,7 @@ export const Board = memo(function Board({
                         <button
                           type="button"
                           className="mini-btn primary-soft"
+                          aria-label={`打开文件「${item.title}」`}
                           onClick={() => void onOpenArtifact(item.id, 'system')}
                         >
                           打开文件
@@ -1576,6 +1791,7 @@ export const Board = memo(function Board({
                         <button
                           type="button"
                           className="mini-btn"
+                          aria-label={`将「${item.title}」交给 Bunny`}
                           onClick={() =>
                             onTellBunny(
                               `请帮我处理抽屉里的成果「${item.title}」：`,
@@ -1680,155 +1896,162 @@ export const Board = memo(function Board({
               onChange={(e) => handleSearchChange(e.target.value)}
             />
             {onQueryHistory && (
-              <div
-                className="account-actions"
-                style={{ marginTop: 6, marginBottom: 6, flexWrap: 'wrap' }}
-              >
-                {(['all', 'bunny', 'miniapp'] as const).map((scopeOption) => (
-                  <button
-                    key={scopeOption}
-                    type="button"
-                    className={`mini-btn${historyScope === scopeOption ? ' primary-soft' : ''}`}
-                    onClick={() => handleScopeFilterChange(scopeOption)}
-                  >
-                    {scopeOption === 'all'
-                      ? '全部'
-                      : scopeOption === 'bunny'
-                        ? 'Bunny'
-                        : '小程序'}
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  className={`mini-btn${historyArtifactsOnly ? ' primary-soft' : ''}`}
-                  onClick={handleArtifactsFilterToggle}
-                >
-                  含产物
-                </button>
-                <button
-                  type="button"
-                  className={`mini-btn${historyProjectMode === 'current' ? ' primary-soft' : ''}`}
-                  onClick={() => handleProjectModeChange('current')}
-                >
-                  {activeProjectId ? '当前项目' : '当前工作区'}
-                </button>
-                <button
-                  type="button"
-                  className={`mini-btn${historyProjectMode === 'all' ? ' primary-soft' : ''}`}
-                  onClick={() => handleProjectModeChange('all')}
-                >
-                  跨项目
-                </button>
+              <div className="history-filter-groups">
+                <FilterChipGroup label="按来源筛选" items={historyScopeItems} />
+                <FilterChipGroup
+                  label="按产物筛选"
+                  items={historyArtifactFilterItems}
+                />
+                <FilterChipGroup
+                  label="按项目范围筛选"
+                  items={historyProjectScopeItems}
+                />
               </div>
             )}
-            {historyError && (
-              <p className="account-hint" role="alert" style={{ marginTop: 4 }}>
-                {historyError}
-              </p>
-            )}
-            {archivedSegmentView && (
-              <div
-                className="account-card"
-                style={{ marginTop: 6, marginBottom: 8 }}
-              >
-                <div className="flex items-center gap-2">
-                  <strong>只读归档分段</strong>
-                  <span className="provider-badge">
-                    {archivedSegmentView.context.location.segmentId}
-                  </span>
-                  {archivedSegmentView.context.location.projectId && (
-                    <span className="provider-badge">
-                      {resolveProjectLabel(
-                        archivedSegmentView.context.location.projectId,
+            <LiveStatusRegion
+              politeness="assertive"
+              className="account-hint"
+              style={{ marginTop: 4 }}
+              message={historyError}
+            />
+            <LiveStatusRegion
+              politeness="polite"
+              className="account-hint"
+              message={historySearchStatusMessage}
+              visuallyHidden={historySearchStatusHidden}
+            />
+            <LiveStatusRegion
+              politeness="polite"
+              message={historyLocateStatusMessage}
+              visuallyHidden
+            />
+            <LiveStatusRegion
+              politeness="assertive"
+              message={historyLocateErrorMessage}
+              visuallyHidden
+            />
+            {archivedSegmentView &&
+              (() => {
+                const archivedExcerpt = formatHistoryExcerpt(
+                  archivedSegmentView.context.entry.text,
+                );
+                return (
+                  <div
+                    className="account-card"
+                    style={{ marginTop: 6, marginBottom: 8 }}
+                  >
+                    <div className="flex items-center gap-2">
+                      <h3
+                        ref={archivedHeadingRef}
+                        tabIndex={-1}
+                        style={{ margin: 0, fontSize: 13 }}
+                      >
+                        只读归档分段
+                      </h3>
+                      <span className="provider-badge">
+                        {archivedSegmentView.context.location.segmentId}
+                      </span>
+                      {archivedSegmentView.context.location.projectId && (
+                        <span className="provider-badge">
+                          {resolveProjectLabel(
+                            archivedSegmentView.context.location.projectId,
+                          )}
+                        </span>
                       )}
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    className="mini-btn ml-auto"
-                    onClick={() => setArchivedSegmentView(null)}
-                  >
-                    返回列表
-                  </button>
-                </div>
-                <p className="account-hint" style={{ marginTop: 4 }}>
-                  {archivedSegmentView.appUnavailable
-                    ? '该记录来自历史分段，且对应小程序当前未启用或不可用；以下为只读归档上下文。'
-                    : '该记录属于已翻篇的历史分段，当前主会话已进入新分段；以下为原始轮次的只读归档上下文。'}
-                </p>
-                <div style={{ marginTop: 6 }}>
-                  {archivedSegmentView.context.before.map((prev) => (
-                    <p key={prev.id} className="account-hint">
-                      <b>{formatHistoryAuthor(prev)}</b>　{prev.text}
+                      <button
+                        type="button"
+                        className="mini-btn ml-auto"
+                        onClick={() => setArchivedSegmentView(null)}
+                      >
+                        返回列表
+                      </button>
+                    </div>
+                    <p className="account-hint" style={{ marginTop: 4 }}>
+                      {archivedSegmentView.appUnavailable
+                        ? '该记录来自历史分段，且对应小程序当前未启用或不可用；以下为只读归档上下文。'
+                        : '该记录属于已翻篇的历史分段，当前主会话已进入新分段；以下为原始轮次的只读归档上下文。'}
                     </p>
-                  ))}
-                  <p
-                    style={{
-                      padding: '4px 6px',
-                      borderRadius: 6,
-                      background: 'rgba(37, 99, 235, 0.08)',
-                    }}
-                  >
-                    <b>
-                      {formatHistoryAuthor(archivedSegmentView.context.entry)}
-                    </b>
-                    　{archivedSegmentView.context.entry.text}
-                  </p>
-                  {archivedSegmentView.context.after.map((next) => (
-                    <p key={next.id} className="account-hint">
-                      <b>{formatHistoryAuthor(next)}</b>　{next.text}
-                    </p>
-                  ))}
-                  {renderResolvedArtifactActions(
-                    archivedSegmentView.context.entry,
-                  )}
-                </div>
-                <div className="account-actions" style={{ marginTop: 6 }}>
-                  {onTellBunny && (
-                    <button
-                      type="button"
-                      className="mini-btn primary-soft"
-                      onClick={() =>
-                        onTellBunny(
-                          formatHistoryQuoteText(
+                    <div style={{ marginTop: 6 }}>
+                      {archivedSegmentView.context.before.map((prev) => (
+                        <p key={prev.id} className="account-hint">
+                          <b>{formatHistoryAuthor(prev)}</b>　{prev.text}
+                        </p>
+                      ))}
+                      <p
+                        style={{
+                          padding: '4px 6px',
+                          borderRadius: 6,
+                          background: 'rgba(37, 99, 235, 0.08)',
+                        }}
+                      >
+                        <b>
+                          {formatHistoryAuthor(
                             archivedSegmentView.context.entry,
-                          ),
-                        )
-                      }
-                    >
-                      引用到输入框
-                    </button>
-                  )}
-                  {!archivedSegmentView.appUnavailable && (
-                    <button
-                      type="button"
-                      className="mini-btn"
-                      onClick={() => {
-                        const loc = archivedSegmentView.context.location;
-                        if (loc.source.kind === 'bunny') {
-                          enter(undefined);
-                        } else {
-                          const targetApp = miniappsById.get(loc.source.appId);
-                          if (targetApp) enter(targetApp);
-                        }
-                        setArchivedSegmentView(null);
-                      }}
-                    >
-                      前往当前新分段
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
+                          )}
+                        </b>
+                        　{archivedSegmentView.context.entry.text}
+                      </p>
+                      {archivedSegmentView.context.after.map((next) => (
+                        <p key={next.id} className="account-hint">
+                          <b>{formatHistoryAuthor(next)}</b>　{next.text}
+                        </p>
+                      ))}
+                      {renderResolvedArtifactActions(
+                        archivedSegmentView.context.entry,
+                      )}
+                    </div>
+                    <div className="account-actions" style={{ marginTop: 6 }}>
+                      {onTellBunny && (
+                        <button
+                          type="button"
+                          className="mini-btn primary-soft"
+                          aria-label={`引用到输入框：${archivedExcerpt}`}
+                          onClick={() =>
+                            onTellBunny(
+                              formatHistoryQuoteText(
+                                archivedSegmentView.context.entry,
+                              ),
+                            )
+                          }
+                        >
+                          引用到输入框
+                        </button>
+                      )}
+                      {!archivedSegmentView.appUnavailable && (
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          aria-label={`前往当前新分段：${archivedExcerpt}`}
+                          onClick={() => {
+                            skipArchivedRestore();
+                            const loc = archivedSegmentView.context.location;
+                            if (loc.source.kind === 'bunny') {
+                              enter(undefined);
+                            } else {
+                              const targetApp = miniappsById.get(
+                                loc.source.appId,
+                              );
+                              if (targetApp) enter(targetApp);
+                            }
+                            setArchivedSegmentView(null);
+                          }}
+                        >
+                          前往当前新分段
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
             {onQueryHistory && historyPage ? (
-              historyQueryPending ? (
-                <p>正在搜索历史…</p>
-              ) : historyPage.items.length > 0 ? (
+              !historyQueryPending && historyPage.items.length > 0 ? (
                 <div>
                   {historyPage.items.map((entry) => {
                     const isExpanded =
                       locateState.status !== 'idle' &&
                       locateState.entryId === entry.id;
+                    const contextPanelId = `history-context-${entry.id}`;
+                    const entryExcerpt = formatHistoryExcerpt(entry.text);
                     const entryProjectLabel =
                       resolveProjectLabel(entry.projectId) ??
                       (historyProjectMode === 'all' ? '默认工作区' : undefined);
@@ -1838,6 +2061,10 @@ export const Board = memo(function Board({
                           type="button"
                           className="row"
                           style={{ width: '100%', textAlign: 'left' }}
+                          aria-expanded={isExpanded}
+                          aria-controls={
+                            isExpanded ? contextPanelId : undefined
+                          }
                           onClick={() => void handleToggleHistoryContext(entry)}
                         >
                           <div className="min-w-0 flex-1">
@@ -1865,6 +2092,7 @@ export const Board = memo(function Board({
                         </button>
                         {isExpanded && (
                           <div
+                            id={contextPanelId}
                             className="account-card"
                             style={{ marginTop: 4, marginBottom: 6 }}
                           >
@@ -1922,7 +2150,9 @@ export const Board = memo(function Board({
                                     <button
                                       type="button"
                                       className="mini-btn primary-soft"
-                                      onClick={() => {
+                                      aria-label={`定位原轮次：${entryExcerpt}`}
+                                      onClick={(e) => {
+                                        const triggerBtn = e.currentTarget;
                                         const outcome = onJumpToHistory(
                                           locateState.context.location,
                                           locateState.context,
@@ -1930,6 +2160,7 @@ export const Board = memo(function Board({
                                         if (
                                           outcome.mode === 'archived-segment'
                                         ) {
+                                          captureArchivedTrigger(triggerBtn);
                                           setArchivedSegmentView({
                                             context: locateState.context,
                                             appUnavailable: Boolean(
@@ -1946,6 +2177,7 @@ export const Board = memo(function Board({
                                     <button
                                       type="button"
                                       className="mini-btn"
+                                      aria-label={`引用到输入框：${entryExcerpt}`}
                                       onClick={() =>
                                         onTellBunny(
                                           formatHistoryQuoteText(
@@ -1980,31 +2212,14 @@ export const Board = memo(function Board({
                     </div>
                   )}
                 </div>
-              ) : (
-                <p>
-                  {historyQueryPending
-                    ? '正在搜索历史…'
-                    : query.trim() ||
-                        historyScope !== 'all' ||
-                        historyArtifactsOnly ||
-                        historyProjectMode === 'current'
-                      ? '没找到，换个词或切换筛选条件试试。'
-                      : '还没有已归档的对话历史。'}
-                </p>
-              )
+              ) : null
             ) : historyResults.length ? (
               historyResults.map((item) => (
                 <p key={`${item.who}:${item.text}`}>
                   <b>{item.who}</b>　{item.text}
                 </p>
               ))
-            ) : (
-              <p>
-                {query.trim()
-                  ? '没找到，换个词试试。'
-                  : '还没有已归档的对话历史。'}
-              </p>
-            )}
+            ) : null}
           </details>
         )}
 
@@ -2035,12 +2250,12 @@ export interface SettingsProps {
   readonly cliExtensions?: CliExtensionsBridge;
   readonly cliBridges?: CliBridgesBridge;
   readonly activeConversationId?: string;
-  readonly onChooseAndGrantFolder?: () => Promise<void> | void;
+  readonly onChooseAndGrantFolder?: () => Promise<void> | undefined;
   readonly onUpdateFolderAccess?: (
     folder: FolderRef,
     access: FolderGrant['access'],
   ) => Promise<boolean> | undefined;
-  readonly onRevokeFolder?: (folderId: string) => Promise<void> | void;
+  readonly onRevokeFolder?: (folderId: string) => Promise<void> | undefined;
   readonly onNotify?: (message: string) => void;
   readonly onAccountUpdated?: () =>
     | Promise<SettingsData | undefined>
