@@ -1667,6 +1667,22 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
           sanitizedError =
             sanitizeRedactedStderrTail(rawMessage, redactOpts) ??
             redactWorkerText(rawMessage, redactOpts);
+          // On POSIX/Linux, stdout EOF ("ACP connection closed") can arrive before
+          // child `close` settles `managedHandle.exit` during `initialize`. Because
+          // `shutdownChildAndConfirmExit()` above has already drained stderr, attach
+          // the pre-truncation redacted stderr tail when missing.
+          if (
+            !initResponse &&
+            !/ACP subprocess exited during initialize/u.test(rawMessage)
+          ) {
+            const stderrTail = sanitizeRedactedStderrTail(
+              managedHandle.getStderrTail().text,
+              redactOpts,
+            );
+            if (stderrTail && !sanitizedError.includes(stderrTail)) {
+              sanitizedError = `${sanitizedError}: ${stderrTail}`;
+            }
+          }
         }
         if (!catchShutdownConfirmed && !exitConfirmed) {
           sanitizedError = `UNCONFIRMED_PROCESS_EXIT: ${sanitizedError}`;
