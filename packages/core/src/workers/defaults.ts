@@ -1043,6 +1043,27 @@ export function validateBuiltinProfileOverrides(
   return out;
 }
 
+function validateOptionalWorktreeRoot(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'workers.worktreeRoot must be a string.',
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > 512 || /[\r\n\0]/u.test(trimmed)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'workers.worktreeRoot must be a safe single-line path string (<= 512 chars).',
+    );
+  }
+  return trimmed;
+}
+
 export function validateWorkerSettings(raw: unknown): WorkerSettings {
   if (!isPlainRecord(raw)) {
     throw new HttpError(
@@ -1057,6 +1078,7 @@ export function validateWorkerSettings(raw: unknown): WorkerSettings {
   const builtinProfileOverrides = validateBuiltinProfileOverrides(
     raw.builtinProfileOverrides,
   );
+  const worktreeRoot = validateOptionalWorktreeRoot(raw.worktreeRoot);
   return {
     routingPolicy,
     concurrency,
@@ -1064,6 +1086,7 @@ export function validateWorkerSettings(raw: unknown): WorkerSettings {
     ...(builtinProfileOverrides !== undefined
       ? { builtinProfileOverrides }
       : {}),
+    ...(worktreeRoot !== undefined ? { worktreeRoot } : {}),
   };
 }
 
@@ -1222,6 +1245,14 @@ export function sanitizeStoredWorkerSettings(raw: unknown): WorkerSettings {
     }
   }
 
+  let worktreeRoot: string | undefined;
+  if (typeof raw.worktreeRoot === 'string') {
+    const trimmed = raw.worktreeRoot.trim();
+    if (trimmed && trimmed.length <= 512 && !/[\r\n\0]/u.test(trimmed)) {
+      worktreeRoot = trimmed;
+    }
+  }
+
   return {
     routingPolicy,
     concurrency,
@@ -1229,5 +1260,6 @@ export function sanitizeStoredWorkerSettings(raw: unknown): WorkerSettings {
     ...(builtinProfileOverrides !== undefined
       ? { builtinProfileOverrides }
       : {}),
+    ...(worktreeRoot !== undefined ? { worktreeRoot } : {}),
   };
 }

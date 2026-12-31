@@ -331,6 +331,8 @@ export interface ExternalAgentAdapter {
   readonly backendId: ExternalBackendId;
   readonly waitingSlotPolicy: WaitingSlotPolicy;
   readonly processOwnership: ProcessOwnership;
+  /** Optional host env keys / trailing-`*` prefixes explicitly passed through to child processes. */
+  readonly passthroughEnvKeys?: readonly string[];
   /** Runtime probe; `resolvedExecutable` must never leave Core/Main. */
   probe(signal?: AbortSignal): Promise<ExternalWorkerProbe>;
   startTurn(

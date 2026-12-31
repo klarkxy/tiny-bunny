@@ -34,6 +34,7 @@ import {
   mergeAdapterEnv,
   probeExternalCommand,
   redactWorkerText,
+  resolveAdapterPassthroughEnvKeys,
   resolveEffectiveAccess,
   resolveEffectiveProcessEnv,
 } from './common.js';
@@ -151,6 +152,7 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
   readonly backendId = 'native:claude-sdk' as const;
   readonly waitingSlotPolicy: WaitingSlotPolicy = 'release-llm-keep-process';
   readonly processOwnership: ProcessOwnership = 'per-run';
+  readonly passthroughEnvKeys: readonly string[];
 
   private readonly processManager: WindowsSafeProcessManager;
   private readonly commandOverride?: ExternalCommandOverride;
@@ -165,6 +167,10 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
   constructor(options: ClaudeBareAdapterOptions) {
     this.processManager = options.processManager;
     this.commandOverride = options.commandOverride;
+    this.passthroughEnvKeys = resolveAdapterPassthroughEnvKeys(
+      this.backendId,
+      options.commandOverride?.passthroughEnvKeys,
+    );
     this.defaultMaxTurns = Math.max(
       1,
       Math.trunc(options.defaultMaxTurns ?? DEFAULT_CLAUDE_MAX_TURNS),
@@ -725,12 +731,19 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
       },
     });
 
+    const turnPassthroughEnvKeys = resolveAdapterPassthroughEnvKeys(
+      this.backendId,
+      this.commandOverride?.passthroughEnvKeys,
+      request.target.authMode,
+    );
+
     managedHandle = await this.processManager.spawnManaged({
       runId: request.runId,
       command,
       args: spawnArgs,
       cwd: workspaceAbs,
       env: childEnv,
+      passthroughEnvKeys: turnPassthroughEnvKeys,
       ownership: this.processOwnership,
       cancelGraceMs: this.cancelGraceMs,
       nodeExecutable: this.commandOverride?.nodeExecutable,

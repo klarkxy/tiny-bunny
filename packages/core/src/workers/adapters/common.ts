@@ -39,6 +39,123 @@ export const CLAUDE_FORBIDDEN_OAUTH_ENV_KEYS = [
   'ANTHROPIC_OAUTH_TOKEN',
 ] as const;
 
+export const CLAUDE_BYOK_PASSTHROUGH_ENV_KEYS = [
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'ANTHROPIC_MODEL',
+  'ANTHROPIC_SMALL_FAST_MODEL',
+  'ANTHROPIC_DEFAULT_*',
+  'CLAUDE_CODE_BARE',
+  'CLAUDE_CODE_SIMPLE',
+  'CLAUDE_CODE_MAX_OUTPUT_TOKENS',
+  'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+  'DISABLE_TELEMETRY',
+  'DISABLE_ERROR_REPORTING',
+] as const;
+
+export const CLAUDE_CLOUD_IAM_PASSTHROUGH_ENV_KEYS = [
+  'CLAUDE_CODE_USE_*',
+  'ANTHROPIC_BEDROCK_BASE_URL',
+  'ANTHROPIC_VERTEX_*',
+  'ANTHROPIC_FOUNDRY_*',
+  'ANTHROPIC_MODEL',
+  'ANTHROPIC_SMALL_FAST_MODEL',
+  'ANTHROPIC_DEFAULT_*',
+  'CLOUD_ML_REGION',
+  'AWS_*',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GOOGLE_CLOUD_*',
+  'GCLOUD_*',
+  'VERTEX_*',
+  'CLOUDSDK_*',
+  'AZURE_*',
+  'CLAUDE_CODE_BARE',
+  'CLAUDE_CODE_SIMPLE',
+  'CLAUDE_CODE_MAX_OUTPUT_TOKENS',
+  'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+  'DISABLE_TELEMETRY',
+  'DISABLE_ERROR_REPORTING',
+] as const;
+
+export const CLAUDE_PASSTHROUGH_ENV_KEYS: readonly string[] = [
+  ...new Set([
+    ...CLAUDE_BYOK_PASSTHROUGH_ENV_KEYS,
+    ...CLAUDE_CLOUD_IAM_PASSTHROUGH_ENV_KEYS,
+  ]),
+];
+
+export const CODEX_PASSTHROUGH_ENV_KEYS = [
+  'OPENAI_API_KEY',
+  'OPENAI_BASE_URL',
+  'OPENAI_ORG_ID',
+  'OPENAI_ORGANIZATION',
+  'OPENAI_PROJECT',
+  'OPENAI_PROJECT_ID',
+  'CODEX_*',
+  'AZURE_OPENAI_*',
+] as const;
+
+export const GEMINI_PASSTHROUGH_ENV_KEYS = [
+  'GEMINI_API_KEY',
+  'GEMINI_*',
+  'GOOGLE_*',
+  'GCLOUD_*',
+  'VERTEX_*',
+] as const;
+
+export const AGY_PASSTHROUGH_ENV_KEYS = [
+  'AGY_*',
+  'GEMINI_API_KEY',
+  'GOOGLE_*',
+] as const;
+
+export const OPENCODE_PASSTHROUGH_ENV_KEYS = ['OPENCODE_*'] as const;
+
+export function getDefaultPassthroughEnvKeysForBackend(
+  backendId: ExternalBackendId,
+  authMode?: AuthMode,
+): readonly string[] {
+  if (isClaudeBackendId(backendId)) {
+    if (authMode === 'api-key') {
+      return CLAUDE_BYOK_PASSTHROUGH_ENV_KEYS;
+    }
+    if (authMode === 'cloud-iam') {
+      return CLAUDE_CLOUD_IAM_PASSTHROUGH_ENV_KEYS;
+    }
+    return CLAUDE_PASSTHROUGH_ENV_KEYS;
+  }
+  if (
+    backendId === 'acp:codex' ||
+    backendId === 'native:codex-app-server' ||
+    backendId === 'cli-ndjson:codex'
+  ) {
+    return CODEX_PASSTHROUGH_ENV_KEYS;
+  }
+  if (backendId === 'acp:gemini' || backendId === 'cli-ndjson:gemini') {
+    return GEMINI_PASSTHROUGH_ENV_KEYS;
+  }
+  if (backendId === 'acp:agy' || backendId === 'cli-ndjson:agy') {
+    return AGY_PASSTHROUGH_ENV_KEYS;
+  }
+  if (backendId === 'acp:opencode') {
+    return OPENCODE_PASSTHROUGH_ENV_KEYS;
+  }
+  return [];
+}
+
+export function resolveAdapterPassthroughEnvKeys(
+  backendId: ExternalBackendId,
+  overrideKeys?: readonly string[],
+  authMode?: AuthMode,
+): readonly string[] {
+  const defaults = getDefaultPassthroughEnvKeysForBackend(backendId, authMode);
+  if (!overrideKeys || overrideKeys.length === 0) {
+    return defaults;
+  }
+  return [...new Set([...defaults, ...overrideKeys])];
+}
+
 export const MUTATING_TOOL_NAME_RE =
   /^(?:write|edit|multiedit|todowrite|notebookedit|patch|applypatch|bash|shell|exec|runcommand|terminal|command|delete|remove|rm|rename|move|mkdir|createfile|writefile|editfile|deletefile|websitedeploy|computer|git(?:commit|push|reset|checkout|clean))/iu;
 
@@ -58,6 +175,7 @@ export interface ExternalCommandOverride {
   readonly command?: string;
   readonly baseArgs?: readonly string[];
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly passthroughEnvKeys?: readonly string[];
   readonly nodeExecutable?: string;
   readonly runVersionProbe?: boolean;
   readonly versionProbeArgs?: readonly string[];
@@ -272,9 +390,7 @@ export function buildChildEnvHygienePatch(): Record<
   string,
   string | undefined
 > {
-  const patch: Record<string, string | undefined> = {
-    NPM_CONFIG_LOGLEVEL: 'error',
-  };
+  const patch: Record<string, string | undefined> = {};
   for (const key of CHILD_ENV_HYGIENE_STRIP_KEYS) {
     patch[key] = undefined;
   }
@@ -360,6 +476,7 @@ export interface ProbeExternalCommandOptions {
   readonly supportsDynamicModel: boolean;
   readonly supportsEffort: boolean;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly passthroughEnvKeys?: readonly string[];
   readonly nodeExecutable?: string;
   readonly cwd?: string;
   readonly runVersionProbe?: boolean;
@@ -496,6 +613,9 @@ export async function probeExternalCommand(
         args: options.versionProbeArgs ?? ['--version'],
         cwd: options.cwd ?? process.cwd(),
         env: mergeAdapterEnv(buildChildEnvHygienePatch(), options.env),
+        ...(options.passthroughEnvKeys
+          ? { passthroughEnvKeys: options.passthroughEnvKeys }
+          : {}),
         ownership: 'per-run',
         closeStdinImmediately: true,
         cancelGraceMs: 300,
@@ -1329,7 +1449,6 @@ const CODEX_FORBIDDEN_CONFIG_PREFIXES = [
   'sandbox_mode',
   'approval_policy',
   'windows.sandbox',
-  'shell_environment_policy',
 ] as const;
 
 const GEMINI_FORBIDDEN_EXTRA_FLAGS = new Set([
@@ -1338,14 +1457,71 @@ const GEMINI_FORBIDDEN_EXTRA_FLAGS = new Set([
   '--approval-mode',
 ]);
 
+function isNonEmptyTomlArrayLiteral(rawVal: string): boolean {
+  const trimmed = rawVal.trim();
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) {
+    return false;
+  }
+  const inner = trimmed.slice(1, -1).trim();
+  return inner.length > 0;
+}
+
+/**
+ * Allows strictly tightening `shell_environment_policy.*` overrides while rejecting any
+ * weakening or unverifiable table/injection overrides.
+ */
+function isForbiddenShellEnvironmentPolicyOverride(
+  normalizedKey: string,
+  rawVal: string | undefined,
+): boolean {
+  // Reject bare/table assignment (`shell_environment_policy={...}`) because arbitrary inline TOML
+  // tables could weaken `inherit`, `ignore_default_excludes`, or inject variables via `set`.
+  if (normalizedKey === 'shell_environment_policy') {
+    return true;
+  }
+  if (!normalizedKey.startsWith('shell_environment_policy.')) {
+    return false;
+  }
+  if (rawVal === undefined) {
+    return true;
+  }
+  const subKey = normalizedKey.slice('shell_environment_policy.'.length);
+  const unquotedLower = rawVal
+    .trim()
+    .replace(/^["']|["']$/gu, '')
+    .trim()
+    .toLowerCase();
+
+  if (subKey === 'inherit') {
+    return unquotedLower !== 'none' && unquotedLower !== 'core';
+  }
+  if (subKey === 'ignore_default_excludes') {
+    return unquotedLower !== 'false';
+  }
+  if (subKey === 'exclude' || subKey === 'include_only') {
+    return !isNonEmptyTomlArrayLiteral(rawVal);
+  }
+  // Fail closed on `set.*`, `experimental_use_profile`, or any unknown subkey.
+  return true;
+}
+
 function isForbiddenCodexConfigOverride(rawValue: string): boolean {
-  const normalized = rawValue.trim().toLowerCase();
-  return CODEX_FORBIDDEN_CONFIG_PREFIXES.some(
-    (prefix) =>
-      normalized === prefix ||
-      normalized.startsWith(`${prefix}=`) ||
-      normalized.startsWith(`${prefix}.`),
-  );
+  const trimmed = rawValue.trim();
+  const eqIdx = trimmed.indexOf('=');
+  const rawKey = eqIdx >= 0 ? trimmed.slice(0, eqIdx) : trimmed;
+  const rawVal = eqIdx >= 0 ? trimmed.slice(eqIdx + 1) : undefined;
+  const normalizedKey = rawKey.trim().toLowerCase().replace(/\s+/gu, '');
+
+  if (
+    CODEX_FORBIDDEN_CONFIG_PREFIXES.some(
+      (prefix) =>
+        normalizedKey === prefix || normalizedKey.startsWith(`${prefix}.`),
+    )
+  ) {
+    return true;
+  }
+
+  return isForbiddenShellEnvironmentPolicyOverride(normalizedKey, rawVal);
 }
 
 /**
@@ -1393,6 +1569,17 @@ export function assertSafeExtraArgsForBackend(
     }
     if (lower.startsWith('-c=') || lower.startsWith('--config=')) {
       const val = arg.slice(arg.indexOf('=') + 1);
+      if (isForbiddenCodexConfigOverride(val)) {
+        throw new HttpError(
+          403,
+          'FORBIDDEN_EXTRA_ARG',
+          `External worker config override "${arg}" is forbidden by sandbox/approval policy.`,
+        );
+      }
+      continue;
+    }
+    if (lower.startsWith('-c') && arg.length > 2) {
+      const val = arg.slice(2);
       if (isForbiddenCodexConfigOverride(val)) {
         throw new HttpError(
           403,

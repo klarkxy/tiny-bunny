@@ -61,6 +61,13 @@ export interface SpawnManagedProcessOptions {
   readonly args?: readonly string[];
   readonly cwd: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  /**
+   * Additional host `process.env` keys or trailing-wildcard prefixes (e.g. `'ANTHROPIC_API_KEY'`,
+   * `'GOOGLE_*'`) allowed to pass through on top of the base OS whitelist.
+   * Hard-denied prefixes/keys (`MINIMAX_*`, `TINY_BUNNY_*`, `MAVIS_*`, `MCODE_*`, `ELECTRON_*`,
+   * `npm_*`, `NODE_OPTIONS`) are ALWAYS stripped even if listed here.
+   */
+  readonly passthroughEnvKeys?: readonly string[];
   readonly ownership: ProcessOwnership;
   /** If true, immediately closes `child.stdin` after writing optional `stdinText`. */
   readonly closeStdinImmediately?: boolean;
@@ -253,6 +260,208 @@ function setEnvKeyNormalized(
   }
 }
 
+/**
+ * Base OS and proxy environment variables permitted from Core's `process.env` into managed child
+ * processes. Matched case-insensitively on Windows; proxy vars are listed in both cases for POSIX.
+ */
+export const BASE_CHILD_ENV_WHITELIST_KEYS = [
+  'PATH',
+  'PATHEXT',
+  'HOME',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'SystemRoot',
+  'SYSTEMROOT',
+  'windir',
+  'ComSpec',
+  'TEMP',
+  'TMP',
+  'TMPDIR',
+  'LANG',
+  'TZ',
+  'TERM',
+  'SHELL',
+  'USER',
+  'USERNAME',
+  'LOGNAME',
+  'NUMBER_OF_PROCESSORS',
+  'PROCESSOR_ARCHITECTURE',
+  'ProgramData',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'ALL_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'no_proxy',
+  'all_proxy',
+] as const;
+
+export const BASE_CHILD_ENV_WHITELIST_PREFIXES = [
+  'LC_',
+  'XDG_',
+  'ProgramFiles',
+  'CommonProgramFiles',
+] as const;
+
+/**
+ * Prefixes ALWAYS stripped from managed child processes (case-insensitive on all platforms),
+ * regardless of whitelist or per-adapter `passthroughEnvKeys`.
+ */
+export const DENIED_CHILD_ENV_PREFIXES = [
+  'MINIMAX_',
+  'TINY_BUNNY_',
+  'MAVIS_',
+  'MCODE_',
+  'ELECTRON_',
+  'npm_',
+] as const;
+
+/**
+ * Exact keys ALWAYS stripped from managed child processes (case-insensitive on all platforms),
+ * regardless of whitelist or per-adapter `passthroughEnvKeys`.
+ */
+export const DENIED_CHILD_ENV_EXACT_KEYS = ['NODE_OPTIONS'] as const;
+
+const BASE_WHITELIST_KEY_SET_EXACT = new Set<string>(
+  BASE_CHILD_ENV_WHITELIST_KEYS,
+);
+const BASE_WHITELIST_KEY_SET_LOWER = new Set<string>(
+  BASE_CHILD_ENV_WHITELIST_KEYS.map((k) => k.toLowerCase()),
+);
+const BASE_WHITELIST_PREFIXES_LOWER = BASE_CHILD_ENV_WHITELIST_PREFIXES.map(
+  (p) => p.toLowerCase(),
+);
+const DENIED_PREFIXES_LOWER = DENIED_CHILD_ENV_PREFIXES.map((p) =>
+  p.toLowerCase(),
+);
+const DENIED_EXACT_LOWER = new Set<string>(
+  DENIED_CHILD_ENV_EXACT_KEYS.map((k) => k.toLowerCase()),
+);
+
+/**
+ * Returns `true` if `key` matches the hard security denylist and MUST NEVER be passed to a child
+ * process from host `process.env` or caller `env` overrides.
+ */
+export function isDeniedChildEnvKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  if (DENIED_EXACT_LOWER.has(lower)) {
+    return true;
+  }
+  for (const prefix of DENIED_PREFIXES_LOWER) {
+    if (lower.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesEnvPattern(
+  key: string,
+  pattern: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const trimmed = pattern.trim();
+  if (!trimmed) return false;
+  if (trimmed.endsWith('*')) {
+    const prefix = trimmed.slice(0, -1);
+    // Refuse bare `*` or single-character wildcards that would defeat the whitelist.
+    if (prefix.length < 2 || prefix.includes('*')) return false;
+    return platform === 'win32'
+      ? key.toLowerCase().startsWith(prefix.toLowerCase())
+      : key.startsWith(prefix);
+  }
+  if (trimmed.includes('*')) return false;
+  return platform === 'win32'
+    ? key.toLowerCase() === trimmed.toLowerCase()
+    : key === trimmed;
+}
+
+/**
+ * Returns `true` if `key` is permitted to pass from host `process.env` into a managed child
+ * process given the base OS whitelist and optional adapter `passthroughEnvKeys`.
+ * Always returns `false` for hard-denied keys/prefixes.
+ */
+export function isWhitelistedChildEnvKey(
+  key: string,
+  passthroughEnvKeys?: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!key || isDeniedChildEnvKey(key)) {
+    return false;
+  }
+  if (platform === 'win32') {
+    const lower = key.toLowerCase();
+    if (BASE_WHITELIST_KEY_SET_LOWER.has(lower)) {
+      return true;
+    }
+    for (const prefix of BASE_WHITELIST_PREFIXES_LOWER) {
+      if (lower.startsWith(prefix)) {
+        return true;
+      }
+    }
+  } else {
+    if (BASE_WHITELIST_KEY_SET_EXACT.has(key)) {
+      return true;
+    }
+    for (const prefix of BASE_CHILD_ENV_WHITELIST_PREFIXES) {
+      if (key.startsWith(prefix)) {
+        return true;
+      }
+    }
+  }
+  if (passthroughEnvKeys) {
+    for (const pattern of passthroughEnvKeys) {
+      if (matchesEnvPattern(key, pattern, platform)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export interface BuildWhitelistedChildEnvOptions {
+  readonly hostEnv?: Readonly<Record<string, string | undefined>>;
+  readonly passthroughEnvKeys?: readonly string[];
+  readonly overrides?: Readonly<Record<string, string | undefined>>;
+  readonly platform?: NodeJS.Platform;
+}
+
+/**
+ * Builds a least-privilege child process environment from `hostEnv` using the base OS whitelist +
+ * adapter-declared `passthroughEnvKeys`, then merges explicit `overrides` while strictly enforcing
+ * the hard denylist (`MINIMAX_*`, `TINY_BUNNY_*`, `MAVIS_*`, `MCODE_*`, `ELECTRON_*`, `npm_*`,
+ * `NODE_OPTIONS`).
+ */
+export function buildWhitelistedChildEnv(
+  options?: BuildWhitelistedChildEnvOptions,
+): Record<string, string> {
+  const hostEnv = options?.hostEnv ?? process.env;
+  const platform = options?.platform ?? process.platform;
+  const mergedEnv: Record<string, string> = {};
+
+  for (const [k, v] of Object.entries(hostEnv)) {
+    if (v === undefined) continue;
+    if (!isWhitelistedChildEnvKey(k, options?.passthroughEnvKeys, platform)) {
+      continue;
+    }
+    setEnvKeyNormalized(mergedEnv, k, v, platform);
+  }
+
+  for (const [k, v] of Object.entries(options?.overrides ?? {})) {
+    if (isDeniedChildEnvKey(k)) {
+      setEnvKeyNormalized(mergedEnv, k, undefined, platform);
+      continue;
+    }
+    setEnvKeyNormalized(mergedEnv, k, v, platform);
+  }
+
+  return mergedEnv;
+}
+
 const DEFAULT_WIN32_EXEC_EXTS = ['.exe', '.com', '.cmd', '.bat', '.ps1'];
 
 function resolveExecutableOnPath(
@@ -344,7 +553,17 @@ function resolveNodeForShim(
   if (isFileSafe(siblingNode)) {
     return { executable: siblingNode, envPatch: {} };
   }
-  const envNode = env.TINY_BUNNY_NODE_BIN?.trim();
+  const envNode =
+    getEnvCaseInsensitive(
+      env,
+      'TINY_BUNNY_NODE_BIN',
+      process.platform,
+    )?.trim() ||
+    getEnvCaseInsensitive(
+      process.env,
+      'TINY_BUNNY_NODE_BIN',
+      process.platform,
+    )?.trim();
   if (envNode && isFileSafe(envNode)) {
     return { executable: envNode, envPatch: {} };
   }
@@ -1308,15 +1527,12 @@ export class WindowsSafeProcessManager {
       );
     }
 
-    const mergedEnv: Record<string, string> = {};
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v !== undefined) {
-        setEnvKeyNormalized(mergedEnv, k, v, process.platform);
-      }
-    }
-    for (const [k, v] of Object.entries(options.env ?? {})) {
-      setEnvKeyNormalized(mergedEnv, k, v, process.platform);
-    }
+    const mergedEnv = buildWhitelistedChildEnv({
+      hostEnv: process.env,
+      passthroughEnvKeys: options.passthroughEnvKeys,
+      overrides: options.env,
+      platform: process.platform,
+    });
 
     const resolvedCommand = resolveWindowsSafeCommand(
       options.command,
