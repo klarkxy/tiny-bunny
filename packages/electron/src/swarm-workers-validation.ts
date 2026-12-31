@@ -304,11 +304,11 @@ function assertConcurrencyInt(
 function assertLimitRecord(
   value: unknown,
   field: string,
-): Record<string, number> {
+): Record<string, number | null> {
   if (!isPlainRecord(value)) {
     throw new Error(`Invalid ${field}: expected plain object.`);
   }
-  const out: Record<string, number> = {};
+  const out: Record<string, number | null> = {};
   const entries = Object.entries(value);
   if (entries.length > 256) {
     throw new Error(`Invalid ${field}: too many entries.`);
@@ -323,7 +323,10 @@ function assertLimitRecord(
     ) {
       throw new Error(`Invalid ${field} key "${rawKey}".`);
     }
-    const parsedVal = assertConcurrencyInt(rawVal, `${field}["${key}"]`);
+    const parsedVal =
+      rawVal === null
+        ? null
+        : assertConcurrencyInt(rawVal, `${field}["${key}"]`);
     if (Object.hasOwn(out, key) && out[key] !== parsedVal) {
       throw new Error(
         `Invalid ${field}: conflicting values for duplicate key "${key}".`,
@@ -371,11 +374,11 @@ export function assertWorkerConcurrencyUpdateInput(
 
   const out: {
     globalMaxConcurrent?: number;
-    backendLimits?: Record<string, number>;
-    adapterLimits?: Record<string, number>;
-    providerAuthLimits?: Record<string, number>;
-    modelLimits?: Record<string, number>;
-    profileLimits?: Record<string, number>;
+    backendLimits?: Record<string, number | null>;
+    adapterLimits?: Record<string, number | null>;
+    providerAuthLimits?: Record<string, number | null>;
+    modelLimits?: Record<string, number | null>;
+    profileLimits?: Record<string, number | null>;
     externalPoolMaxProcesses?: number;
     externalPoolIdleTtlMs?: number;
   } = {};

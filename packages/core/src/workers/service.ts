@@ -183,6 +183,8 @@ export class WorkerService {
       getAdapter: (backendId) => this.externalAdapters.get(backendId),
       scheduler: this.scheduler,
       resolveProfile: (profileId) => this.registry.getProfile(profileId),
+      isManagedWorktree: (dirPath) =>
+        this.workspaceManager.isManagedWorktree(dirPath),
       manageConcurrency: false,
       ...deps.externalDriverOptions,
     });
@@ -383,7 +385,7 @@ export class WorkerService {
           : {}),
       };
     });
-    this.scheduler.updateConfigAndProfileOverrides(
+    this.scheduler.replaceConfigAndProfileOverrides(
       committed.concurrency,
       this.collectProfileOverrides(),
     );
@@ -408,14 +410,14 @@ export class WorkerService {
         concurrency: validated,
       };
     });
-    return this.scheduler.updateConfigAndProfileOverrides(
+    return this.scheduler.replaceConfigAndProfileOverrides(
       committed.concurrency,
       this.collectProfileOverrides(),
     );
   }
 
   syncConcurrencyFromSettings(config: WorkerConcurrencyConfig): void {
-    this.scheduler.updateConfigAndProfileOverrides(
+    this.scheduler.replaceConfigAndProfileOverrides(
       config,
       this.collectProfileOverrides(),
     );

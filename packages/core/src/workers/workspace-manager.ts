@@ -1125,6 +1125,26 @@ export class WorkspaceManager {
   }
 
   /**
+   * Returns true ONLY when `dirPath` resolves to an isolated Git worktree created and tracked
+   * by this WorkspaceManager under its managed worktree base root. Plain user Git repositories
+   * return `false` so concurrent writers on the same shared repo still acquire the workspace lock.
+   */
+  isManagedWorktree(dirPath: string): boolean {
+    if (!dirPath?.trim()) return false;
+    try {
+      this.assertBaseRootUnchanged();
+      const canonical = canonicalizePathWithExistingAncestor(dirPath);
+      if (!isResolvedPathStrictlyInside(canonical, this.baseRoot)) {
+        return false;
+      }
+      const lookup = this.lookupTrackedRecord(canonical);
+      return lookup.record !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Verifies `candidatePath` is strictly contained beneath `this.baseRoot` (not equal to `baseRoot`
    * and not escaping via `..` or symlinks).
    */

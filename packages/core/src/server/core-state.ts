@@ -1259,6 +1259,16 @@ function formatWishPrompt(
   return lines.join('\n');
 }
 
+/**
+ * Counts native Bunny board tasks that should be mirrored as advisory occupancy in
+ * `WorkerConcurrencyScheduler`. Counts ONLY actively `'running'` tasks (never `'waiting'`).
+ */
+export function countActiveNativeOccupancyTasks(
+  tasks: readonly Pick<Task, 'state' | 'stateUnknown'>[],
+): number {
+  return tasks.filter((t) => !t.stateUnknown && t.state === 'running').length;
+}
+
 export class TinyBunnyCoreEngine {
   readonly dataDir: string;
   readonly statePath: string;
@@ -4251,10 +4261,10 @@ export class TinyBunnyCoreEngine {
   }
 
   private syncNativeBunnyOccupancyMirror(): void {
-    const activeNativeCount = this.state.board.tasks.filter(
-      (t) =>
-        !t.stateUnknown && (t.state === 'running' || t.state === 'waiting'),
-    ).length;
+    // Advisory occupancy mirror: count only actively running native Bunny tasks (not waiting).
+    const activeNativeCount = countActiveNativeOccupancyTasks(
+      this.state.board.tasks,
+    );
     this.workers.scheduler.setExternalOccupancy(
       'native-bunny',
       activeNativeCount > 0 ? { global: activeNativeCount } : {},

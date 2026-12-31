@@ -394,18 +394,27 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
     );
     assert.throws(() => assertSwarmPostMessagePayload('   ', undefined));
 
-    // Concurrency update payload hygiene
+    // Concurrency update payload hygiene (including explicit null key deletion)
     assert.deepEqual(
       assertWorkerConcurrencyUpdateInput({
         globalMaxConcurrent: 8,
         backendLimits: { builtin: 4, 'external-acp': 2 },
+        adapterLimits: { 'acp:claude': null, 'acp:gemini': 3 },
+        providerAuthLimits: { 'minimax:api-key': null },
         externalPoolMaxProcesses: 4,
       }),
       {
         globalMaxConcurrent: 8,
         backendLimits: { builtin: 4, 'external-acp': 2 },
+        adapterLimits: { 'acp:claude': null, 'acp:gemini': 3 },
+        providerAuthLimits: { 'minimax:api-key': null },
         externalPoolMaxProcesses: 4,
       },
+    );
+    assert.throws(() =>
+      assertWorkerConcurrencyUpdateInput({
+        adapterLimits: { 'acp:claude': 0 },
+      }),
     );
     assert.throws(() =>
       assertWorkerConcurrencyUpdateInput({ globalMaxConcurrent: 0 }),

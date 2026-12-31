@@ -28,7 +28,11 @@ import {
   resolveEffectiveProcessEnv,
   truncateUtf8Bytes,
 } from '../adapters/common.js';
-import type { WorkerConcurrencyScheduler } from '../concurrency-scheduler.js';
+import {
+  computeRequiredConcurrencyBuckets,
+  parseBucketDimension,
+  type WorkerConcurrencyScheduler,
+} from '../concurrency-scheduler.js';
 import type {
   AdapterStreamEvent,
   CoreScheduleEvent,
@@ -47,6 +51,8 @@ import type {
 } from '../contracts.js';
 import {
   inferExternalProviderKey,
+  normalizeModelLimitKey,
+  normalizeProviderAuthLimitKey,
   normalizeWorkerProviderId,
 } from '../defaults.js';
 import { inspectGitWorkspace } from '../workspace-manager.js';
@@ -92,6 +98,11 @@ export interface ExternalAgentWorkerDriverDeps {
   ) => ExternalAgentAdapter | undefined;
   readonly scheduler?: WorkerConcurrencyScheduler;
   readonly resolveProfile?: (profileId: string) => WorkerProfile | undefined;
+  /**
+   * Checks whether `dirPath` is a system-managed isolated worktree (e.g. `WorkspaceManager.isManagedWorktree`).
+   * Plain Git repositories are NOT treated as isolated worktrees so concurrent writers share the workspace lock.
+   */
+  readonly isManagedWorktree?: (dirPath: string) => boolean;
   /**
    * When true, `startTurn()` automatically acquires/manages a `SlotLease` on `scheduler` unless
    * `request.lease` is supplied. Defaults to `false` when wired inside `WorkerService` so
@@ -711,18 +722,25 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
 
   private resolveRateLimitBucketKey(
     target: ExternalWorkerTargetSpec,
+    allowedBuckets: readonly string[],
     bucketHint?: string,
   ): string {
     const trimmedHint = bucketHint?.trim();
-    if (
-      trimmedHint &&
-      (trimmedHint.startsWith('provider:') ||
-        trimmedHint.startsWith('model:') ||
-        trimmedHint.startsWith('adapter:') ||
-        trimmedHint.startsWith('profile:') ||
-        trimmedHint.startsWith('backend:'))
-    ) {
-      return trimmedHint;
+    if (trimmedHint) {
+      const normalizedHint = trimmedHint.startsWith('provider:')
+        ? `provider:${normalizeProviderAuthLimitKey(trimmedHint.slice('provider:'.length))}`
+        : trimmedHint.startsWith('model:')
+          ? `model:${normalizeModelLimitKey(trimmedHint.slice('model:'.length))}`
+          : trimmedHint;
+      const dim = parseBucketDimension(normalizedHint);
+      if (
+        dim !== 'global' &&
+        dim !== 'workspace' &&
+        dim !== 'external-pool' &&
+        allowedBuckets.includes(normalizedHint)
+      ) {
+        return normalizedHint;
+      }
     }
     const providerId = target.model?.providerId
       ? normalizeWorkerProviderId(target.model.providerId)
@@ -804,24 +822,22 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
       Boolean(this.deps.scheduler) &&
       (request.acquireLease === true || this.deps.manageConcurrency === true);
 
+    const isIsolatedWorktree =
+      request.isIsolatedGitWorktree ??
+      this.deps.isManagedWorktree?.(request.workspaceDir) ??
+      false;
+
     let ownedLease: SlotLease | undefined;
     if (shouldAcquireLease && this.deps.scheduler) {
-      const profile = this.deps.resolveProfile?.(request.profileId);
-      const isGit =
-        request.isIsolatedGitWorktree ??
-        inspectGitWorkspace(request.workspaceDir).isGit;
       const acq = this.deps.scheduler.tryAcquireOrEnqueue({
         runId: request.runId,
         profileId: request.profileId,
         target: effectiveTarget,
         access: effectiveAccess,
         workspaceDir: request.workspaceDir,
-        isIsolatedGitWorktree: isGit,
+        isIsolatedGitWorktree: isIsolatedWorktree,
         priority: request.priority,
         waitingSlotPolicy: adapter.waitingSlotPolicy,
-        ...(profile?.maxConcurrencyOverride !== undefined
-          ? { profileMaxConcurrencyOverride: profile.maxConcurrencyOverride }
-          : {}),
         signal: request.signal,
         onScheduleEvent: hooks.onScheduleEvent,
       });
@@ -829,6 +845,15 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
     }
 
     const activeLease = ownedLease ?? request.lease;
+    const allowedRateLimitBuckets =
+      activeLease?.buckets ??
+      computeRequiredConcurrencyBuckets({
+        profileId: request.profileId,
+        target: effectiveTarget,
+        access: effectiveAccess,
+        workspaceDir: request.workspaceDir,
+        isIsolatedGitWorktree: isIsolatedWorktree,
+      });
     const turnAbort = new AbortController();
     const workspaceAbs = path.resolve(request.workspaceDir);
     const extraSecrets = this.deps.extraSecrets?.() ?? [];
@@ -942,14 +967,17 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
         if (event.type === 'rate_limited') {
           const bucketKey = this.resolveRateLimitBucketKey(
             effectiveTarget,
+            allowedRateLimitBuckets,
             event.bucketHint,
           );
-          this.deps.scheduler?.recordRateLimit(
-            bucketKey,
-            event.retryAfterMs !== undefined
-              ? { retryAfterMs: event.retryAfterMs }
-              : undefined,
-          );
+          if (shouldAcquireLease || !hooks.onStreamEvent) {
+            this.deps.scheduler?.recordRateLimit(
+              bucketKey,
+              event.retryAfterMs !== undefined
+                ? { retryAfterMs: event.retryAfterMs }
+                : undefined,
+            );
+          }
           safeEmitStream(hooks, {
             ...event,
             bucketHint: bucketKey,
@@ -1121,13 +1149,21 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
 
     this.activeTurns.set(request.runId, { cancel });
 
+    const adapterTerminateTree =
+      adapterHandle.terminateTree?.bind(adapterHandle);
     return {
       runId: request.runId,
       get sessionId() {
         return adapterHandle.sessionId;
       },
+      ...(adapterHandle.pid !== undefined ? { pid: adapterHandle.pid } : {}),
       done,
       cancel,
+      ...(adapterTerminateTree
+        ? {
+            terminateTree: (reason?: string) => adapterTerminateTree(reason),
+          }
+        : {}),
     };
   }
 

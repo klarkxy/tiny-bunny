@@ -295,16 +295,24 @@ function assertPositiveConcurrencyInt(
   return value;
 }
 
-function validateLimitRecord(
+function mergeValidatedLimitRecord(
   raw: unknown,
+  base: Readonly<Record<string, number>>,
   field: string,
   normalizeKey?: (rawKey: string) => string,
 ): Record<string, number> {
-  if (raw === undefined) return {};
+  if (raw === undefined) return { ...base };
   if (!isPlainRecord(raw)) {
     throw new HttpError(400, 'VALIDATION_ERROR', `${field} must be an object.`);
   }
   const out: Record<string, number> = {};
+  for (const [baseKey, baseVal] of Object.entries(base)) {
+    const key = normalizeKey ? normalizeKey(baseKey.trim()) : baseKey.trim();
+    if (key) {
+      out[key] = baseVal;
+    }
+  }
+  const seenInPatch = new Map<string, number | null>();
   for (const [rawKey, val] of Object.entries(raw)) {
     const trimmed = rawKey.trim();
     const key = normalizeKey ? normalizeKey(trimmed) : trimmed;
@@ -315,14 +323,27 @@ function validateLimitRecord(
         `Invalid key "${rawKey}" in ${field}.`,
       );
     }
+    if (val === null) {
+      if (seenInPatch.has(key) && seenInPatch.get(key) !== null) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          `Conflicting concurrency limits in ${field} for canonical key "${key}".`,
+        );
+      }
+      seenInPatch.set(key, null);
+      delete out[key];
+      continue;
+    }
     const parsedVal = assertPositiveConcurrencyInt(val, `${field}["${key}"]`);
-    if (Object.hasOwn(out, key) && out[key] !== parsedVal) {
+    if (seenInPatch.has(key) && seenInPatch.get(key) !== parsedVal) {
       throw new HttpError(
         400,
         'VALIDATION_ERROR',
         `Conflicting concurrency limits in ${field} for canonical key "${key}".`,
       );
     }
+    seenInPatch.set(key, parsedVal);
     out[key] = parsedVal;
   }
   return out;
@@ -439,6 +460,7 @@ export function validateWorkerConcurrencyConfig(
     );
   }
   const defaults = base ?? createDefaultWorkerConcurrencyConfig();
+  const mergeRecordWithBase = base !== undefined;
 
   const globalMaxConcurrent =
     raw.globalMaxConcurrent !== undefined
@@ -450,18 +472,27 @@ export function validateWorkerConcurrencyConfig(
 
   const backendLimits =
     raw.backendLimits !== undefined
-      ? validateLimitRecord(raw.backendLimits, 'concurrency.backendLimits')
+      ? mergeValidatedLimitRecord(
+          raw.backendLimits,
+          mergeRecordWithBase ? defaults.backendLimits : {},
+          'concurrency.backendLimits',
+        )
       : { ...defaults.backendLimits };
 
   const adapterLimits =
     raw.adapterLimits !== undefined
-      ? validateLimitRecord(raw.adapterLimits, 'concurrency.adapterLimits')
+      ? mergeValidatedLimitRecord(
+          raw.adapterLimits,
+          mergeRecordWithBase ? defaults.adapterLimits : {},
+          'concurrency.adapterLimits',
+        )
       : { ...defaults.adapterLimits };
 
   const providerAuthLimits =
     raw.providerAuthLimits !== undefined
-      ? validateLimitRecord(
+      ? mergeValidatedLimitRecord(
           raw.providerAuthLimits,
+          mergeRecordWithBase ? defaults.providerAuthLimits : {},
           'concurrency.providerAuthLimits',
           normalizeProviderAuthLimitKey,
         )
@@ -469,12 +500,21 @@ export function validateWorkerConcurrencyConfig(
 
   const modelLimits =
     raw.modelLimits !== undefined
-      ? validateLimitRecord(raw.modelLimits, 'concurrency.modelLimits')
+      ? mergeValidatedLimitRecord(
+          raw.modelLimits,
+          mergeRecordWithBase ? defaults.modelLimits : {},
+          'concurrency.modelLimits',
+          normalizeModelLimitKey,
+        )
       : { ...defaults.modelLimits };
 
   const profileLimits =
     raw.profileLimits !== undefined
-      ? validateLimitRecord(raw.profileLimits, 'concurrency.profileLimits')
+      ? mergeValidatedLimitRecord(
+          raw.profileLimits,
+          mergeRecordWithBase ? defaults.profileLimits : {},
+          'concurrency.profileLimits',
+        )
       : { ...defaults.profileLimits };
 
   const externalPoolMaxProcesses =
