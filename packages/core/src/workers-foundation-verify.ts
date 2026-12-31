@@ -32,6 +32,7 @@ import {
 } from './data-dir.js';
 import { createTinyBunnyRuntimeHost } from './runtime-host.js';
 import type { RunnableCliModelCatalog } from './server/cli-account-service.js';
+import { countActiveNativeOccupancyTasks } from './server/core-state.js';
 import { startCoreServer } from './server/http-server.js';
 import { SettingsStore } from './server/settings-store.js';
 import { HttpError } from './server/validation.js';
@@ -44,6 +45,7 @@ import {
   createDefaultWorkerSettings,
   defaultIsPidAlive,
   type ExternalAgentAdapter,
+  ExternalAgentWorkerDriver,
   resolveWindowsSafeCommand,
   sanitizeStoredWorkerSettings,
   toPublicExternalWorkerProbe,
@@ -1058,14 +1060,14 @@ async function testConcurrencySchedulerAll8Dimensions(
   const newcomerLease = await lowNewcomer.wait;
   newcomerLease.release();
 
-  // P2 regression: getOccupancySnapshot() reflects active profileMaxConcurrencyOverride limit.
+  // Single source of truth for profile limit: registryOverride ?? profileLimits[id] ?? globalMaxConcurrent.
   scheduler.updateConfig({ globalMaxConcurrent: 4 });
+  scheduler.setProfileConcurrencyOverrides({ 'custom-tight-profile': 1 });
   const overrideRun = scheduler.tryAcquireOrEnqueue({
     runId: 'override-limit-run',
     profileId: 'custom-tight-profile',
     target: builtinTarget,
     access: 'read',
-    profileMaxConcurrencyOverride: 1,
   });
   assert.equal(overrideRun.acquired, true);
   const overrideBucket = scheduler
@@ -1073,6 +1075,7 @@ async function testConcurrencySchedulerAll8Dimensions(
     .buckets.find((b) => b.bucketKey === 'profile:custom-tight-profile');
   assert.equal(overrideBucket?.limit, 1);
   overrideRun.lease.release();
+  scheduler.setProfileConcurrencyOverrides({});
 
   scheduler.dispose();
 }
@@ -3143,7 +3146,8 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       ra.lease.release();
     }
 
-    // P2 928924a59fc6: removed profile override reflects updated profile limit in snapshot.
+    // Single source of truth for profile limit: registryOverride ?? profileLimits[id] ?? globalMaxConcurrent,
+    // and queued waiters dynamically read live limits without caching stale values!
     const schedOverride = new WorkerConcurrencyScheduler({
       config: {
         ...createDefaultWorkerConcurrencyConfig(),
@@ -3151,11 +3155,11 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
         profileLimits: { p: 3 },
       },
     });
+    schedOverride.setProfileConcurrencyOverrides({ p: 1 });
     const o1 = schedOverride.tryAcquireOrEnqueue({
       runId: 'o1',
       profileId: 'p',
       access: 'read',
-      profileMaxConcurrencyOverride: 1,
       target: {
         kind: 'builtin',
         providerId: 'minimax',
@@ -3173,14 +3177,17 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       },
     });
     assert.equal(o1.acquired, true);
-    assert.equal(o2.acquired, true);
+    assert.equal(o2.acquired, false);
+    // Removing registry override immediately falls back to profileLimits.p (3) and wakes o2!
+    schedOverride.setProfileConcurrencyOverrides({});
+    const o2Lease = await o2.wait;
     const pBucket = schedOverride
       .getOccupancySnapshot()
       .buckets.find((bucket) => bucket.bucketKey === 'profile:p');
     assert.equal(pBucket?.limit, 3);
     assert.equal(pBucket?.active, 2);
     if (o1.acquired) o1.lease.release();
-    if (o2.acquired) o2.lease.release();
+    o2Lease.release();
   }
 
   // 4. BuiltinPiWorkerDriver P1s (8bca8c0f527e, 47d9c21ae23d, b05c61f79d87, 4e6c446fcca5, 3cdfd193351b) & P2s.
@@ -4233,6 +4240,475 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
   }
 }
 
+async function testWpBSchedulerAndLeaseCorrectness(
+  dataDir: string,
+): Promise<void> {
+  const virtualNow = 2_000_000;
+  const dirA = path.join(dataDir, 'wpb-ws-parent');
+  const dirSub = path.join(dirA, 'nested-child');
+  const dirSibling = path.join(dataDir, 'wpb-ws-parent-sibling');
+  mkdirSync(dirSub, { recursive: true });
+  mkdirSync(dirSibling, { recursive: true });
+
+  const builtinTarget = {
+    kind: 'builtin' as const,
+    providerId: 'minimax',
+    modelId: 'MiniMax-M2.5',
+  };
+
+  // 1. Builtin writer A suspended under 'release-all' MUST retain workspace:* lock so writer B stays queued!
+  {
+    const sched = new WorkerConcurrencyScheduler({
+      config: {
+        ...createDefaultWorkerConcurrencyConfig(),
+        globalMaxConcurrent: 4,
+      },
+      now: () => virtualNow,
+    });
+    const writerA = sched.tryAcquireOrEnqueue({
+      runId: 'wpb-writer-a',
+      profileId: 'builtin:worker',
+      target: builtinTarget,
+      access: 'read-write',
+      workspaceDir: dirA,
+      isIsolatedGitWorktree: false,
+      waitingSlotPolicy: 'release-all',
+    });
+    assert.equal(writerA.acquired, true);
+
+    const writerB = sched.tryAcquireOrEnqueue({
+      runId: 'wpb-writer-b',
+      profileId: 'builtin:worker',
+      target: builtinTarget,
+      access: 'read-write',
+      workspaceDir: dirA,
+      isIsolatedGitWorktree: false,
+      waitingSlotPolicy: 'release-all',
+    });
+    assert.equal(writerB.acquired, false);
+    assert.ok(writerB.blockedBy.some((b) => b.startsWith('workspace:')));
+
+    const released = writerA.lease.suspendForWaiting();
+    assert.ok(
+      released.includes('global'),
+      'suspendForWaiting should release LLM/quota global bucket',
+    );
+    assert.ok(
+      !released.some((b) => b.startsWith('workspace:')),
+      'suspendForWaiting must NEVER release workspace:* write lock even under release-all',
+    );
+    assert.equal(
+      sched.getOccupancySnapshot().queuedCount,
+      1,
+      'Same-directory writer B must remain queued while writer A is suspended in approval',
+    );
+
+    writerA.lease.release();
+    const leaseB = await writerB.wait;
+    leaseB.release();
+    sched.dispose();
+  }
+
+  // 2. Workspace bucket prefix conflict (parent <-> child blocks, sibling does NOT block)
+  {
+    const sched = new WorkerConcurrencyScheduler({
+      config: {
+        ...createDefaultWorkerConcurrencyConfig(),
+        globalMaxConcurrent: 4,
+      },
+      now: () => virtualNow,
+    });
+    const parentWriter = sched.tryAcquireOrEnqueue({
+      runId: 'wpb-parent',
+      profileId: 'builtin:worker',
+      target: builtinTarget,
+      access: 'read-write',
+      workspaceDir: dirA,
+      isIsolatedGitWorktree: false,
+    });
+    assert.equal(parentWriter.acquired, true);
+
+    const childWriter = sched.tryAcquireOrEnqueue({
+      runId: 'wpb-child',
+      profileId: 'builtin:worker',
+      target: builtinTarget,
+      access: 'read-write',
+      workspaceDir: dirSub,
+      isIsolatedGitWorktree: false,
+    });
+    assert.equal(
+      childWriter.acquired,
+      false,
+      'Child workspace write must be blocked while parent workspace write lock is held',
+    );
+    assert.ok(childWriter.blockedBy.some((b) => b.startsWith('workspace:')));
+
+    // Sibling with shared string prefix (`wpb-ws-parent-sibling` vs `wpb-ws-parent`) must NOT conflict!
+    const siblingWriter = sched.tryAcquireOrEnqueue({
+      runId: 'wpb-sibling',
+      profileId: 'builtin:worker',
+      target: builtinTarget,
+      access: 'read-write',
+      workspaceDir: dirSibling,
+      isIsolatedGitWorktree: false,
+    });
+    assert.equal(
+      siblingWriter.acquired,
+      true,
+      'Sibling directory with similar name prefix must NOT conflict on workspace write lock',
+    );
+    siblingWriter.lease.release();
+
+    // Release parent -> child acquires -> now a new parent writer must be blocked by child!
+    parentWriter.lease.release();
+    const childLease = await childWriter.wait;
+    const parentWriter2 = sched.tryAcquireOrEnqueue({
+      runId: 'wpb-parent-2',
+      profileId: 'builtin:worker',
+      target: builtinTarget,
+      access: 'read-write',
+      workspaceDir: dirA,
+      isIsolatedGitWorktree: false,
+    });
+    assert.equal(
+      parentWriter2.acquired,
+      false,
+      'Parent workspace write must be blocked while child workspace write lock is held',
+    );
+    childLease.release();
+    const parentLease2 = await parentWriter2.wait;
+    parentLease2.release();
+    sched.dispose();
+  }
+
+  // 3. Partial concurrency config update preserves defaults & explicit null deletes key
+  {
+    const base = createDefaultWorkerConcurrencyConfig();
+    const partial = validateWorkerConcurrencyConfig(
+      {
+        adapterLimits: { 'acp:claude': 3 },
+        providerAuthLimits: { 'minimax:api-key': 1 },
+        backendLimits: { builtin: 6 },
+      },
+      base,
+    );
+    assert.equal(partial.adapterLimits['acp:claude'], 3);
+    assert.equal(
+      partial.adapterLimits['acp:gemini'],
+      base.adapterLimits['acp:gemini'],
+      'Partial adapterLimits update must preserve default entries for omitted adapters',
+    );
+    assert.equal(
+      partial.providerAuthLimits['*:local-cli-session'],
+      base.providerAuthLimits['*:local-cli-session'],
+      'Partial providerAuthLimits update must preserve default wildcard entries',
+    );
+    assert.equal(
+      partial.backendLimits['external-acp'],
+      base.backendLimits['external-acp'],
+      'Partial backendLimits update must preserve omitted backend defaults',
+    );
+
+    const removed = validateWorkerConcurrencyConfig(
+      {
+        adapterLimits: { 'acp:claude': null },
+      },
+      partial,
+    );
+    assert.equal(
+      Object.hasOwn(removed.adapterLimits, 'acp:claude'),
+      false,
+      'Explicit null in partial concurrency update must delete the key',
+    );
+    assert.equal(
+      removed.adapterLimits['acp:gemini'],
+      base.adapterLimits['acp:gemini'],
+      'Deleting one key with null must preserve sibling keys',
+    );
+  }
+
+  // 4. 429 retryAfterMs cap increased to 10 minutes (600_000ms), cooldown timer re-arms when
+  //    now < untilMs, and BuiltinPiWorkerDriver emits rate_limited on 429
+  {
+    let rearmClock = virtualNow;
+    const sched = new WorkerConcurrencyScheduler({ now: () => rearmClock });
+    const cd5m = sched.recordRateLimit('provider:minimax:api-key', {
+      retryAfterMs: 300_000,
+    });
+    assert.equal(
+      cd5m.cooldownUntilMs,
+      rearmClock + 300_000,
+      'Explicit retryAfterMs up to 10 minutes must not be clamped to 60s',
+    );
+    const cd15m = sched.recordRateLimit('provider:anthropic:api-key', {
+      retryAfterMs: 900_000,
+    });
+    assert.equal(
+      cd15m.cooldownUntilMs,
+      rearmClock + 600_000,
+      'Explicit retryAfterMs must be capped at 10 minutes (600_000ms)',
+    );
+
+    // Cooldown expiry timer re-arm check: timer fires while virtual clock is still behind untilMs,
+    // re-arms itself, and drains waiter once clock reaches untilMs (without manual tick()).
+    sched.clearRateLimit('provider:minimax:api-key');
+    sched.recordRateLimit('provider:minimax:api-key', { retryAfterMs: 25 });
+    const blockedByRl = sched.tryAcquireOrEnqueue({
+      runId: 'wpb-rearm-waiter',
+      profileId: 'builtin:worker',
+      target: builtinTarget,
+      access: 'read',
+    });
+    assert.equal(blockedByRl.acquired, false);
+    // Let first 25ms timer fire while rearmClock has NOT advanced -> must stay queued & re-arm!
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sched.getOccupancySnapshot().queuedCount, 1);
+    // Now advance rearmClock past untilMs -> re-armed timer wakes waiter automatically!
+    rearmClock += 30;
+    const rearmedLease = await Promise.race([
+      blockedByRl.wait,
+      new Promise<never>((_, reject) =>
+        setTimeout(
+          () =>
+            reject(
+              new Error('Re-armed cooldown timer did not wake queued waiter'),
+            ),
+          1_500,
+        ),
+      ),
+    ]);
+    assert.equal(rearmedLease.runId, 'wpb-rearm-waiter');
+    rearmedLease.release();
+    sched.dispose();
+
+    const rateLimitEvents: Array<{
+      readonly bucketHint?: string;
+      readonly retryAfterMs?: number;
+    }> = [];
+    const mockCli429: BuiltinPiCliServiceLike = {
+      createSession: async () => ({ sessionId: 'sess-429' }),
+      listModels: async () => [
+        { providerId: 'minimax_api', modelId: 'MiniMax-M2.5', selected: true },
+      ],
+      selectModel: async () => true,
+      sendMessage: async () => ({
+        ok: true,
+        source: [
+          {
+            dataJson: JSON.stringify({
+              type: 'error',
+              message:
+                'HTTP 429 Too Many Requests: rate limit exceeded, retry after 3s',
+            }),
+          },
+        ],
+      }),
+      abortSession: async () => ({ success: true }),
+    };
+    const driver429 = new BuiltinPiWorkerDriver({
+      getCliService: async () => mockCli429,
+      bindSessionPermissionHandler: () => () => undefined,
+    });
+    const handle = await driver429.startTurn(
+      {
+        runId: 'builtin-429-run',
+        profileId: 'builtin:worker',
+        prompt: 'Trigger 429',
+        workspaceDir: dirA,
+        access: 'read',
+        target: {
+          kind: 'builtin',
+          providerId: 'minimax_api',
+          modelId: 'MiniMax-M2.5',
+          agentName: 'planner',
+        },
+      },
+      {
+        requestPermission: async () => 'deny',
+        onStreamEvent: (ev) => {
+          if (ev.type === 'rate_limited') {
+            rateLimitEvents.push({
+              bucketHint: ev.bucketHint,
+              retryAfterMs: ev.retryAfterMs,
+            });
+          }
+        },
+      },
+    );
+    const res = await handle.done;
+    assert.equal(res.status, 'failed');
+    assert.equal(
+      rateLimitEvents.length,
+      1,
+      'BuiltinPiWorkerDriver must emit rate_limited stream event on 429 errors',
+    );
+    assert.equal(rateLimitEvents[0]?.bucketHint, 'provider:minimax:api-key');
+    assert.equal(rateLimitEvents[0]?.retryAfterMs, 3_000);
+  }
+
+  // 5. ExternalAgentWorkerDriver treats plain Git repos as shared (acquires workspace lock)
+  //    and ONLY skips workspace lock for WorkspaceManager-managed isolated worktrees!
+  {
+    const extTestRoot = path.join(dataDir, 'wpb-ext-isolation');
+    const plainRepo = path.join(extTestRoot, 'plain-git-repo');
+    mkdirSync(plainRepo, { recursive: true });
+    runGitChecked(plainRepo, ['init']);
+    runGitChecked(plainRepo, [
+      'config',
+      'user.email',
+      'verify@tiny-bunny.local',
+    ]);
+    runGitChecked(plainRepo, ['config', 'user.name', 'Tiny Bunny Verify']);
+    writeFileSync(path.join(plainRepo, 'a.txt'), 'hello\n', 'utf8');
+    runGitChecked(plainRepo, ['add', 'a.txt']);
+    runGitChecked(plainRepo, ['commit', '-m', 'init']);
+
+    const wsMgr = new WorkspaceManager({ dataDir: extTestRoot });
+    assert.equal(
+      wsMgr.isManagedWorktree(plainRepo),
+      false,
+      'Plain user Git repository must NOT be treated as a managed isolated worktree',
+    );
+    const managedWt = wsMgr.createWorktree({
+      ownerId: 'wpb-ext-1',
+      label: 'ext-worker',
+      sourcePath: plainRepo,
+    });
+    assert.equal(
+      wsMgr.isManagedWorktree(managedWt.path),
+      true,
+      'WorkspaceManager-created worktree MUST be recognized as a managed isolated worktree',
+    );
+
+    const extSched = new WorkerConcurrencyScheduler({
+      config: {
+        ...createDefaultWorkerConcurrencyConfig(),
+        globalMaxConcurrent: 4,
+      },
+    });
+    let releaseFirst!: () => void;
+    const firstHold = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    let secondStarted = false;
+    const stubAdapter: ExternalAgentAdapter = {
+      backendId: 'acp:gemini',
+      waitingSlotPolicy: 'release-llm-keep-process',
+      processOwnership: 'per-session',
+      probe: async () => ({
+        backendId: 'acp:gemini',
+        available: true,
+        healthy: true,
+        authStatus: 'ready',
+        supportsDynamicModel: true,
+        supportsEffort: false,
+        checkedAt: new Date().toISOString(),
+      }),
+      startTurn: async (req) => {
+        if (req.runId === 'ext-plain-2') {
+          secondStarted = true;
+        }
+        return {
+          runId: req.runId,
+          done: (async () => {
+            if (req.runId === 'ext-plain-1') {
+              await firstHold;
+            }
+            return {
+              runId: req.runId,
+              status: 'completed' as const,
+              text: 'ok',
+            };
+          })(),
+          cancel: async () => ({ confirmed: true }),
+        };
+      },
+      dispose: async () => undefined,
+    };
+
+    const extDriver = new ExternalAgentWorkerDriver({
+      getAdapter: (id) => (id === 'acp:gemini' ? stubAdapter : undefined),
+      scheduler: extSched,
+      isManagedWorktree: (dir) => wsMgr.isManagedWorktree(dir),
+      manageConcurrency: true,
+    });
+    const extTarget = {
+      kind: 'external' as const,
+      backendId: 'acp:gemini' as const,
+      authMode: 'api-key' as const,
+      access: 'read-write' as const,
+      sandboxMode: 'workspace-write' as const,
+      approvalPolicy: 'host-interactive' as const,
+    };
+
+    const h1 = await extDriver.startTurn(
+      {
+        runId: 'ext-plain-1',
+        profileId: 'ext-gem',
+        prompt: 'Write 1',
+        workspaceDir: plainRepo,
+        access: 'read-write',
+        target: extTarget,
+      },
+      { requestPermission: async () => 'deny' },
+    );
+    const h2Promise = extDriver.startTurn(
+      {
+        runId: 'ext-plain-2',
+        profileId: 'ext-gem',
+        prompt: 'Write 2',
+        workspaceDir: plainRepo,
+        access: 'read-write',
+        target: extTarget,
+      },
+      { requestPermission: async () => 'deny' },
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      secondStarted,
+      false,
+      'Second external writer on the same plain Git repo MUST queue on workspace write lock',
+    );
+    assert.equal(extSched.getOccupancySnapshot().queuedCount, 1);
+
+    releaseFirst();
+    await h1.done;
+    const h2 = await h2Promise;
+    await h2.done;
+    assert.equal(secondStarted, true);
+    assert.equal(extSched.getOccupancySnapshot().globalActive, 0);
+
+    wsMgr.cleanupWorktree({
+      kind: 'share',
+      path: managedWt.path,
+      sourcePath: plainRepo,
+      baseRevision: managedWt.baseRevision,
+      branch: managedWt.branch,
+      lifecycle: 'retained',
+      hasActiveOwner: false,
+      force: true,
+    });
+    extSched.dispose();
+  }
+
+  // 6. Native Bunny occupancy mirror counts ONLY 'running' tasks, NOT 'waiting' tasks!
+  {
+    const count = countActiveNativeOccupancyTasks([
+      { state: 'running' },
+      { state: 'waiting' },
+      { state: 'queued' },
+      { state: 'running', stateUnknown: true },
+      { state: 'completed' },
+      { state: 'running' },
+    ]);
+    assert.equal(
+      count,
+      2,
+      'Native Bunny occupancy mirror must count ONLY known running tasks, NOT waiting/queued/unknown tasks',
+    );
+  }
+}
+
 async function main(): Promise<void> {
   // Isolate from inherited host user data directories, credentials, and Git repo selectors
   // so standalone `pnpm run verify:workers` can NEVER touch or delete user data or external repos.
@@ -4290,6 +4766,10 @@ async function main(): Promise<void> {
     {
       name: '9. Margo P0/P1/P2 hardening regressions (recovery, worktree ownership, permissions, stream EOF, shim args)',
       fn: () => testMargoHardeningRegressions(dataDir),
+    },
+    {
+      name: '10. WP-B scheduler & lease correctness (workspace lock on suspend, prefix conflict, partial config merge, 429 cap & builtin detection)',
+      fn: () => testWpBSchedulerAndLeaseCorrectness(dataDir),
     },
   ];
 

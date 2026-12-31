@@ -1045,6 +1045,94 @@ export class WindowsSafeProcessManager {
     liveProcessManagerInstanceIds.add(this.instanceId);
   }
 
+  /** Checks whether an OS PID is currently alive using this manager's liveness checker. */
+  isPidAlive(pid: number): boolean {
+    return this.checkPidAlive(pid);
+  }
+
+  /** Returns live PID & liveness info for an active/tracked runId, or undefined if not tracked. */
+  getRunProcessInfo(
+    runId: string,
+  ): { readonly pid: number; readonly alive: boolean } | undefined {
+    const handle = this.activeHandles.get(runId);
+    if (handle) {
+      return { pid: handle.pid, alive: this.checkPidAlive(handle.pid) };
+    }
+    const rec = this.tracked.get(runId);
+    if (rec) {
+      return { pid: rec.pid, alive: this.checkPidAlive(rec.pid) };
+    }
+    return undefined;
+  }
+
+  /** Returns true when this process manager still holds an active or starting handle for `runId`. */
+  hasActiveRun(runId: string): boolean {
+    return (
+      this.activeHandles.has(runId) ||
+      this.startingTerminators.has(runId) ||
+      this.tracked.has(runId)
+    );
+  }
+
+  /**
+   * Escalates directly to process-tree termination for an unconfirmed/hung runId.
+   * Pooled daemons are never tree-killed here; non-tracked runs return `{ confirmed: true }`.
+   */
+  async forceTerminateRun(
+    runId: string,
+    reason = 'force_terminate_unconfirmed',
+  ): Promise<{ readonly confirmed: boolean }> {
+    const handle = this.activeHandles.get(runId);
+    if (handle) {
+      const res = await handle.terminateTree(reason);
+      if (res.confirmed) {
+        this.activeHandles.delete(runId);
+        this.tracked.delete(runId);
+        try {
+          this.persistTrackedRuns();
+        } catch {
+          // best-effort
+        }
+      }
+      return res;
+    }
+    const starting = this.startingTerminators.get(runId);
+    if (starting) {
+      return starting(reason);
+    }
+    const rec = this.tracked.get(runId);
+    if (!rec) {
+      return { confirmed: true };
+    }
+    if (rec.ownership === 'pooled-daemon') {
+      return { confirmed: !this.checkPidAlive(rec.pid) };
+    }
+    if (!this.checkPidAlive(rec.pid)) {
+      this.tracked.delete(runId);
+      try {
+        this.persistTrackedRuns();
+      } catch {
+        // best-effort
+      }
+      return { confirmed: true };
+    }
+    try {
+      await this.killTree(rec.pid);
+    } catch {
+      // verify death below
+    }
+    const confirmed = await this.waitForPidDeath(rec.pid, 2_000);
+    if (confirmed) {
+      this.tracked.delete(runId);
+      try {
+        this.persistTrackedRuns();
+      } catch {
+        // best-effort
+      }
+    }
+    return { confirmed };
+  }
+
   private async getOwnerStartTimeMs(): Promise<number | undefined> {
     if (this.cachedOwnerStartTimeMs !== undefined) {
       return this.cachedOwnerStartTimeMs;

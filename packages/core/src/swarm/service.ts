@@ -66,6 +66,7 @@ import {
   collectWorktreeDiffStatSafe,
   type ExternalWorkerDriverResolver,
   SwarmScheduler,
+  type SwarmSchedulerOptions,
 } from './scheduler.js';
 import {
   computeSwarmMemberCounts,
@@ -99,7 +100,7 @@ export type SwarmCoreEventPayload =
   | {
       readonly type: 'swarm.monitor.alert';
       readonly swarmId: string;
-      readonly reason: 'ping-pong' | 'stall';
+      readonly reason: 'ping-pong' | 'stall' | 'scheduler-error';
       readonly detail: string;
     };
 
@@ -142,6 +143,10 @@ export interface SwarmServiceDeps {
   readonly externalDriverResolver?: ExternalWorkerDriverResolver;
   readonly defaultDecisionTimeoutMs?: number;
   readonly shutdownAbortTimeoutMs?: number;
+  readonly schedulerOptions?: Pick<
+    SwarmSchedulerOptions,
+    'unconfirmedReapIntervalMs' | 'unconfirmedMaxAgeMs' | 'isPidAlive' | 'now'
+  >;
   readonly monitorOptions?: Pick<
     SwarmMonitorOptions,
     | 'pingPongThreshold'
@@ -419,6 +424,7 @@ export class SwarmService {
       ...(deps.shutdownAbortTimeoutMs !== undefined
         ? { shutdownAbortTimeoutMs: deps.shutdownAbortTimeoutMs }
         : {}),
+      ...deps.schedulerOptions,
       hooks: {
         onMemberUpdated: (member) => {
           this.emitEvent({ type: 'swarm.member.updated', member });
@@ -432,6 +438,20 @@ export class SwarmService {
         isMemberSwitching: (memberId) => this.switchingMembers.has(memberId),
         hasUnthrottledPendingDelivery: (swarmId, memberId) =>
           this.monitor.hasUnthrottledPendingDelivery(swarmId, memberId),
+        onPostSystemNotice: (notice) => {
+          this.postSystemMessage(notice.swarmId, {
+            text: notice.body,
+            ...(notice.metadata ? { metadata: notice.metadata } : {}),
+          });
+        },
+        onSchedulerError: (info) => {
+          this.emitEvent({
+            type: 'swarm.monitor.alert',
+            swarmId: info.swarmId,
+            reason: 'scheduler-error',
+            detail: `Scheduler error on member "${info.memberId}" (run ${info.runId}): ${info.error}`,
+          });
+        },
       },
     });
 
@@ -572,18 +592,13 @@ export class SwarmService {
       let bottleneckAvailable = globalAvailable;
       let profileLimit = workerService.scheduler.getBucketLimit(
         `profile:${profile.id}`,
-        profile.maxConcurrencyOverride,
       );
       let profileActive = 0;
 
       for (const bucketKey of buckets) {
         const occ = bucketMap.get(bucketKey);
         const limit =
-          occ?.limit ??
-          workerService.scheduler.getBucketLimit(
-            bucketKey,
-            profile.maxConcurrencyOverride,
-          );
+          occ?.limit ?? workerService.scheduler.getBucketLimit(bucketKey);
         const used = (occ?.active ?? 0) + (occ?.mirroredActive ?? 0);
         const cooledDown = Boolean(occ?.cooldownUntil);
         const avail = cooledDown ? 0 : Math.max(0, limit - used);
@@ -2077,6 +2092,10 @@ export class SwarmService {
     }
 
     this.store.deleteSwarm(swarmId);
+    this.scheduler.cleanupSwarmRuns(
+      swarmId,
+      members.map((m) => m.id),
+    );
     this.emitEvent({ type: 'swarm.deleted', swarmId });
     return {
       deleted: true,

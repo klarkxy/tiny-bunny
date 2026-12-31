@@ -1286,6 +1286,7 @@ async function testDecisionInboxIsolationAndWaitingSlotPolicy(
       title: 'Concurrent Worker B',
       goal: 'Run while A awaits approval',
       workerName: 'worker-b',
+      workspace: 'share',
       profileId: 'builtin:worker',
     });
     const bFinished = await waitForCondition(
@@ -1541,7 +1542,7 @@ async function testShutdownVsStopKillAndWorktreeRetention(
   const stopKillDir = path.join(rootDir, 'suite7-stop-kill');
   const { workerService: wsB } = createTestWorkerService(stopKillDir);
 
-  let allowCancelConfirm = false;
+  const allowCancelConfirm = false;
   let unconfirmedDoneResolve: ((res: WorkerRunResult) => void) | undefined;
   let dirtyWorktreeStarted!: () => void;
   const dirtyStartedPromise = new Promise<void>((r) => {
@@ -1621,38 +1622,39 @@ async function testShutdownVsStopKillAndWorktreeRetention(
       'kill() must mark deliveries as canceled',
     );
 
-    // Release-after-confirmed-exit invariant check (P0 #1):
-    // Even if `done` resolves `'aborted'` while cancel was NOT confirmed, SlotLease MUST stay held
-    // and member MUST remain tracked in `unconfirmedRuns` until a retryable cancel confirms exit!
+    // Release-after-exit invariant check:
+    // Before `done` settles and while cancel is NOT confirmed, SlotLease MUST stay held
+    // and member MUST remain tracked in `unconfirmedRuns`.
     assert.equal(
       wsB.getOccupancySnapshot().globalActive,
       1,
-      'SlotLease must NOT release before driver confirms exit',
+      'SlotLease must NOT release before driver confirms exit or handle.done settles',
     );
     assert.equal(swarmB.scheduler.hasUnconfirmedRun(dirtyDev.id), true);
 
-    unconfirmedDoneResolve?.({ runId: 'done', status: 'aborted' });
-    await new Promise((r) => setTimeout(r, 40));
-    assert.equal(
-      wsB.getOccupancySnapshot().globalActive,
-      1,
-      'Unconfirmed cancel MUST keep SlotLease held even if done settles aborted',
-    );
-    assert.equal(swarmB.scheduler.hasUnconfirmedRun(dirtyDev.id), true);
-
-    // Retry cancel now that driver confirms exit -> SlotLease releases cleanly!
-    allowCancelConfirm = true;
-    const retryRes = await swarmB.scheduler.cancelMemberRun(
+    // Retry cancel while still unconfirmed -> remains held!
+    const failedRetryRes = await swarmB.scheduler.cancelMemberRun(
       dirtyDev.id,
       'killed',
     );
-    assert.equal(retryRes.confirmed, true);
-    assert.equal(swarmB.scheduler.hasUnconfirmedRun(dirtyDev.id), false);
-    assert.equal(
-      wsB.getOccupancySnapshot().globalActive,
-      0,
-      'SlotLease must release once retryable cancel confirms exit',
+    assert.equal(failedRetryRes.confirmed, false);
+    assert.equal(wsB.getOccupancySnapshot().globalActive, 1);
+    assert.equal(swarmB.scheduler.hasUnconfirmedRun(dirtyDev.id), true);
+
+    // Once `handle.done` settles cleanly, process is exited -> SlotLease releases & unconfirmedRuns clears!
+    unconfirmedDoneResolve?.({ runId: 'done', status: 'aborted' });
+    const releasedAfterDone = await waitForCondition(
+      () =>
+        wsB.getOccupancySnapshot().globalActive === 0 &&
+        !swarmB.scheduler.hasUnconfirmedRun(dirtyDev.id),
+      3_000,
     );
+    assert.equal(
+      releasedAfterDone,
+      true,
+      'Once handle.done settles cleanly, SlotLease must release and unconfirmedRuns must clear',
+    );
+    assert.equal(allowCancelConfirm, false);
 
     // deleteSwarm without force MUST retain dirty worktree on disk!
     const delRes = await swarmB.deleteSwarm(teamB.swarm.id, { force: false });
@@ -3002,11 +3004,12 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
       );
       assert.equal(bothPending, true);
 
-      // Occupy the single global slot with Worker B so both resumes MUST queue!
+      // Occupy the single global slot with Worker B (isolated worktree so it does not contend on workspace lock) so both resumes MUST queue!
       swarm5.startSwarm({
         mode: 'direct-worker',
         goal: 'Hold slot',
         workerName: 'holder-b',
+        workspace: 'share',
         profileId: 'builtin:worker',
       });
       await workerBStartedPromise;
@@ -3679,6 +3682,638 @@ async function testMargoP2P3PolishRegressions(rootDir: string): Promise<void> {
   }
 }
 
+async function testWpBSchedulerAndLeaseRegressions(
+  rootDir: string,
+): Promise<void> {
+  const repoDir = createTempGitRepo(rootDir, 'suite13-wpb-repo');
+
+  // 1. Builtin writer A suspended in Swarm approval on non-isolated dir MUST keep writer B queued!
+  {
+    const dir1 = path.join(rootDir, 'suite13-ws-lock');
+    const { workerService: ws1 } = createTestWorkerService(dir1);
+    ws1.updateConcurrency({ globalMaxConcurrent: 4 });
+
+    let writerAWaiting = false;
+    let writerBStartedWhileAWaiting = false;
+
+    const driver1 = createMockWorkerDriver(
+      'builtin',
+      async (req, hooks) => {
+        const name = req.metadata?.memberName ?? '';
+        if (name === 'writer-a') {
+          writerAWaiting = true;
+          const reply = await hooks.requestPermission(
+            {
+              requestId: 'wpb-perm-a',
+              toolName: 'edit',
+              target: 'app.ts',
+              action: 'edit',
+            },
+            req.signal,
+          );
+          writerAWaiting = false;
+          return { runId: req.runId, status: 'completed', text: `A:${reply}` };
+        }
+        if (name === 'writer-b') {
+          if (writerAWaiting) {
+            writerBStartedWhileAWaiting = true;
+          }
+          return { runId: req.runId, status: 'completed', text: 'B:ok' };
+        }
+        return { runId: req.runId, status: 'completed', text: 'ok' };
+      },
+      { waitingSlotPolicy: 'release-all' },
+    );
+
+    const swarm1 = new SwarmService({
+      dataDir: dir1,
+      workerService: ws1,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: driver1,
+      autoStartMonitor: false,
+    });
+    try {
+      const sA = swarm1.startSwarm({
+        mode: 'direct-worker',
+        title: 'Writer A',
+        goal: 'Edit non-isolated repo',
+        workerName: 'writer-a',
+        workspace: 'inherit',
+        profileId: 'builtin:worker',
+      });
+      const decUp = await waitForCondition(
+        () =>
+          swarm1.listDecisions(sA.swarm.id, { pendingOnly: true }).length === 1,
+        5_000,
+      );
+      assert.equal(decUp, true);
+
+      // Start writer B on the SAME non-isolated repoDir -> MUST stay queued!
+      const sB = swarm1.startSwarm({
+        mode: 'direct-worker',
+        title: 'Writer B',
+        goal: 'Also edit same non-isolated repo',
+        workerName: 'writer-b',
+        workspace: 'inherit',
+        profileId: 'builtin:worker',
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(
+        writerBStartedWhileAWaiting,
+        false,
+        'Same-directory writer B MUST stay queued while writer A is suspended in approval',
+      );
+      const bSnapWhileWaiting = swarm1.getSwarmSnapshot(sB.swarm.id);
+      assert.ok(
+        bSnapWhileWaiting.members[0]?.blockedBy?.some((b) =>
+          b.startsWith('workspace:'),
+        ),
+        'Writer B must report workspace:* in blockedBy while writer A awaits approval',
+      );
+
+      // Approve writer A -> A completes -> B acquires workspace lock and completes!
+      const [dec] = swarm1.listDecisions(sA.swarm.id, { pendingOnly: true });
+      assert.ok(dec);
+      swarm1.resolveDecision(sA.swarm.id, dec.id, 'allow-once');
+      await swarm1.waitForIdle(5_000);
+      assert.equal(
+        swarm1.getSwarmSnapshot(sB.swarm.id).swarm.status,
+        'completed',
+      );
+      assert.equal(ws1.getOccupancySnapshot().globalActive, 0);
+    } finally {
+      await swarm1.shutdown();
+      await ws1.close();
+    }
+  }
+
+  // 2. Exception during startTurn setup (between lease acquire and startTurn) MUST NOT leak SlotLease!
+  {
+    const dir2 = path.join(rootDir, 'suite13-setup-throw');
+    const { workerService: ws2 } = createTestWorkerService(dir2);
+    const alerts: SwarmCoreEvent[] = [];
+
+    const driver2 = createMockWorkerDriver('builtin', async (req) => ({
+      runId: req.runId,
+      status: 'completed',
+      text: 'recovered ok',
+    }));
+
+    const swarm2 = new SwarmService({
+      dataDir: dir2,
+      workerService: ws2,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: driver2,
+      autoStartMonitor: false,
+      onSwarmEvent: (ev) => {
+        if (ev.type === 'swarm.monitor.alert') {
+          alerts.push(ev);
+        }
+      },
+    });
+    try {
+      let threwOnce = false;
+      const origUpdateMember = swarm2.store.updateMember.bind(swarm2.store);
+      swarm2.store.updateMember = ((memberId, patch) => {
+        if (!threwOnce && patch.state === 'working') {
+          threwOnce = true;
+          throw new Error('Injected transient DB error before startTurn');
+        }
+        return origUpdateMember(memberId, patch);
+      }) as typeof swarm2.store.updateMember;
+
+      const s = swarm2.startSwarm({
+        mode: 'direct-worker',
+        title: 'Setup Throw Lease Leak Test',
+        goal: 'Fail before startTurn once',
+        workerName: 'setup-fail-worker',
+        profileId: 'builtin:worker',
+      });
+      await swarm2.waitForIdle(3_000);
+
+      assert.equal(threwOnce, true, 'Injected setup error must have triggered');
+      assert.equal(
+        ws2.getOccupancySnapshot().globalActive,
+        0,
+        'SlotLease MUST be released on exception between acquire and startTurn (no lease leak)',
+      );
+      const snap = swarm2.getSwarmSnapshot(s.swarm.id);
+      const member = snap.members[0];
+      assert.ok(member);
+      assert.notEqual(
+        member.state,
+        'working',
+        'Member must not remain stuck in working state after setup exception',
+      );
+      assert.notEqual(member.state, 'killed');
+      const pendingDeliveries = swarm2.store
+        .countPendingDeliveriesByMember(s.swarm.id)
+        .get(member.id);
+      assert.equal(
+        pendingDeliveries,
+        1,
+        'Claimed deliveries must be reverted to pending on setup exception',
+      );
+      assert.ok(
+        snap.messages.some(
+          (m) =>
+            m.kind === 'system' &&
+            m.body.includes('Injected transient DB error'),
+        ),
+        'Board must receive a system notification explaining the setup failure',
+      );
+      assert.ok(
+        alerts.length >= 1,
+        'Scheduler error must emit a swarm.monitor.alert event instead of swallowing silently',
+      );
+
+      // Member is retryable: scheduling again succeeds cleanly!
+      swarm2.scheduler.scheduleMember(s.swarm.id, member.id);
+      await swarm2.waitForIdle(3_000);
+      assert.equal(
+        swarm2.getSwarmSnapshot(s.swarm.id).swarm.status,
+        'completed',
+      );
+      assert.equal(ws2.getOccupancySnapshot().globalActive, 0);
+    } finally {
+      await swarm2.shutdown();
+      await ws2.close();
+    }
+  }
+
+  // 3. Normalized provider ID (`minimax_api`) hits 429 cooldown & untrusted bucketHint is ignored!
+  {
+    const dir3 = path.join(rootDir, 'suite13-429-norm');
+    const { workerService: ws3 } = createTestWorkerService(dir3);
+    const driver3 = createMockWorkerDriver('builtin', async (req, hooks) => {
+      // Emit untrusted bucketHint targeting an unrelated provider (`openai`), which is NOT in lease.buckets!
+      hooks.onStreamEvent?.({
+        type: 'rate_limited',
+        bucketHint: 'provider:openai:api-key',
+        retryAfterMs: 30_000,
+        message: '429 spoofed hint',
+      });
+      return { runId: req.runId, status: 'completed', text: 'rl done' };
+    });
+
+    const swarm3 = new SwarmService({
+      dataDir: dir3,
+      workerService: ws3,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: driver3,
+      autoStartMonitor: false,
+    });
+    try {
+      const s = swarm3.startSwarm({
+        mode: 'direct-worker',
+        title: 'Rate Limit Normalization',
+        goal: 'Emit 429 with untrusted hint',
+        workerName: 'rl-worker',
+        profileId: 'builtin:worker',
+      });
+      await swarm3.waitForIdle(3_000);
+
+      const occ = ws3.getOccupancySnapshot();
+      const openaiBucket = occ.buckets.find(
+        (b) => b.bucketKey === 'provider:openai:api-key',
+      );
+      assert.equal(
+        openaiBucket?.cooldownUntil,
+        undefined,
+        'Untrusted bucketHint not held by lease MUST NOT cool down provider:openai:api-key',
+      );
+      const minimaxBucket = occ.buckets.find(
+        (b) => b.bucketKey === 'provider:minimax:api-key',
+      );
+      assert.ok(
+        minimaxBucket?.cooldownUntil,
+        'Normalized provider:minimax:api-key bucket MUST receive the 429 cooldown',
+      );
+      // Verify a second minimax run is actually blocked by the cooldown!
+      const secondAcq = ws3.scheduler.tryAcquireOrEnqueue({
+        runId: 'wpb-rl-check',
+        profileId: 'builtin:worker',
+        target: {
+          kind: 'builtin',
+          providerId: 'minimax_api',
+          modelId: 'MiniMax-M2.5',
+        },
+        access: 'read',
+      });
+      assert.equal(secondAcq.acquired, false);
+      if (!secondAcq.acquired) {
+        assert.ok(secondAcq.blockedBy.includes('provider:minimax:api-key'));
+        secondAcq.cancel();
+        await secondAcq.wait.catch(() => undefined);
+      }
+      assert.equal(
+        swarm3.getSwarmSnapshot(s.swarm.id).swarm.status,
+        'completed',
+      );
+    } finally {
+      await swarm3.shutdown();
+      await ws3.close();
+    }
+  }
+
+  // 4. Unconfirmed cancel exposes blockedBy: ['unconfirmed-cancel'] on scheduleMember!
+  {
+    const dir4 = path.join(rootDir, 'suite13-unconfirmed-blocked');
+    const { workerService: ws4 } = createTestWorkerService(dir4);
+    let started!: () => void;
+    const startedP = new Promise<void>((r) => {
+      started = r;
+    });
+    let resolveHang!: (res: WorkerRunResult) => void;
+    let stuckDevRuns = 0;
+    const driver4 = createMockWorkerDriver(
+      'builtin',
+      async (req) => {
+        if (req.metadata?.memberName === 'stuck-dev') {
+          stuckDevRuns += 1;
+          if (stuckDevRuns === 1) {
+            started();
+            return new Promise<WorkerRunResult>((resolve) => {
+              resolveHang = resolve;
+            });
+          }
+          return {
+            runId: req.runId,
+            status: 'completed',
+            text: 'recovered after unconfirmed cancel exited',
+          };
+        }
+        return { runId: req.runId, status: 'completed', text: 'coord ok' };
+      },
+      {
+        onCancel: async () => ({ confirmed: false }),
+      },
+    );
+    const swarm4 = new SwarmService({
+      dataDir: dir4,
+      workerService: ws4,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: driver4,
+      autoStartMonitor: false,
+    });
+    try {
+      const team = swarm4.startSwarm({
+        mode: 'team',
+        title: 'Unconfirmed Cancel BlockedBy',
+        goal: 'Expose blockedBy when unconfirmed cancel blocks scheduleMember',
+      });
+      await swarm4.waitForIdle(3_000);
+      const added = swarm4.addMembers(team.swarm.id, {
+        name: 'stuck-dev',
+        brief: 'Hang on cancel',
+        profileId: 'builtin:worker',
+      });
+      await startedP;
+      const dev = added.members[0];
+      assert.ok(dev);
+      await swarm4.stopMember(team.swarm.id, dev.id);
+      assert.equal(swarm4.scheduler.hasUnconfirmedRun(dev.id), true);
+
+      // Post message to stuck-dev -> scheduleMember MUST expose blockedBy: ['unconfirmed-cancel']!
+      swarm4.postUserMessage(team.swarm.id, { text: '@stuck-dev retry now' });
+      const snap = swarm4.getSwarmSnapshot(team.swarm.id);
+      const devAfter = snap.members.find((m) => m.id === dev.id);
+      assert.deepEqual(
+        devAfter?.blockedBy,
+        ['unconfirmed-cancel'],
+        'scheduleMember must expose blockedBy: ["unconfirmed-cancel"] instead of silently returning',
+      );
+
+      // When handle.done settles, lease MUST be released, unconfirmedRuns cleared,
+      // and the queued retry delivery runs to completion!
+      resolveHang({ runId: 'hang', status: 'aborted' });
+      const reclaimed = await waitForCondition(
+        () =>
+          stuckDevRuns === 2 &&
+          !swarm4.scheduler.hasUnconfirmedRun(dev.id) &&
+          ws4.getOccupancySnapshot().globalActive === 0,
+        3_000,
+      );
+      assert.equal(
+        reclaimed,
+        true,
+        'Settled handle.done must reclaim unconfirmed run, release SlotLease, and allow queued retry to complete',
+      );
+    } finally {
+      await swarm4.shutdown();
+      await ws4.close();
+    }
+  }
+
+  // 5. Periodic reaper reclaims unconfirmed cancel on dead PID AND on max-age timeout (terminateTree),
+  //    and deleteSwarm cleans unconfirmedRuns!
+  {
+    // 5a. Dead PID reclamation via periodic reaper
+    const dir5a = path.join(rootDir, 'suite13-reaper-dead-pid');
+    const { workerService: ws5a } = createTestWorkerService(dir5a);
+    let pidAlive = true;
+    let started5a!: () => void;
+    const started5aP = new Promise<void>((r) => {
+      started5a = r;
+    });
+    const deadPidDriver: WorkerDriver = {
+      kind: 'builtin',
+      waitingSlotPolicy: 'release-llm-keep-process',
+      processOwnership: 'per-run',
+      startTurn: async (req) => {
+        if (req.metadata?.memberName === 'dead-pid-dev') {
+          started5a();
+          return {
+            runId: req.runId,
+            pid: 999901,
+            done: new Promise<WorkerRunResult>(() => {
+              // Hangs forever unless reaped
+            }),
+            cancel: async () => ({ confirmed: false }),
+          };
+        }
+        return {
+          runId: req.runId,
+          done: Promise.resolve({
+            runId: req.runId,
+            status: 'completed' as const,
+            text: 'coord ok',
+          }),
+          cancel: async () => ({ confirmed: true }),
+        };
+      },
+      dispose: async () => undefined,
+    };
+    const swarm5a = new SwarmService({
+      dataDir: dir5a,
+      workerService: ws5a,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: deadPidDriver,
+      autoStartMonitor: false,
+      schedulerOptions: {
+        unconfirmedReapIntervalMs: 30,
+        unconfirmedMaxAgeMs: 60_000,
+        isPidAlive: (pid) => (pid === 999901 ? pidAlive : true),
+      },
+    });
+    try {
+      const team = swarm5a.startSwarm({
+        mode: 'team',
+        title: 'Reaper Dead PID',
+        goal: 'Reclaim dead PID unconfirmed cancel',
+      });
+      await swarm5a.waitForIdle(3_000);
+      const added = swarm5a.addMembers(team.swarm.id, {
+        name: 'dead-pid-dev',
+        brief: 'Hang with PID',
+        profileId: 'builtin:worker',
+      });
+      await started5aP;
+      const dev = added.members[0];
+      assert.ok(dev);
+      await swarm5a.stopMember(team.swarm.id, dev.id);
+      assert.equal(swarm5a.scheduler.hasUnconfirmedRun(dev.id), true);
+      assert.equal(ws5a.getOccupancySnapshot().globalActive, 1);
+
+      // Simulate OS process exiting -> periodic reaper detects dead PID and releases SlotLease!
+      pidAlive = false;
+      const reaped = await waitForCondition(
+        () =>
+          !swarm5a.scheduler.hasUnconfirmedRun(dev.id) &&
+          ws5a.getOccupancySnapshot().globalActive === 0,
+        3_000,
+      );
+      assert.equal(
+        reaped,
+        true,
+        'Periodic reaper MUST release SlotLease when unconfirmed run PID is no longer alive',
+      );
+    } finally {
+      await swarm5a.shutdown();
+      await ws5a.close();
+    }
+
+    // 5b. Max-age timeout forces terminateTree and releases SlotLease
+    const dir5b = path.join(rootDir, 'suite13-reaper-timeout');
+    const { workerService: ws5b } = createTestWorkerService(dir5b);
+    let terminateTreeCalled = false;
+    let started5b!: () => void;
+    const started5bP = new Promise<void>((r) => {
+      started5b = r;
+    });
+    const timeoutDriver: WorkerDriver = {
+      kind: 'builtin',
+      waitingSlotPolicy: 'release-llm-keep-process',
+      processOwnership: 'per-run',
+      startTurn: async (req) => {
+        if (req.metadata?.memberName === 'timeout-dev') {
+          started5b();
+          return {
+            runId: req.runId,
+            pid: 999902,
+            done: new Promise<WorkerRunResult>(() => {
+              // Never settles
+            }),
+            cancel: async () => ({ confirmed: false }),
+            terminateTree: async () => {
+              terminateTreeCalled = true;
+              return { confirmed: true };
+            },
+          };
+        }
+        return {
+          runId: req.runId,
+          done: Promise.resolve({
+            runId: req.runId,
+            status: 'completed' as const,
+            text: 'coord ok',
+          }),
+          cancel: async () => ({ confirmed: true }),
+        };
+      },
+      dispose: async () => undefined,
+    };
+    const swarm5b = new SwarmService({
+      dataDir: dir5b,
+      workerService: ws5b,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: timeoutDriver,
+      autoStartMonitor: false,
+      schedulerOptions: {
+        unconfirmedReapIntervalMs: 30,
+        unconfirmedMaxAgeMs: 100,
+        isPidAlive: () => true,
+      },
+    });
+    try {
+      const team = swarm5b.startSwarm({
+        mode: 'team',
+        title: 'Reaper Max Age',
+        goal: 'Force terminateTree after max age',
+      });
+      await swarm5b.waitForIdle(3_000);
+      const added = swarm5b.addMembers(team.swarm.id, {
+        name: 'timeout-dev',
+        brief: 'Hang past max age',
+        profileId: 'builtin:worker',
+      });
+      await started5bP;
+      const dev = added.members[0];
+      assert.ok(dev);
+      await swarm5b.stopMember(team.swarm.id, dev.id);
+      assert.equal(swarm5b.scheduler.hasUnconfirmedRun(dev.id), true);
+      assert.equal(ws5b.getOccupancySnapshot().globalActive, 1);
+
+      const reaped = await waitForCondition(
+        () =>
+          terminateTreeCalled &&
+          !swarm5b.scheduler.hasUnconfirmedRun(dev.id) &&
+          ws5b.getOccupancySnapshot().globalActive === 0,
+        3_000,
+      );
+      assert.equal(
+        reaped,
+        true,
+        'Periodic reaper MUST invoke terminateTree and release SlotLease after unconfirmedMaxAgeMs',
+      );
+    } finally {
+      await swarm5b.shutdown();
+      await ws5b.close();
+    }
+
+    // 5c. deleteSwarm clears unconfirmedRuns entries immediately while reaper still reclaims orphan
+    const dir5c = path.join(rootDir, 'suite13-delete-swarm-unconfirmed');
+    const { workerService: ws5c } = createTestWorkerService(dir5c);
+    let orphanTerminated = false;
+    let started5c!: () => void;
+    const started5cP = new Promise<void>((r) => {
+      started5c = r;
+    });
+    const deleteDriver: WorkerDriver = {
+      kind: 'builtin',
+      waitingSlotPolicy: 'release-llm-keep-process',
+      processOwnership: 'per-run',
+      startTurn: async (req) => {
+        if (req.metadata?.memberName === 'orphan-dev') {
+          started5c();
+          return {
+            runId: req.runId,
+            pid: 999903,
+            done: new Promise<WorkerRunResult>(() => {
+              // Never settles
+            }),
+            cancel: async () => ({ confirmed: false }),
+            terminateTree: async () => {
+              orphanTerminated = true;
+              return { confirmed: true };
+            },
+          };
+        }
+        return {
+          runId: req.runId,
+          done: Promise.resolve({
+            runId: req.runId,
+            status: 'completed' as const,
+            text: 'coord ok',
+          }),
+          cancel: async () => ({ confirmed: true }),
+        };
+      },
+      dispose: async () => undefined,
+    };
+    const swarm5c = new SwarmService({
+      dataDir: dir5c,
+      workerService: ws5c,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: deleteDriver,
+      autoStartMonitor: false,
+      schedulerOptions: {
+        unconfirmedReapIntervalMs: 30,
+        unconfirmedMaxAgeMs: 120,
+        isPidAlive: () => true,
+      },
+    });
+    try {
+      const team = swarm5c.startSwarm({
+        mode: 'team',
+        title: 'Delete Swarm Unconfirmed Cleanup',
+        goal: 'Clean unconfirmedRuns on deleteSwarm',
+      });
+      await swarm5c.waitForIdle(3_000);
+      const added = swarm5c.addMembers(team.swarm.id, {
+        name: 'orphan-dev',
+        brief: 'Hang during deleteSwarm',
+        profileId: 'builtin:worker',
+      });
+      await started5cP;
+      const dev = added.members[0];
+      assert.ok(dev);
+      await swarm5c.stopMember(team.swarm.id, dev.id);
+      assert.equal(swarm5c.scheduler.hasUnconfirmedRun(dev.id), true);
+
+      await swarm5c.deleteSwarm(team.swarm.id, { force: true });
+      assert.equal(
+        swarm5c.scheduler.hasUnconfirmedRun(dev.id),
+        false,
+        'deleteSwarm must clear unconfirmedRuns for deleted swarm members',
+      );
+      const orphanReaped = await waitForCondition(
+        () =>
+          orphanTerminated && ws5c.getOccupancySnapshot().globalActive === 0,
+        3_000,
+      );
+      assert.equal(
+        orphanReaped,
+        true,
+        'Reaper must still terminate and release SlotLease for detached orphan run',
+      );
+    } finally {
+      await swarm5c.shutdown();
+      await ws5c.close();
+    }
+  }
+}
+
 async function main(): Promise<void> {
   // Strip inherited host data dirs, credentials, and Git repo selectors before running!
   for (const key of HOST_ISOLATION_ENV_KEYS) {
@@ -3747,6 +4382,10 @@ async function main(): Promise<void> {
     {
       name: '12. Margo P2/P3 polish regressions (fail-closed caller identity/tombstone, readonly tool guard, board/terminal guards, root/home guard, remaining===0 lease resume, tick cooldown, multi-msg brief, atomic finish/rollback/reflow replay, markdown mentions)',
       fn: () => testMargoP2P3PolishRegressions(rootDir),
+    },
+    {
+      name: '13. WP-B scheduler & lease regressions (approval workspace lock, startTurn setup throw no lease leak, unconfirmed cancel blockedBy/reaper/deleteSwarm, normalized 429 & untrusted bucketHint)',
+      fn: () => testWpBSchedulerAndLeaseRegressions(rootDir),
     },
   ];
 

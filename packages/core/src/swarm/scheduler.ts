@@ -6,6 +6,7 @@ import type {
   SwarmRecord,
   WorkerTargetSpec,
 } from '@tiny-bunny/shared-contract';
+import { parseBucketDimension } from '../workers/concurrency-scheduler.js';
 import type {
   AdapterStreamEvent,
   ExternalAgentAdapter,
@@ -17,6 +18,11 @@ import type {
   WorkerRunResult,
   WorkerTurnRequest,
 } from '../workers/contracts.js';
+import {
+  normalizeModelLimitKey,
+  normalizeProviderAuthLimitKey,
+  normalizeWorkerProviderId,
+} from '../workers/defaults.js';
 import type { WorkerService } from '../workers/service.js';
 import {
   formatDirectWorkerPrompt,
@@ -55,6 +61,17 @@ export interface SwarmSchedulerHooks {
     swarmId: string,
     memberId: string,
   ) => boolean;
+  readonly onPostSystemNotice?: (notice: {
+    readonly swarmId: string;
+    readonly body: string;
+    readonly metadata?: Readonly<Record<string, unknown>>;
+  }) => void;
+  readonly onSchedulerError?: (info: {
+    readonly swarmId: string;
+    readonly memberId: string;
+    readonly runId: string;
+    readonly error: string;
+  }) => void;
 }
 
 export interface SwarmSchedulerOptions {
@@ -66,6 +83,14 @@ export interface SwarmSchedulerOptions {
   readonly externalDriver?: WorkerDriver;
   readonly externalDriverResolver?: ExternalWorkerDriverResolver;
   readonly shutdownAbortTimeoutMs?: number;
+  /** Interval for periodic reaper checking `unconfirmedRuns` (default: 10_000ms). */
+  readonly unconfirmedReapIntervalMs?: number;
+  /** Max age before forcing `terminateTree` and reclaiming an unconfirmed cancel (default: 60_000ms). */
+  readonly unconfirmedMaxAgeMs?: number;
+  /** Optional PID liveness checker override (defaults to `workerService.processManager.isPidAlive`). */
+  readonly isPidAlive?: (pid: number) => boolean;
+  /** Optional clock override for deterministic tests. */
+  readonly now?: () => number;
 }
 
 interface ActiveMemberRun {
@@ -83,9 +108,16 @@ interface ActiveMemberRun {
   postedDuringRun: boolean;
   stopKind?: 'manual' | 'killed' | 'shutdown';
   cancelConfirmed: boolean;
+  doneSettled: boolean;
+  doneUnconfirmedExit: boolean;
+  unconfirmedSinceMs?: number;
+  reaping?: boolean;
+  suppressImmediateFollowup?: boolean;
 }
 
 const DEFAULT_SHUTDOWN_ABORT_TIMEOUT_MS = 5_000;
+export const DEFAULT_UNCONFIRMED_REAP_INTERVAL_MS = 10_000;
+export const DEFAULT_UNCONFIRMED_MAX_AGE_MS = 60_000;
 
 const GIT_ENV_STRIP_KEYS = [
   'GIT_DIR',
@@ -186,14 +218,46 @@ function wrapExternalAdapterAsDriver(
   };
 }
 
+function isUnconfirmedExitResult(res: WorkerRunResult): boolean {
+  if (res.status !== 'failed' || !res.error) return false;
+  return (
+    res.error.includes('UNCONFIRMED_PROCESS_EXIT') ||
+    /did not confirm aborting/iu.test(res.error)
+  );
+}
+
+function normalizeRateLimitBucketHint(rawHint: string): string {
+  const trimmed = rawHint.trim();
+  if (trimmed.startsWith('provider:')) {
+    return `provider:${normalizeProviderAuthLimitKey(trimmed.slice('provider:'.length))}`;
+  }
+  if (trimmed.startsWith('model:')) {
+    return `model:${normalizeModelLimitKey(trimmed.slice('model:'.length))}`;
+  }
+  return trimmed;
+}
+
 function inferRateLimitBucketKey(
   member: SwarmMemberInternalRecord,
+  leaseBuckets: readonly string[],
   bucketHint?: string,
 ): string {
-  if (bucketHint?.trim()) return bucketHint.trim();
+  if (bucketHint?.trim()) {
+    const normalizedHint = normalizeRateLimitBucketHint(bucketHint);
+    const dim = parseBucketDimension(normalizedHint);
+    if (
+      dim !== 'global' &&
+      dim !== 'workspace' &&
+      dim !== 'external-pool' &&
+      leaseBuckets.includes(normalizedHint)
+    ) {
+      return normalizedHint;
+    }
+  }
   if (member.target.kind === 'builtin') {
+    const providerId = normalizeWorkerProviderId(member.target.providerId);
     const authMode = member.target.authMode ?? 'api-key';
-    return `provider:${member.target.providerId}:${authMode}`;
+    return `provider:${providerId}:${authMode}`;
   }
   return `adapter:${member.target.backendId}`;
 }
@@ -216,15 +280,22 @@ export class SwarmScheduler {
   private readonly decisionInbox: SwarmDecisionInbox;
   private readonly hooks: SwarmSchedulerHooks;
   private readonly shutdownAbortTimeoutMs: number;
+  private readonly unconfirmedReapIntervalMs: number;
+  private readonly unconfirmedMaxAgeMs: number;
+  private readonly checkPidAlive: (pid: number) => boolean;
+  private readonly now: () => number;
 
   private builtinDriverOverride?: WorkerDriver;
   private externalDriver?: WorkerDriver;
   private externalDriverResolver?: ExternalWorkerDriverResolver;
 
   private readonly activeRuns = new Map<string, ActiveMemberRun>();
-  /** Tracks runs whose cancellation was NOT confirmed by the driver (retried by cancel/shutdown; blocks revival & worktree cleanup). */
+  /** Tracks runs whose cancellation was NOT confirmed by the driver (retried by cancel/reaper/shutdown; blocks revival & worktree cleanup). */
   private readonly unconfirmedRuns = new Map<string, ActiveMemberRun>();
+  /** Tracks unconfirmed runs detached from deleted swarms so `unconfirmedRuns` stays clean while reaper/shutdown still reclaim them. */
+  private readonly orphanedRuns = new Map<string, ActiveMemberRun>();
   private readonly memberLastCompletedSeq = new Map<string, number>();
+  private unconfirmedReaperTimer?: ReturnType<typeof setInterval>;
   private shuttingDown = false;
 
   constructor(options: SwarmSchedulerOptions) {
@@ -239,6 +310,18 @@ export class SwarmScheduler {
       options.shutdownAbortTimeoutMs && options.shutdownAbortTimeoutMs > 0
         ? options.shutdownAbortTimeoutMs
         : DEFAULT_SHUTDOWN_ABORT_TIMEOUT_MS;
+    this.unconfirmedReapIntervalMs =
+      options.unconfirmedReapIntervalMs && options.unconfirmedReapIntervalMs > 0
+        ? options.unconfirmedReapIntervalMs
+        : DEFAULT_UNCONFIRMED_REAP_INTERVAL_MS;
+    this.unconfirmedMaxAgeMs =
+      options.unconfirmedMaxAgeMs && options.unconfirmedMaxAgeMs > 0
+        ? options.unconfirmedMaxAgeMs
+        : DEFAULT_UNCONFIRMED_MAX_AGE_MS;
+    this.checkPidAlive =
+      options.isPidAlive ??
+      ((pid: number) => this.workerService.processManager.isPidAlive(pid));
+    this.now = options.now ?? (() => Date.now());
   }
 
   setBuiltinDriverOverride(driver: WorkerDriver | undefined): void {
@@ -305,13 +388,297 @@ export class SwarmScheduler {
     }
   }
 
+  private emitSchedulerError(info: {
+    readonly swarmId: string;
+    readonly memberId: string;
+    readonly runId: string;
+    readonly error: string;
+  }): void {
+    try {
+      this.hooks.onSchedulerError?.(info);
+    } catch {
+      // Isolate observer callback failures.
+    }
+  }
+
+  private clearUnconfirmedBlockedBy(memberId: string): void {
+    if (this.store.isClosed()) return;
+    const current = this.store.getMemberInternal(memberId);
+    if (
+      current &&
+      current.blockedBy?.length === 1 &&
+      current.blockedBy[0] === 'unconfirmed-cancel'
+    ) {
+      const cleared = this.store.updateMember(memberId, { blockedBy: null });
+      if (cleared) {
+        this.emitMemberUpdated(cleared);
+      }
+    }
+  }
+
+  private trackUnconfirmedRun(entry: ActiveMemberRun): void {
+    if (entry.doneSettled && !entry.doneUnconfirmedExit) {
+      this.unconfirmedRuns.delete(entry.memberId);
+      entry.lease?.release();
+      this.clearUnconfirmedBlockedBy(entry.memberId);
+      this.stopReaperIfIdle();
+      return;
+    }
+    entry.unconfirmedSinceMs ??= this.now();
+    this.unconfirmedRuns.set(entry.memberId, entry);
+    this.ensureUnconfirmedReaperStarted();
+  }
+
+  private ensureUnconfirmedReaperStarted(): void {
+    if (this.shuttingDown || this.unconfirmedReaperTimer !== undefined) return;
+    if (this.unconfirmedRuns.size === 0 && this.orphanedRuns.size === 0) return;
+    this.unconfirmedReaperTimer = setInterval(() => {
+      void this.reapUnconfirmedRunsNow();
+    }, this.unconfirmedReapIntervalMs);
+    this.unconfirmedReaperTimer.unref?.();
+  }
+
+  private stopReaperIfIdle(): void {
+    if (
+      this.unconfirmedRuns.size === 0 &&
+      this.orphanedRuns.size === 0 &&
+      this.unconfirmedReaperTimer !== undefined
+    ) {
+      clearInterval(this.unconfirmedReaperTimer);
+      this.unconfirmedReaperTimer = undefined;
+    }
+  }
+
+  private getTrackedPidForRun(entry: ActiveMemberRun): number | undefined {
+    if (
+      typeof entry.handle?.pid === 'number' &&
+      Number.isInteger(entry.handle.pid) &&
+      entry.handle.pid > 0
+    ) {
+      return entry.handle.pid;
+    }
+    return this.workerService.processManager.getRunProcessInfo(entry.runId)
+      ?.pid;
+  }
+
+  private reclaimUnconfirmedEntry(
+    entry: ActiveMemberRun,
+    isOrphan: boolean,
+  ): void {
+    if (isOrphan) {
+      this.orphanedRuns.delete(entry.runId);
+    } else {
+      if (this.unconfirmedRuns.get(entry.memberId) === entry) {
+        this.unconfirmedRuns.delete(entry.memberId);
+      }
+      if (this.activeRuns.get(entry.memberId) === entry) {
+        this.activeRuns.delete(entry.memberId);
+      }
+    }
+    entry.cancelConfirmed = true;
+    entry.lease?.release();
+    if (!isOrphan) {
+      this.clearUnconfirmedBlockedBy(entry.memberId);
+      this.maybeRescheduleAfterReclaim(entry.swarmId, entry.memberId);
+    }
+    this.stopReaperIfIdle();
+  }
+
+  private maybeRescheduleAfterReclaim(swarmId: string, memberId: string): void {
+    if (this.shuttingDown || this.store.isClosed()) return;
+    const latestSwarm = this.store.getSwarm(swarmId);
+    const latestMember = this.store.getMemberInternal(memberId);
+    if (
+      latestSwarm?.status === 'active' &&
+      latestMember &&
+      latestMember.state !== 'killed' &&
+      !(
+        latestMember.state === 'stopped' && latestMember.stopReason === 'manual'
+      ) &&
+      !(
+        latestMember.state === 'stopped' &&
+        latestMember.stopReason === 'failure'
+      )
+    ) {
+      const hasEligiblePending = this.hooks.hasUnthrottledPendingDelivery
+        ? this.hooks.hasUnthrottledPendingDelivery(swarmId, memberId)
+        : (this.store.countPendingDeliveriesByMember(swarmId).get(memberId) ??
+            0) > 0;
+      if (hasEligiblePending) {
+        queueMicrotask(() => {
+          this.scheduleMember(swarmId, memberId);
+        });
+      }
+    }
+  }
+
+  private attachHandleDoneObserver(
+    entry: ActiveMemberRun,
+    handle: WorkerRunHandle,
+  ): void {
+    void handle.done.then(
+      (res) => {
+        entry.doneSettled = true;
+        entry.doneUnconfirmedExit = isUnconfirmedExitResult(res);
+        if (!entry.doneUnconfirmedExit) {
+          if (this.unconfirmedRuns.get(entry.memberId) === entry) {
+            this.reclaimUnconfirmedEntry(entry, false);
+          } else if (this.orphanedRuns.get(entry.runId) === entry) {
+            this.reclaimUnconfirmedEntry(entry, true);
+          }
+        }
+      },
+      () => {
+        entry.doneSettled = true;
+        entry.doneUnconfirmedExit = false;
+        if (this.unconfirmedRuns.get(entry.memberId) === entry) {
+          this.reclaimUnconfirmedEntry(entry, false);
+        } else if (this.orphanedRuns.get(entry.runId) === entry) {
+          this.reclaimUnconfirmedEntry(entry, true);
+        }
+      },
+    );
+  }
+
+  /**
+   * Periodic reaper for unconfirmed cancellations:
+   * - If `handle.done` has settled cleanly -> release lease immediately.
+   * - If OS PID is known and no longer alive -> release lease immediately.
+   * - If unconfirmed age exceeds `unconfirmedMaxAgeMs` (default 60s) -> force `terminateTree` and release lease.
+   */
+  async reapUnconfirmedRunsNow(): Promise<void> {
+    const candidates: Array<{
+      readonly entry: ActiveMemberRun;
+      readonly isOrphan: boolean;
+    }> = [];
+    for (const entry of this.unconfirmedRuns.values()) {
+      candidates.push({ entry, isOrphan: false });
+    }
+    for (const entry of this.orphanedRuns.values()) {
+      candidates.push({ entry, isOrphan: true });
+    }
+    if (candidates.length === 0) {
+      this.stopReaperIfIdle();
+      return;
+    }
+
+    const nowMs = this.now();
+    for (const { entry, isOrphan } of candidates) {
+      if (entry.reaping) continue;
+
+      if (entry.doneSettled && !entry.doneUnconfirmedExit) {
+        this.reclaimUnconfirmedEntry(entry, isOrphan);
+        continue;
+      }
+
+      const pid = this.getTrackedPidForRun(entry);
+      if (pid !== undefined && !this.checkPidAlive(pid)) {
+        this.reclaimUnconfirmedEntry(entry, isOrphan);
+        continue;
+      }
+
+      const sinceMs = entry.unconfirmedSinceMs ?? nowMs;
+      if (nowMs - sinceMs >= this.unconfirmedMaxAgeMs) {
+        entry.reaping = true;
+        try {
+          let termConfirmed = false;
+          if (entry.handle?.terminateTree) {
+            const res = await entry.handle
+              .terminateTree('unconfirmed_cancel_timeout')
+              .catch(() => ({ confirmed: false }));
+            termConfirmed = res.confirmed;
+          } else if (
+            this.workerService.processManager.hasActiveRun(entry.runId)
+          ) {
+            const res = await this.workerService.processManager
+              .forceTerminateRun(entry.runId, 'unconfirmed_cancel_timeout')
+              .catch(() => ({ confirmed: false }));
+            termConfirmed = res.confirmed;
+          } else if (entry.handle) {
+            const res = await entry.handle
+              .cancel('unconfirmed_cancel_timeout')
+              .catch(() => ({ confirmed: false }));
+            termConfirmed = res.confirmed;
+          }
+          if (!termConfirmed) {
+            const warnMsg = `Force-reclaimed unconfirmed cancelled run "${entry.runId}" for member "${entry.memberId}" after ${Math.round((nowMs - sinceMs) / 1000)}s without confirmed exit.`;
+            console.warn(`[SwarmScheduler] ${warnMsg}`);
+            this.emitSchedulerError({
+              swarmId: entry.swarmId,
+              memberId: entry.memberId,
+              runId: entry.runId,
+              error: warnMsg,
+            });
+          }
+          this.reclaimUnconfirmedEntry(entry, isOrphan);
+        } finally {
+          entry.reaping = false;
+        }
+      }
+    }
+    this.stopReaperIfIdle();
+  }
+
+  /**
+   * Cleans up scheduler tracking for a deleted swarm:
+   * - Removes `unconfirmedRuns` and `memberLastCompletedSeq` entries for the swarm's members.
+   * - Immediately releases leases whose `handle.done` settled or whose OS PID is dead.
+   * - Moves any still-live stubborn unconfirmed run into `orphanedRuns` so the reaper and
+   *   `shutdown()` still reclaim it without leaking entries in `unconfirmedRuns`.
+   */
+  cleanupSwarmRuns(swarmId: string, memberIds: readonly string[]): void {
+    const memberSet = new Set(memberIds);
+    for (const memberId of memberSet) {
+      this.memberLastCompletedSeq.delete(memberId);
+    }
+    for (const [memberId, entry] of [...this.unconfirmedRuns.entries()]) {
+      if (entry.swarmId !== swarmId && !memberSet.has(memberId)) continue;
+      this.unconfirmedRuns.delete(memberId);
+      if (this.activeRuns.get(memberId) === entry) {
+        this.activeRuns.delete(memberId);
+      }
+      const pid = this.getTrackedPidForRun(entry);
+      const deadOrSettled =
+        (entry.doneSettled && !entry.doneUnconfirmedExit) ||
+        (pid !== undefined && !this.checkPidAlive(pid));
+      if (deadOrSettled) {
+        entry.cancelConfirmed = true;
+        entry.lease?.release();
+      } else {
+        entry.unconfirmedSinceMs ??= this.now();
+        this.orphanedRuns.set(entry.runId, entry);
+        this.ensureUnconfirmedReaperStarted();
+      }
+    }
+    this.stopReaperIfIdle();
+  }
+
   /**
    * Schedules an eligible member to run its next batch of pending board deliveries.
    * Non-blocking: enqueues into the 8-dim `WorkerConcurrencyScheduler` when buckets are saturated.
    */
   scheduleMember(swarmId: string, memberId: string): void {
     if (this.shuttingDown || this.store.isClosed()) return;
-    if (this.activeRuns.has(memberId) || this.unconfirmedRuns.has(memberId)) {
+    if (this.unconfirmedRuns.has(memberId)) {
+      const blockedMember = this.store.getMemberInternal(memberId);
+      if (
+        blockedMember &&
+        blockedMember.swarmId === swarmId &&
+        !(
+          blockedMember.blockedBy?.length === 1 &&
+          blockedMember.blockedBy[0] === 'unconfirmed-cancel'
+        )
+      ) {
+        const updated = this.store.updateMember(memberId, {
+          blockedBy: ['unconfirmed-cancel'],
+        });
+        if (updated) {
+          this.emitMemberUpdated(updated);
+        }
+      }
+      return;
+    }
+    if (this.activeRuns.has(memberId)) {
       return;
     }
     if (this.hooks.isMemberSwitching?.(memberId)) {
@@ -348,11 +715,33 @@ export class SwarmScheduler {
       claimedDeliveryIds: [],
       postedDuringRun: false,
       cancelConfirmed: false,
+      doneSettled: false,
+      doneUnconfirmedExit: false,
     };
     this.activeRuns.set(memberId, entry);
 
     void this.executeMemberRun(swarm, member, entry)
-      .catch(() => undefined)
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(
+          `[SwarmScheduler] Unexpected error in member run "${entry.runId}" (swarm=${swarmId}, member=${memberId}):`,
+          error,
+        );
+        if (
+          entry.lease &&
+          !entry.lease.released &&
+          !this.unconfirmedRuns.has(memberId) &&
+          !this.orphanedRuns.has(entry.runId)
+        ) {
+          entry.lease.release();
+        }
+        this.emitSchedulerError({
+          swarmId,
+          memberId,
+          runId: entry.runId,
+          error: message,
+        });
+      })
       .finally(() => {
         try {
           if (this.activeRuns.get(memberId) === entry) {
@@ -365,7 +754,12 @@ export class SwarmScheduler {
         // If more pending deliveries arrived while this member was running, schedule next batch
         // (respecting directed ping-pong cooldowns so a throttled pair is never re-woken early).
         try {
-          if (!this.shuttingDown && !this.store.isClosed() && !entry.stopKind) {
+          if (
+            !this.shuttingDown &&
+            !this.store.isClosed() &&
+            !entry.stopKind &&
+            !entry.suppressImmediateFollowup
+          ) {
             const latestSwarm = this.store.getSwarm(swarmId);
             const latestMember = this.store.getMemberInternal(memberId);
             if (
@@ -394,8 +788,21 @@ export class SwarmScheduler {
               }
             }
           }
-        } catch {
-          // Isolate post-run follow-up checks from unhandled promise rejections.
+        } catch (followupError) {
+          const message =
+            followupError instanceof Error
+              ? followupError.message
+              : String(followupError);
+          console.error(
+            `[SwarmScheduler] Post-run follow-up check failed for member "${memberId}":`,
+            followupError,
+          );
+          this.emitSchedulerError({
+            swarmId,
+            memberId,
+            runId: entry.runId,
+            error: message,
+          });
         }
       });
   }
@@ -421,9 +828,11 @@ export class SwarmScheduler {
         ? member.worktreePath
         : initialSwarm.rootWorkspacePath;
 
-    const profileOverride = this.workerService.registry.getProfile(
-      member.profileId,
-    )?.maxConcurrencyOverride;
+    const resolvedWaitingSlotPolicy =
+      member.target.kind === 'external'
+        ? (this.workerService.getExternalAdapter(member.target.backendId)
+            ?.waitingSlotPolicy ?? driver.waitingSlotPolicy)
+        : driver.waitingSlotPolicy;
 
     // 1. Atomic 8-dimension concurrency slot acquisition (all-or-nothing, work-conserving).
     let lease: SlotLease;
@@ -437,10 +846,7 @@ export class SwarmScheduler {
         isIsolatedGitWorktree:
           member.workspaceKind === 'share' && Boolean(member.worktreePath),
         priority: member.priority,
-        waitingSlotPolicy: driver.waitingSlotPolicy,
-        ...(profileOverride !== undefined
-          ? { profileMaxConcurrencyOverride: profileOverride }
-          : {}),
+        waitingSlotPolicy: resolvedWaitingSlotPolicy,
         signal: entry.controller.signal,
         onScheduleEvent: (schedEvent) => {
           if (this.store.isClosed() || entry.stopKind) return;
@@ -492,117 +898,191 @@ export class SwarmScheduler {
       return;
     }
 
-    // Re-read member & swarm state after queueing to verify generation and active status.
-    const latestSwarm = this.store.getSwarm(initialSwarm.id);
-    const latestMember = this.store.getMemberInternal(member.id);
-    if (
-      latestSwarm?.status !== 'active' ||
-      !latestMember ||
-      latestMember.generation !== entry.generation ||
-      latestMember.state === 'killed' ||
-      (latestMember.state === 'stopped' && latestMember.stopReason === 'manual')
-    ) {
-      lease.release();
-      return;
-    }
-    member = latestMember;
+    let latestSwarm: SwarmRecord;
+    let claimed: readonly ClaimedDeliveryBatchItem[];
+    let turnRequest: WorkerTurnRequest;
+    let driverHooks: WorkerDriverHooks;
 
-    // 2. Atomically claim pending deliveries (`pending -> dispatched`).
-    const claimed = this.store.claimPendingDeliveries(member.id, entry.runId);
-    if (claimed.length === 0) {
-      // Nothing left to deliver; clear queue markers and release slot cleanly.
-      const cleared = this.store.updateMember(member.id, {
+    try {
+      // Re-read member & swarm state after queueing to verify generation and active status.
+      const recheckedSwarm = this.store.getSwarm(initialSwarm.id);
+      const latestMember = this.store.getMemberInternal(member.id);
+      if (
+        recheckedSwarm?.status !== 'active' ||
+        !latestMember ||
+        latestMember.generation !== entry.generation ||
+        latestMember.state === 'killed' ||
+        (latestMember.state === 'stopped' &&
+          latestMember.stopReason === 'manual')
+      ) {
+        lease.release();
+        return;
+      }
+      latestSwarm = recheckedSwarm;
+      member = latestMember;
+
+      // 2. Atomically claim pending deliveries (`pending -> dispatched`).
+      claimed = this.store.claimPendingDeliveries(member.id, entry.runId);
+      if (claimed.length === 0) {
+        // Nothing left to deliver; clear queue markers and release slot cleanly.
+        const cleared = this.store.updateMember(member.id, {
+          queuePosition: null,
+          blockedBy: null,
+        });
+        if (cleared) this.emitMemberUpdated(cleared);
+        lease.release();
+        return;
+      }
+
+      entry.claimedDeliveryIds = claimed.map((item) => item.delivery.id);
+      entry.phase = 'running';
+
+      const workingMember = this.store.updateMember(member.id, {
+        state: 'working',
+        stopReason: null,
+        activeRunId: entry.runId,
         queuePosition: null,
         blockedBy: null,
+        lastError: null,
       });
-      if (cleared) this.emitMemberUpdated(cleared);
-      lease.release();
-      return;
-    }
+      if (workingMember) {
+        member = workingMember;
+        this.emitMemberUpdated(workingMember);
+      }
 
-    entry.claimedDeliveryIds = claimed.map((item) => item.delivery.id);
-    entry.phase = 'running';
+      // 3. Build prompt from claimed deliveries & member mode.
+      const prompt = this.buildTurnPrompt(
+        latestSwarm,
+        member,
+        effectiveWorkspaceDir,
+        claimed,
+      );
 
-    const workingMember = this.store.updateMember(member.id, {
-      state: 'working',
-      stopReason: null,
-      activeRunId: entry.runId,
-      queuePosition: null,
-      blockedBy: null,
-      lastError: null,
-    });
-    if (workingMember) {
-      member = workingMember;
-      this.emitMemberUpdated(workingMember);
-    }
-
-    // 3. Build prompt from claimed deliveries & member mode.
-    const prompt = this.buildTurnPrompt(
-      latestSwarm,
-      member,
-      effectiveWorkspaceDir,
-      claimed,
-    );
-
-    const turnRequest: WorkerTurnRequest = {
-      runId: entry.runId,
-      profileId: member.profileId,
-      prompt,
-      workspaceDir: effectiveWorkspaceDir,
-      access: member.access,
-      target: member.target,
-      ...(member.runtimeSessionId
-        ? { sessionId: member.runtimeSessionId }
-        : {}),
-      title: `Swarm ${latestSwarm.title} — ${member.name}`,
-      signal: entry.controller.signal,
-      metadata: {
-        swarmId: latestSwarm.id,
-        memberId: member.id,
-        memberName: member.name,
-        swarmMode: latestSwarm.mode,
-      },
-    };
-
-    const driverHooks: WorkerDriverHooks = {
-      onStreamEvent: (streamEvent: AdapterStreamEvent) => {
-        if (this.store.isClosed()) return;
-        if (streamEvent.type === 'session.ready' && streamEvent.sessionId) {
-          const bound = this.store.updateMember(member.id, {
-            runtimeSessionId: streamEvent.sessionId,
-            ...(streamEvent.model ? { resolvedModel: streamEvent.model } : {}),
-          });
-          if (bound) {
-            member = bound;
-            this.emitMemberUpdated(bound);
-          }
-        } else if (streamEvent.type === 'rate_limited') {
-          const bucketKey = inferRateLimitBucketKey(
-            member,
-            streamEvent.bucketHint,
-          );
-          this.workerService.scheduler.recordRateLimit(bucketKey, {
-            ...(streamEvent.retryAfterMs !== undefined
-              ? { retryAfterMs: streamEvent.retryAfterMs }
-              : {}),
-          });
-        }
-      },
-      requestPermission: (permReq, permSignal) => {
-        return this.decisionInbox.requestApproval({
+      turnRequest = {
+        runId: entry.runId,
+        profileId: member.profileId,
+        prompt,
+        workspaceDir: effectiveWorkspaceDir,
+        access: member.access,
+        target: member.target,
+        ...(member.runtimeSessionId
+          ? { sessionId: member.runtimeSessionId }
+          : {}),
+        title: `Swarm ${latestSwarm.title} — ${member.name}`,
+        signal: entry.controller.signal,
+        metadata: {
           swarmId: latestSwarm.id,
           memberId: member.id,
           memberName: member.name,
-          access: member.access,
-          request: permReq,
-          lease,
-          signal: entry.controller.signal,
-          ...(permSignal && permSignal !== entry.controller.signal
-            ? { requestSignal: permSignal }
-            : {}),
-        });
-      },
-    };
+          swarmMode: latestSwarm.mode,
+        },
+      };
+
+      driverHooks = {
+        onStreamEvent: (streamEvent: AdapterStreamEvent) => {
+          if (this.store.isClosed()) return;
+          if (streamEvent.type === 'session.ready' && streamEvent.sessionId) {
+            const bound = this.store.updateMember(member.id, {
+              runtimeSessionId: streamEvent.sessionId,
+              ...(streamEvent.model
+                ? { resolvedModel: streamEvent.model }
+                : {}),
+            });
+            if (bound) {
+              member = bound;
+              this.emitMemberUpdated(bound);
+            }
+          } else if (streamEvent.type === 'rate_limited') {
+            const bucketKey = inferRateLimitBucketKey(
+              member,
+              lease.buckets,
+              streamEvent.bucketHint,
+            );
+            this.workerService.scheduler.recordRateLimit(bucketKey, {
+              ...(streamEvent.retryAfterMs !== undefined
+                ? { retryAfterMs: streamEvent.retryAfterMs }
+                : {}),
+            });
+          }
+        },
+        requestPermission: (permReq, permSignal) => {
+          return this.decisionInbox.requestApproval({
+            swarmId: latestSwarm.id,
+            memberId: member.id,
+            memberName: member.name,
+            access: member.access,
+            request: permReq,
+            lease,
+            signal: entry.controller.signal,
+            ...(permSignal && permSignal !== entry.controller.signal
+              ? { requestSignal: permSignal }
+              : {}),
+          });
+        },
+      };
+    } catch (setupError) {
+      // Never leak SlotLease if setup between acquire and startTurn throws!
+      lease.release();
+      entry.suppressImmediateFollowup = true;
+      const message =
+        setupError instanceof Error ? setupError.message : String(setupError);
+      console.error(
+        `[SwarmScheduler] Setup failed before startTurn for member "${member.name}" (${member.id}):`,
+        setupError,
+      );
+      if (!this.store.isClosed()) {
+        if (entry.claimedDeliveryIds.length > 0) {
+          try {
+            this.store.revertDeliveriesToPending(entry.claimedDeliveryIds);
+          } catch (revertError) {
+            console.error(
+              `[SwarmScheduler] Failed to revert deliveries for "${member.id}":`,
+              revertError,
+            );
+          }
+        }
+        try {
+          const retryableState =
+            initialMember.state === 'pending' ? 'pending' : 'waiting';
+          const reverted = this.store.updateMember(member.id, {
+            state: retryableState,
+            stopReason: null,
+            activeRunId: null,
+            queuePosition: null,
+            blockedBy: null,
+            lastError: message,
+          });
+          if (reverted) {
+            this.emitMemberUpdated(reverted);
+          }
+        } catch (stateError) {
+          console.error(
+            `[SwarmScheduler] Failed to reset member "${member.id}" to retryable state:`,
+            stateError,
+          );
+        }
+        try {
+          this.hooks.onPostSystemNotice?.({
+            swarmId: initialSwarm.id,
+            body: `Scheduler failed before starting turn for member "${member.name}": ${message}. Deliveries were returned to pending for retry.`,
+            metadata: {
+              kind: 'scheduler_setup_error',
+              memberId: member.id,
+              runId: entry.runId,
+            },
+          });
+        } catch {
+          // Isolate board notification error.
+        }
+      }
+      this.emitSchedulerError({
+        swarmId: initialSwarm.id,
+        memberId: member.id,
+        runId: entry.runId,
+        error: message,
+      });
+      return;
+    }
 
     // 4. Invoke unified WorkerDriver.startTurn (fail-closed on startup throw).
     let handle: WorkerRunHandle;
@@ -629,6 +1109,7 @@ export class SwarmScheduler {
     }
 
     entry.handle = handle;
+    this.attachHandleDoneObserver(entry, handle);
     if (
       handle.sessionId &&
       !this.store.isClosed() &&
@@ -648,14 +1129,19 @@ export class SwarmScheduler {
       const cancelRes = await handle
         .cancel(entry.stopKind ?? 'shutdown')
         .catch(() => ({ confirmed: false }));
-      if (cancelRes.confirmed) {
+      if (
+        cancelRes.confirmed ||
+        (entry.doneSettled && !entry.doneUnconfirmedExit)
+      ) {
         entry.cancelConfirmed = true;
         this.unconfirmedRuns.delete(member.id);
         lease.release();
+        this.clearUnconfirmedBlockedBy(member.id);
+        this.stopReaperIfIdle();
       } else {
         // Strict release-after-confirmed-exit: keep in `unconfirmedRuns` and retain SlotLease
-        // until a retryable cancel()/shutdown() receives `{ confirmed: true }`.
-        this.unconfirmedRuns.set(member.id, entry);
+        // until done settles, PID dies, or reaper/retryable cancel reclaims it.
+        this.trackUnconfirmedRun(entry);
       }
       return;
     }
@@ -676,17 +1162,21 @@ export class SwarmScheduler {
       };
     }
 
+    entry.doneSettled = true;
+    const hasUnconfirmedProcessExit = isUnconfirmedExitResult(result);
+    entry.doneUnconfirmedExit = hasUnconfirmedProcessExit;
     entry.phase = 'finishing';
-    // Strict release-after-confirmed-exit invariant:
-    // - Normal turn finish (`!entry.stopKind`): release lease.
-    // - Cancelled turn (`entry.stopKind !== undefined`): release lease ONLY if `entry.cancelConfirmed === true`!
-    //   If cancellation was NOT confirmed, retain both `SlotLease` and `unconfirmedRuns` entry so
-    //   revival/worktree-cleanup stay blocked and subsequent cancel()/shutdown() can retry safely.
-    if (!entry.stopKind || entry.cancelConfirmed) {
+
+    // Once `handle.done` has settled (unless the driver explicitly reported UNCONFIRMED_PROCESS_EXIT),
+    // treat the process/turn as exited and release the SlotLease cleanly.
+    if (!hasUnconfirmedProcessExit || entry.cancelConfirmed) {
       this.unconfirmedRuns.delete(member.id);
+      this.orphanedRuns.delete(entry.runId);
       lease.release();
+      this.clearUnconfirmedBlockedBy(member.id);
+      this.stopReaperIfIdle();
     } else {
-      this.unconfirmedRuns.set(member.id, entry);
+      this.trackUnconfirmedRun(entry);
     }
 
     // Never touch a closed store or overwrite newer generations / shutdown / manual stop / terminal swarm state!
@@ -963,28 +1453,51 @@ export class SwarmScheduler {
     }
 
     if (active.handle) {
+      if (active.doneSettled && !active.doneUnconfirmedExit) {
+        active.cancelConfirmed = true;
+        this.unconfirmedRuns.delete(memberId);
+        active.lease?.release();
+        this.clearUnconfirmedBlockedBy(memberId);
+        this.stopReaperIfIdle();
+        await active.donePromise.catch(() => undefined);
+        return { confirmed: true };
+      }
       const reason = kind === 'killed' ? 'member_killed' : 'manual_stop';
       const cancelRes = await active.handle
         .cancel(reason)
         .catch(() => ({ confirmed: false }));
-      if (cancelRes.confirmed) {
+      if (
+        cancelRes.confirmed ||
+        (active.doneSettled && !active.doneUnconfirmedExit)
+      ) {
         active.cancelConfirmed = true;
         this.unconfirmedRuns.delete(memberId);
         active.lease?.release();
+        this.clearUnconfirmedBlockedBy(memberId);
+        this.stopReaperIfIdle();
         await active.donePromise.catch(() => undefined);
         return { confirmed: true };
       }
-      // Driver has NOT confirmed exit: track in `unconfirmedRuns` and NEVER release `active.lease`!
-      this.unconfirmedRuns.set(memberId, active);
+      // Driver has NOT confirmed exit: track in `unconfirmedRuns` and NEVER release `active.lease`
+      // until `handle.done` settles, PID dies, or reaper/retryable cancel reclaims it.
+      this.trackUnconfirmedRun(active);
       return { confirmed: false };
     }
 
     // Still in brief window between lease acquire and handle return: wait for `donePromise`
     // and reflect whether cancellation actually confirmed once `startTurn()` settled.
     await active.donePromise.catch(() => undefined);
-    const confirmed = !active.handle || active.cancelConfirmed;
+    const confirmed =
+      !active.handle ||
+      active.cancelConfirmed ||
+      (active.doneSettled && !active.doneUnconfirmedExit);
     if (!confirmed) {
-      this.unconfirmedRuns.set(memberId, active);
+      this.trackUnconfirmedRun(active);
+    } else {
+      this.unconfirmedRuns.delete(memberId);
+      active.lease?.release();
+      this.clearUnconfirmedBlockedBy(memberId);
+      this.stopReaperIfIdle();
     }
     return { confirmed };
   }
@@ -1003,6 +1516,10 @@ export class SwarmScheduler {
     readonly pausedMembers: number;
   }> {
     this.shuttingDown = true;
+    if (this.unconfirmedReaperTimer !== undefined) {
+      clearInterval(this.unconfirmedReaperTimer);
+      this.unconfirmedReaperTimer = undefined;
+    }
     const effectiveTimeout =
       timeoutMs && timeoutMs > 0 ? timeoutMs : this.shutdownAbortTimeoutMs;
 
@@ -1022,6 +1539,12 @@ export class SwarmScheduler {
         toAbort.push(unconfirmed);
       }
     }
+    for (const orphaned of this.orphanedRuns.values()) {
+      if (!seen.has(orphaned)) {
+        seen.add(orphaned);
+        toAbort.push(orphaned);
+      }
+    }
 
     const abortCalls: Promise<unknown>[] = [];
 
@@ -1038,9 +1561,13 @@ export class SwarmScheduler {
           handle
             .cancel('shutdown')
             .then((res) => {
-              if (res.confirmed) {
+              if (
+                res.confirmed ||
+                (active.doneSettled && !active.doneUnconfirmedExit)
+              ) {
                 active.cancelConfirmed = true;
                 this.unconfirmedRuns.delete(active.memberId);
+                this.orphanedRuns.delete(active.runId);
                 lease?.release();
               }
             })

@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import type {
   AuthMode,
   WorkerAccessMode,
   WorkerBucketOccupancy,
   WorkerConcurrencyConfig,
   WorkerConcurrencyDimension,
+  WorkerConcurrencyUpdateInput,
   WorkerOccupancySnapshot,
   WorkerTargetSpec,
 } from '@tiny-bunny/shared-contract';
@@ -28,6 +30,10 @@ export { inferExternalProviderKey } from './defaults.js';
 export const DEFAULT_AGING_INTERVAL_MS = 60_000;
 export const DEFAULT_RATE_LIMIT_BASE_BACKOFF_MS = 1_000;
 export const DEFAULT_RATE_LIMIT_MAX_BACKOFF_MS = 60_000;
+export const DEFAULT_RATE_LIMIT_MAX_RETRY_AFTER_MS = 600_000;
+
+const CASE_INSENSITIVE_FS =
+  process.platform === 'win32' || process.platform === 'darwin';
 
 const PRIORITY_WEIGHT: Record<WorkerPriority, number> = {
   low: 0,
@@ -46,7 +52,6 @@ export interface ConcurrencyAcquireRequest {
   readonly isIsolatedGitWorktree?: boolean;
   readonly priority?: WorkerPriority;
   readonly waitingSlotPolicy?: WaitingSlotPolicy;
-  readonly profileMaxConcurrencyOverride?: number;
   readonly signal?: AbortSignal;
   readonly onScheduleEvent?: (event: CoreScheduleEvent) => void;
 }
@@ -79,7 +84,6 @@ interface QueuedWaiter {
   readonly waiterId: string;
   readonly runId: string;
   readonly buckets: readonly string[];
-  readonly profileMaxConcurrencyOverride?: number;
   readonly basePriority: number;
   readonly queuedAtMs: number;
   readonly waitingSlotPolicy: WaitingSlotPolicy;
@@ -104,7 +108,6 @@ interface ActiveLeaseRecord {
   readonly heldBuckets: Set<string>;
   readonly releasedWhileWaiting: Set<string>;
   readonly waitingSlotPolicy: WaitingSlotPolicy;
-  readonly profileMaxConcurrencyOverride?: number;
   readonly onScheduleEvent?: (event: CoreScheduleEvent) => void;
   readonly acquiredAtMs: number;
   suspended: boolean;
@@ -123,7 +126,28 @@ export function classifyBackendKind(target: WorkerTargetSpec): string {
 
 export function normalizeWorkspaceLockKey(workspaceDir: string): string {
   const canonical = canonicalizePathWithExistingAncestor(workspaceDir);
-  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+  return CASE_INSENSITIVE_FS ? canonical.toLowerCase() : canonical;
+}
+
+function isSameOrSubpathNormalized(parent: string, child: string): boolean {
+  if (parent === child) return true;
+  const sep = path.sep;
+  const prefix = parent.endsWith(sep) ? parent : `${parent}${sep}`;
+  return child.startsWith(prefix);
+}
+
+/**
+ * Returns true if two normalized workspace lock paths overlap (identical, or one is an ancestor of the other).
+ * Uses path-separator boundary matching so sibling directories like `/repo` and `/repo-2` do not conflict.
+ */
+export function areWorkspacePathsConflicting(
+  pathA: string,
+  pathB: string,
+): boolean {
+  return (
+    isSameOrSubpathNormalized(pathA, pathB) ||
+    isSameOrSubpathNormalized(pathB, pathA)
+  );
 }
 
 export function parseBucketDimension(
@@ -140,10 +164,12 @@ export function parseBucketDimension(
 }
 
 /**
- * Buckets kept alive during `waitingSlotPolicy: 'release-llm-keep-process'`.
- * Process/workspace resources stay pinned while LLM/quota slots return to the scheduler.
+ * Buckets that MUST ALWAYS be kept alive during waiting/approval suspend (`keepOnWait` set).
+ * Workspace write locks and live external process/adapter slots are never released on suspend
+ * regardless of policy; only LLM/quota buckets (`global`, `backend`, `provider`, `model`, `profile`)
+ * belong to `releaseOnWait`.
  */
-function isProcessOrWorkspaceBucket(bucketKey: string): boolean {
+function isKeepOnWaitBucket(bucketKey: string): boolean {
   const dim = parseBucketDimension(bucketKey);
   return dim === 'external-pool' || dim === 'adapter' || dim === 'workspace';
 }
@@ -234,7 +260,6 @@ export class WorkerConcurrencyScheduler {
   private readonly cooldowns = new Map<string, CooldownRecord>();
   private readonly activeLeases = new Map<string, ActiveLeaseRecord>();
   private readonly profileOverrides = new Map<string, number>();
-  private readonly latestProfileRequestOverrides = new Map<string, number>();
   private readonly queue: QueuedWaiter[] = [];
   private disposed = false;
 
@@ -274,9 +299,7 @@ export class WorkerConcurrencyScheduler {
    * - Never kills or revokes already running leases if limits shrink.
    * - Immediately wakes eligible queued waiters if limits grow.
    */
-  updateConfig(
-    next: Partial<WorkerConcurrencyConfig>,
-  ): WorkerConcurrencyConfig {
+  updateConfig(next: WorkerConcurrencyUpdateInput): WorkerConcurrencyConfig {
     this.config = validateWorkerConcurrencyConfig(next, this.config);
     this.drainQueue();
     this.emitOccupancy();
@@ -300,7 +323,7 @@ export class WorkerConcurrencyScheduler {
    * a single queue scan, preventing intermediate windows where relaxed overrides mix with stale caps.
    */
   updateConfigAndProfileOverrides(
-    next: Partial<WorkerConcurrencyConfig>,
+    next: WorkerConcurrencyUpdateInput,
     overrides: Readonly<Record<string, number>>,
   ): WorkerConcurrencyConfig {
     const validated = validateWorkerConcurrencyConfig(next, this.config);
@@ -315,7 +338,6 @@ export class WorkerConcurrencyScheduler {
     overrides: Readonly<Record<string, number>>,
   ): void {
     this.profileOverrides.clear();
-    this.latestProfileRequestOverrides.clear();
     for (const [profileId, limit] of Object.entries(overrides)) {
       const key = profileId.trim();
       if (key && Number.isInteger(limit) && limit >= 1) {
@@ -326,7 +348,11 @@ export class WorkerConcurrencyScheduler {
 
   /**
    * Mirrors external/native active execution occupancy (e.g. native Bunny assignments)
-   * into the scheduler's buckets so global/provider ceilings remain unified.
+   * into the scheduler's buckets.
+   *
+   * NOTE: This mirror is **advisory only** — it does NOT participate in admission control
+   * of native Bunny assignments themselves; it only reduces remaining capacity calculations
+   * for Worker/Swarm tasks scheduled through this scheduler.
    */
   setExternalOccupancy(
     sourceKey: string,
@@ -393,11 +419,15 @@ export class WorkerConcurrencyScheduler {
     const existing = this.cooldowns.get(bucketKey);
     const hits = existing && existing.untilMs > nowMs ? existing.hits + 1 : 1;
 
+    const maxExplicitRetryMs = Math.max(
+      this.rateLimitMaxBackoffMs,
+      DEFAULT_RATE_LIMIT_MAX_RETRY_AFTER_MS,
+    );
     const explicitRetry =
       typeof options?.retryAfterMs === 'number' &&
       Number.isFinite(options.retryAfterMs) &&
       options.retryAfterMs > 0
-        ? Math.min(this.rateLimitMaxBackoffMs, Math.trunc(options.retryAfterMs))
+        ? Math.min(maxExplicitRetryMs, Math.trunc(options.retryAfterMs))
         : undefined;
     const backoffMs =
       explicitRetry ??
@@ -411,16 +441,29 @@ export class WorkerConcurrencyScheduler {
       clearTimeout(existing.timer);
     }
     const record: CooldownRecord = { hits, untilMs };
-    const delayMs = Math.max(1, untilMs - nowMs);
-    record.timer = setTimeout(() => {
-      const current = this.cooldowns.get(bucketKey);
-      if (current && this.now() >= current.untilMs) {
-        current.timer = undefined;
-        this.drainQueue();
-        this.emitOccupancy();
-      }
-    }, delayMs);
-    record.timer.unref?.();
+    const armCooldownTimer = (delayMs: number) => {
+      const timer = setTimeout(
+        () => {
+          if (this.disposed) return;
+          const current = this.cooldowns.get(bucketKey);
+          if (!current || current !== record) return;
+          const remainingMs = current.untilMs - this.now();
+          if (remainingMs > 0) {
+            // Re-arm when timer fires slightly early or cooldown has not yet elapsed.
+            armCooldownTimer(remainingMs);
+            return;
+          }
+          current.timer = undefined;
+          this.cooldowns.delete(bucketKey);
+          this.drainQueue();
+          this.emitOccupancy();
+        },
+        Math.max(1, delayMs),
+      );
+      timer.unref?.();
+      record.timer = timer;
+    };
+    armCooldownTimer(untilMs - nowMs);
     this.cooldowns.set(bucketKey, record);
     this.emitOccupancy();
     return { bucketKey, cooldownUntilMs: untilMs };
@@ -489,32 +532,15 @@ export class WorkerConcurrencyScheduler {
         : {}),
     });
 
-    const profileBucket = `profile:${request.profileId}`;
-    if (request.profileMaxConcurrencyOverride !== undefined) {
-      this.latestProfileRequestOverrides.set(
-        profileBucket,
-        request.profileMaxConcurrencyOverride,
-      );
-    } else {
-      this.latestProfileRequestOverrides.delete(profileBucket);
-    }
-
     const waitingSlotPolicy: WaitingSlotPolicy =
-      request.waitingSlotPolicy ??
-      (request.target.kind === 'external'
-        ? 'release-llm-keep-process'
-        : 'release-all');
+      request.waitingSlotPolicy ?? 'release-llm-keep-process';
 
-    const blockedBy = this.findBlockingBuckets(
-      buckets,
-      request.profileMaxConcurrencyOverride,
-    );
+    const blockedBy = this.findBlockingBuckets(buckets);
     if (blockedBy.length === 0) {
       const lease = this.issueLease({
         runId: request.runId,
         buckets,
         waitingSlotPolicy,
-        profileMaxConcurrencyOverride: request.profileMaxConcurrencyOverride,
         onScheduleEvent: request.onScheduleEvent,
       });
       return { acquired: true, queued: false, lease };
@@ -535,12 +561,6 @@ export class WorkerConcurrencyScheduler {
       waiterId,
       runId: request.runId,
       buckets,
-      ...(request.profileMaxConcurrencyOverride !== undefined
-        ? {
-            profileMaxConcurrencyOverride:
-              request.profileMaxConcurrencyOverride,
-          }
-        : {}),
       basePriority,
       queuedAtMs,
       waitingSlotPolicy,
@@ -584,10 +604,7 @@ export class WorkerConcurrencyScheduler {
     };
   }
 
-  getBucketLimit(
-    bucketKey: string,
-    profileMaxConcurrencyOverride?: number,
-  ): number {
+  getBucketLimit(bucketKey: string): number {
     const dim = parseBucketDimension(bucketKey);
     switch (dim) {
       case 'global':
@@ -644,23 +661,13 @@ export class WorkerConcurrencyScheduler {
         const key = bucketKey.slice('profile:'.length);
         const registeredOverride = this.profileOverrides.get(key);
         const configuredLimit = this.config.profileLimits[key];
-        // Never allow a saved/request-level override to exceed a tightened registry override
-        // or configured profileLimits cap.
-        if (
-          registeredOverride !== undefined &&
-          profileMaxConcurrencyOverride !== undefined
-        ) {
-          return Math.min(registeredOverride, profileMaxConcurrencyOverride);
-        }
-        if (profileMaxConcurrencyOverride !== undefined) {
-          return configuredLimit !== undefined
-            ? Math.min(configuredLimit, profileMaxConcurrencyOverride)
-            : profileMaxConcurrencyOverride;
-        }
-        if (registeredOverride !== undefined) {
-          return registeredOverride;
-        }
-        return configuredLimit ?? this.config.globalMaxConcurrent;
+        // Single source of truth for profile concurrency limit:
+        // registryOverride (profile.maxConcurrencyOverride) ?? profileLimits[id] ?? globalMaxConcurrent.
+        return (
+          registeredOverride ??
+          configuredLimit ??
+          this.config.globalMaxConcurrent
+        );
       }
     }
   }
@@ -698,10 +705,7 @@ export class WorkerConcurrencyScheduler {
     const queuedByBucket = new Map<string, number>();
     for (const waiter of this.queue) {
       if (waiter.settled) continue;
-      const blockers = this.findBlockingBuckets(
-        waiter.buckets,
-        waiter.profileMaxConcurrencyOverride,
-      );
+      const blockers = this.findBlockingBuckets(waiter.buckets);
       for (const b of blockers) {
         bucketSet.add(b);
         queuedByBucket.set(b, (queuedByBucket.get(b) ?? 0) + 1);
@@ -717,13 +721,10 @@ export class WorkerConcurrencyScheduler {
         const cooldown = this.cooldowns.get(bucketKey);
         const cooldownActive =
           cooldown !== undefined && cooldown.untilMs > nowMs;
-        const snapshotOverride = bucketKey.startsWith('profile:')
-          ? this.latestProfileRequestOverrides.get(bucketKey)
-          : undefined;
         return {
           bucketKey,
           dimension: parseBucketDimension(bucketKey),
-          limit: this.getBucketLimit(bucketKey, snapshotOverride),
+          limit: this.getBucketLimit(bucketKey),
           active: this.activeCounts.get(bucketKey) ?? 0,
           mirroredActive: this.mirroredTotals.get(bucketKey) ?? 0,
           queued: queuedByBucket.get(bucketKey) ?? 0,
@@ -777,10 +778,38 @@ export class WorkerConcurrencyScheduler {
     }
   }
 
-  private findBlockingBuckets(
-    buckets: readonly string[],
-    profileMaxConcurrencyOverride?: number,
-  ): string[] {
+  private findConflictingWorkspaceBucket(
+    requestedKey: string,
+  ): string | undefined {
+    const requestedPath = requestedKey.slice('workspace:'.length);
+    for (const [heldKey, count] of this.activeCounts.entries()) {
+      if (count > 0 && heldKey.startsWith('workspace:')) {
+        if (
+          areWorkspacePathsConflicting(
+            requestedPath,
+            heldKey.slice('workspace:'.length),
+          )
+        ) {
+          return heldKey;
+        }
+      }
+    }
+    for (const [heldKey, count] of this.mirroredTotals.entries()) {
+      if (count > 0 && heldKey.startsWith('workspace:')) {
+        if (
+          areWorkspacePathsConflicting(
+            requestedPath,
+            heldKey.slice('workspace:'.length),
+          )
+        ) {
+          return heldKey;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private findBlockingBuckets(buckets: readonly string[]): string[] {
     const nowMs = this.now();
     const blockers: string[] = [];
     for (const bucketKey of buckets) {
@@ -789,10 +818,16 @@ export class WorkerConcurrencyScheduler {
         blockers.push(bucketKey);
         continue;
       }
-      const limit = this.getBucketLimit(
-        bucketKey,
-        profileMaxConcurrencyOverride,
-      );
+      if (parseBucketDimension(bucketKey) === 'workspace') {
+        const conflicting = this.findConflictingWorkspaceBucket(bucketKey);
+        if (conflicting) {
+          if (!blockers.includes(conflicting)) {
+            blockers.push(conflicting);
+          }
+          continue;
+        }
+      }
+      const limit = this.getBucketLimit(bucketKey);
       const used =
         (this.activeCounts.get(bucketKey) ?? 0) +
         (this.mirroredTotals.get(bucketKey) ?? 0);
@@ -827,7 +862,6 @@ export class WorkerConcurrencyScheduler {
     readonly runId: string;
     readonly buckets: readonly string[];
     readonly waitingSlotPolicy: WaitingSlotPolicy;
-    readonly profileMaxConcurrencyOverride?: number;
     readonly onScheduleEvent?: (event: CoreScheduleEvent) => void;
   }): SlotLease {
     this.reserveBucketsAtomically(input.buckets);
@@ -839,11 +873,6 @@ export class WorkerConcurrencyScheduler {
       heldBuckets: new Set(input.buckets),
       releasedWhileWaiting: new Set(),
       waitingSlotPolicy: input.waitingSlotPolicy,
-      ...(input.profileMaxConcurrencyOverride !== undefined
-        ? {
-            profileMaxConcurrencyOverride: input.profileMaxConcurrencyOverride,
-          }
-        : {}),
       ...(input.onScheduleEvent
         ? { onScheduleEvent: input.onScheduleEvent }
         : {}),
@@ -898,13 +927,14 @@ export class WorkerConcurrencyScheduler {
     record.suspended = true;
     const toRelease: string[] = [];
 
-    if (record.waitingSlotPolicy === 'release-all') {
+    // Converged waitingSlotPolicy semantics:
+    // - 'hold-all': retain every bucket.
+    // - 'release-llm-keep-process' | 'release-all': ALWAYS keep `keepOnWait` buckets
+    //   (`workspace:*`, `external-pool`, `adapter:*`) and release only LLM/quota buckets
+    //   (`global`, `backend`, `provider`, `model`, `profile`).
+    if (record.waitingSlotPolicy !== 'hold-all') {
       for (const b of record.heldBuckets) {
-        toRelease.push(b);
-      }
-    } else if (record.waitingSlotPolicy === 'release-llm-keep-process') {
-      for (const b of record.heldBuckets) {
-        if (!isProcessOrWorkspaceBucket(b)) {
+        if (!isKeepOnWaitBucket(b)) {
           toRelease.push(b);
         }
       }
@@ -1019,10 +1049,7 @@ export class WorkerConcurrencyScheduler {
         return Promise.resolve([]);
       }
 
-      const blockers = this.findBlockingBuckets(
-        needed,
-        record.profileMaxConcurrencyOverride,
-      );
+      const blockers = this.findBlockingBuckets(needed);
       if (blockers.length === 0) {
         this.reserveBucketsAtomically(needed);
         for (const b of needed) {
@@ -1054,12 +1081,6 @@ export class WorkerConcurrencyScheduler {
         waiterId,
         runId: record.runId,
         buckets: needed,
-        ...(record.profileMaxConcurrencyOverride !== undefined
-          ? {
-              profileMaxConcurrencyOverride:
-                record.profileMaxConcurrencyOverride,
-            }
-          : {}),
         // Resuming an already-started waiting worker gets high priority to avoid starvation.
         basePriority: PRIORITY_WEIGHT.urgent,
         queuedAtMs: this.now(),
@@ -1214,10 +1235,7 @@ export class WorkerConcurrencyScheduler {
         const waiter = this.queue[idx];
         if (!waiter || waiter.settled) continue;
 
-        const blockers = this.findBlockingBuckets(
-          waiter.buckets,
-          waiter.profileMaxConcurrencyOverride,
-        );
+        const blockers = this.findBlockingBuckets(waiter.buckets);
         if (blockers.length > 0) {
           // Work-conserving: skip blocked waiter and inspect subsequent waiters.
           continue;
@@ -1238,7 +1256,6 @@ export class WorkerConcurrencyScheduler {
             runId: waiter.runId,
             buckets: waiter.buckets,
             waitingSlotPolicy: waiter.waitingSlotPolicy,
-            profileMaxConcurrencyOverride: waiter.profileMaxConcurrencyOverride,
             onScheduleEvent: waiter.onScheduleEvent,
           });
           waiter.resolve(lease);

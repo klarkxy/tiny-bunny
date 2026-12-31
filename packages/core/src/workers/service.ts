@@ -164,6 +164,8 @@ export class WorkerService {
       getAdapter: (backendId) => this.externalAdapters.get(backendId),
       scheduler: this.scheduler,
       resolveProfile: (profileId) => this.registry.getProfile(profileId),
+      isManagedWorktree: (dirPath) =>
+        this.workspaceManager.isManagedWorktree(dirPath),
       manageConcurrency: false,
       ...deps.externalDriverOptions,
     });
