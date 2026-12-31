@@ -25,7 +25,12 @@ import {
   verifyLocalFileBoundary,
   verifyLocalFileBoundaryAsync,
 } from './server/artifact-catalog.js';
-import { projectBoardTasksFromRuntime } from './server/board-projection.js';
+import {
+  BOARD_PROJECTION_MAX_CONCURRENCY,
+  type BoardProjectionCliService,
+  mapWithConcurrency,
+  projectBoardTasksFromRuntime,
+} from './server/board-projection.js';
 import { type RunningCoreServer, startCoreServer } from './server/index.js';
 import { projectReadOnlySessionMessages } from './server/session-access.js';
 
@@ -2958,6 +2963,508 @@ async function run(): Promise<void> {
     pass(
       'Group 6: Sync/async boundary error-code parity (ENOENT/ENOTDIR/ELOOP/EACCES) and concurrent openArtifact / MiniApp removal guards during async catalog sync verified',
     );
+
+    // Group 7: Parallel board projection equivalence, concurrency cap reversion guard,
+    // error parity, and single-flight + trailing task sync coalescing.
+    {
+      const delay = (ms: number): Promise<void> =>
+        new Promise((resolve) => setTimeout(resolve, ms));
+
+      const buildParallelFixture = (skewed: boolean) => {
+        let inFlight = 0;
+        let maxInFlight = 0;
+        const track = async <T>(ms: number, fn: () => T): Promise<T> => {
+          inFlight += 1;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          try {
+            if (ms > 0) await delay(ms);
+            return fn();
+          } finally {
+            inFlight -= 1;
+          }
+        };
+
+        const rootIds = [
+          'root-1',
+          'root-2',
+          'root-3',
+          'root-4',
+          'root-5',
+          'root-6',
+        ];
+        const extraAgentNames = [
+          'mavis',
+          'coder-a',
+          'coder-b',
+          'reviewer-c',
+          'planner-d',
+        ];
+
+        const cliService: BoardProjectionCliService = {
+          listBunnySpaces: () =>
+            track(skewed ? 35 : 0, () => [
+              { id: 'sp-1', name: 'Space One' },
+              { id: 'sp-2', name: 'Space Two' },
+            ]),
+          listBunnyAssignmentStatuses: async (_agent, _lim) =>
+            track(skewed ? 5 : 0, () => [
+              {
+                sessionId: 't-shared',
+                assignerSessionId: 'root-1',
+                title: 'Shared Task',
+                state: 'running',
+                spaceId: 'sp-1',
+                createdAtMs: 1000,
+                updatedAtMs: 3000,
+                pendingStart: false,
+              },
+              {
+                sessionId: 't-2',
+                assignerSessionId: 'root-2',
+                title: 'Task Two',
+                state: 'completed',
+                spaceId: 'sp-2',
+                createdAtMs: 1000,
+                updatedAtMs: 2000,
+                pendingStart: false,
+              },
+            ]),
+          listDispatchedTaskSessions: async (assignerIds, _lim) => {
+            if (assignerIds.length > 1) {
+              return track(skewed ? 10 : 0, () => [
+                {
+                  sessionId: 't-shared',
+                  assignerSessionId: 'root-1',
+                  agentName: 'coder-a',
+                  sessionType: 'root' as const,
+                  title: 'Shared Initial',
+                  status: 'running',
+                  createdAtMs: 1000,
+                  updatedAtMs: 4000,
+                  archived: false,
+                },
+                {
+                  sessionId: 't-2',
+                  assignerSessionId: 'root-2',
+                  agentName: 'coder-b',
+                  sessionType: 'root' as const,
+                  title: 'Task Two',
+                  status: 'completed',
+                  createdAtMs: 1000,
+                  updatedAtMs: 2000,
+                  archived: false,
+                },
+                {
+                  sessionId: 't-3',
+                  assignerSessionId: 'root-3',
+                  agentName: 'reviewer-c',
+                  sessionType: 'root' as const,
+                  title: 'Task Three',
+                  status: 'running',
+                  createdAtMs: 1000,
+                  updatedAtMs: 2500,
+                  archived: false,
+                },
+                {
+                  sessionId: 't-4',
+                  assignerSessionId: 'root-4',
+                  agentName: 'planner-d',
+                  sessionType: 'root' as const,
+                  title: 'Task Four',
+                  status: 'completed',
+                  createdAtMs: 1000,
+                  updatedAtMs: 2600,
+                  archived: false,
+                },
+              ]);
+            }
+            const rootId = assignerIds[0] ?? '';
+            const rootIdx = rootIds.indexOf(rootId);
+            // Reverse delay so later roots resolve BEFORE earlier roots
+            const rootDelay = skewed ? (rootIds.length - rootIdx) * 8 : 0;
+            return track(rootDelay, () => {
+              // Deliberately emit equal-timestamp records for `t-shared` across multiple roots
+              // so tie-breaking order MUST follow `allRootIds` order, not completion order.
+              if (rootId === 'root-1') {
+                return [
+                  {
+                    sessionId: 't-shared',
+                    assignerSessionId: 'root-1',
+                    agentName: 'coder-a',
+                    sessionType: 'root' as const,
+                    title: 'From Root 1',
+                    status: 'running',
+                    createdAtMs: 1000,
+                    updatedAtMs: 5000,
+                    archived: false,
+                  },
+                ];
+              }
+              if (rootId === 'root-6') {
+                return [
+                  {
+                    sessionId: 't-shared',
+                    assignerSessionId: 'root-6',
+                    agentName: 'coder-a',
+                    sessionType: 'root' as const,
+                    title: 'From Root 6 (Tie Winner)',
+                    status: 'running',
+                    createdAtMs: 1000,
+                    updatedAtMs: 5000,
+                    archived: true,
+                  },
+                ];
+              }
+              return [
+                {
+                  sessionId: `t-extra-${rootId}`,
+                  assignerSessionId: rootId,
+                  agentName:
+                    extraAgentNames[rootIdx % extraAgentNames.length] ??
+                    'mavis',
+                  sessionType: 'root' as const,
+                  title: `Extra ${rootId}`,
+                  status: 'completed',
+                  createdAtMs: 1000,
+                  updatedAtMs: 3000 + rootIdx,
+                  archived: false,
+                },
+              ];
+            });
+          },
+          getSessionTree: async (req) => {
+            if (req.name === 'bunny') {
+              return track(skewed ? 20 : 0, () => ({
+                sessions: rootIds.map((id) => ({
+                  session: {
+                    sessionId: id,
+                    agentName: 'bunny',
+                    title: `Root ${id}`,
+                    updatedAtMs: 1000,
+                  },
+                })),
+                hasMore: false,
+              }));
+            }
+            const agentIdx = extraAgentNames.indexOf(req.name ?? '');
+            // Reverse delay so later extra agents resolve BEFORE earlier ones
+            const agentDelay = skewed
+              ? (extraAgentNames.length - Math.max(0, agentIdx)) * 8
+              : 0;
+            return track(agentDelay, () => ({
+              sessions: [
+                {
+                  // Duplicate node ID `child-contested` across agents to verify first-writer semantics
+                  session: {
+                    sessionId: 'child-contested',
+                    parentSessionId: 't-shared',
+                    agentName: req.name,
+                    title: `Contested by ${req.name}`,
+                    status: 'running',
+                    updatedAtMs: 6000 + agentIdx,
+                  },
+                },
+                {
+                  session: {
+                    sessionId: `child-${req.name}`,
+                    parentSessionId: 't-shared',
+                    agentName: req.name,
+                    title: `Child of ${req.name}`,
+                    status: 'completed',
+                    updatedAtMs: 7000 + agentIdx,
+                  },
+                },
+              ],
+              hasMore: false,
+            }));
+          },
+        };
+
+        return {
+          cliService,
+          rootIds,
+          getMaxInFlight: () => maxInFlight,
+        };
+      };
+
+      const serializeResult = (
+        res: Awaited<ReturnType<typeof projectBoardTasksFromRuntime>>,
+      ) => ({
+        tasks: res.tasks,
+        knownTaskSessionIds: [...res.knownTaskSessionIds],
+        knownChildSessionIds: [...res.knownChildSessionIds],
+        childToTaskId: [...res.childToTaskId.entries()],
+        spaceNamesById: [...res.spaceNamesById.entries()],
+        discoveredRootSessionIds: res.discoveredRootSessionIds,
+        hasOpenTasks: res.hasOpenTasks,
+        incomplete: res.incomplete,
+      });
+
+      const baselineFixture = buildParallelFixture(false);
+      const baselineResult = await projectBoardTasksFromRuntime({
+        cliService: baselineFixture.cliService,
+        bunnyAgentName: 'bunny',
+        bunnyMainSessionId: 'root-1',
+        knownBunnyRootSessionIds: baselineFixture.rootIds,
+        existingTasks: [],
+        limit: 4,
+      });
+
+      const skewedFixture = buildParallelFixture(true);
+      const skewedResult = await projectBoardTasksFromRuntime({
+        cliService: skewedFixture.cliService,
+        bunnyAgentName: 'bunny',
+        bunnyMainSessionId: 'root-1',
+        knownBunnyRootSessionIds: skewedFixture.rootIds,
+        existingTasks: [],
+        limit: 4,
+      });
+
+      assert.deepEqual(
+        serializeResult(skewedResult),
+        serializeResult(baselineResult),
+        'Out-of-order parallel RPC resolution must produce byte-for-byte identical BoardProjectionResult',
+      );
+      assert.equal(
+        skewedResult.tasks.find((t) => t.id === 't-shared')?.archived,
+        true,
+        'Equal-timestamp tie-breaking must preserve allRootIds order (root-6 wins over root-1)',
+      );
+      assert.equal(
+        skewedResult.tasks
+          .find((t) => t.id === 't-shared')
+          ?.childSessions?.find((c) => c.sessionId === 'child-contested')
+          ?.title,
+        'Contested by mavis',
+        'First-writer treeNodesById semantics must preserve extraAgents order',
+      );
+      assert.ok(
+        skewedFixture.getMaxInFlight() > 1,
+        `Reversion guard: expected max_in_flight > 1 on multi-root/multi-agent projection, got ${skewedFixture.getMaxInFlight()}`,
+      );
+      assert.ok(
+        skewedFixture.getMaxInFlight() <= BOARD_PROJECTION_MAX_CONCURRENCY,
+        `Concurrency cap guard: expected max_in_flight <= ${BOARD_PROJECTION_MAX_CONCURRENCY}, got ${skewedFixture.getMaxInFlight()}`,
+      );
+
+      // Error parity: initial listBunnyAssignmentStatuses rejection still rejects;
+      // listBunnySpaces rejection still falls back silently without marking incomplete.
+      await assert.rejects(
+        () =>
+          projectBoardTasksFromRuntime({
+            cliService: {
+              listBunnySpaces: async () => [],
+              getSessionTree: async () => ({ sessions: [], hasMore: false }),
+              listBunnyAssignmentStatuses: async () => {
+                throw new Error('assignment-status-boom');
+              },
+            },
+            bunnyAgentName: 'bunny',
+            bunnyMainSessionId: 'root-1',
+            knownBunnyRootSessionIds: ['root-1'],
+            existingTasks: [],
+          }),
+        /assignment-status-boom/,
+      );
+
+      const spacesFallbackRes = await projectBoardTasksFromRuntime({
+        cliService: {
+          listBunnySpaces: async () => {
+            throw new Error('spaces-boom');
+          },
+          getSessionTree: async () => ({ sessions: [], hasMore: false }),
+          listBunnyAssignmentStatuses: async () => [],
+          listDispatchedTaskSessions: async () => [],
+        },
+        bunnyAgentName: 'bunny',
+        bunnyMainSessionId: 'root-1',
+        knownBunnyRootSessionIds: ['root-1'],
+        existingTasks: [],
+      });
+      assert.equal(spacesFallbackRes.spaceNamesById.size, 0);
+      assert.equal(spacesFallbackRes.incomplete, false);
+
+      // mapWithConcurrency fail-fast guard: once one worker rejects, remaining
+      // workers stop pulling subsequent items instead of exhausting the queue.
+      {
+        const started: number[] = [];
+        let releaseWorker1!: () => void;
+        const worker1Gate = new Promise<void>((resolve) => {
+          releaseWorker1 = resolve;
+        });
+        await assert.rejects(
+          () =>
+            mapWithConcurrency([0, 1, 2, 3, 4, 5], 2, async (item) => {
+              started.push(item);
+              if (item === 0) {
+                throw new Error('worker-0-boom');
+              }
+              if (item === 1) {
+                await worker1Gate;
+              }
+              return item;
+            }),
+          /worker-0-boom/,
+        );
+        releaseWorker1();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.deepEqual(
+          started,
+          [0, 1],
+          'mapWithConcurrency must stop pulling remaining items after a worker rejects',
+        );
+      }
+
+      // Coalescing regression tests & reversion guard on TinyBunnyCoreEngine.syncTasksFromLiveRuntime
+      const coalesceDataDir = path.join(tempRoot, 'coalesce-data');
+      mkdirSync(coalesceDataDir, { recursive: true });
+      const coalesceServer = await startCoreServer({
+        dataDir: coalesceDataDir,
+        runtimeMode: 'offline',
+        defaultWorkspaceDir: workspaceDir,
+        offlineTurnDelayMs: 5,
+      });
+      try {
+        const coalesceEngine = coalesceServer.engine as unknown as {
+          syncTasksFromLiveRuntime: (host: unknown) => Promise<{
+            readonly synced: boolean;
+            readonly hasOpenTasks: boolean;
+          }>;
+          syncTasksFromLiveRuntimeSerialized: (host: unknown) => Promise<{
+            readonly synced: boolean;
+            readonly hasOpenTasks: boolean;
+          }>;
+        };
+
+        const runBurstTest = async (burstSize: number): Promise<void> => {
+          const deferreds: Array<{
+            resolve: (val: { synced: boolean; hasOpenTasks: boolean }) => void;
+            reject: (err: unknown) => void;
+          }> = [];
+          let serializedCalls = 0;
+
+          coalesceEngine.syncTasksFromLiveRuntimeSerialized = () => {
+            serializedCalls += 1;
+            return new Promise<{ synced: boolean; hasOpenTasks: boolean }>(
+              (resolve, reject) => {
+                deferreds.push({ resolve, reject });
+              },
+            );
+          };
+
+          const fakeHost = { burstSize };
+          const promises = Array.from({ length: burstSize }, () =>
+            coalesceEngine.syncTasksFromLiveRuntime(fakeHost),
+          );
+
+          assert.equal(
+            serializedCalls,
+            1,
+            `Only 1 sync pass should be in flight during ${burstSize}-call burst`,
+          );
+
+          const firstResult = { synced: true, hasOpenTasks: false };
+          const trailingResult = { synced: true, hasOpenTasks: true };
+          deferreds[0]?.resolve(firstResult);
+
+          // Wait a microtask tick for trailing pass to launch
+          await Promise.resolve();
+          await Promise.resolve();
+          assert.equal(
+            serializedCalls,
+            2,
+            `Reversion guard: expected exactly 2 passes (in-flight + 1 trailing) for ${burstSize}-call burst, got ${serializedCalls}`,
+          );
+          deferreds[1]?.resolve(trailingResult);
+
+          const results = await Promise.all(promises);
+          assert.equal(
+            serializedCalls,
+            2,
+            `Reversion guard: serialized sync must execute at most twice for ${burstSize}-call burst`,
+          );
+          assert.deepEqual(results[0], firstResult);
+          for (let i = 1; i < results.length; i += 1) {
+            assert.deepEqual(
+              results[i],
+              trailingResult,
+              `Caller ${i} in ${burstSize}-call burst must resolve with the trailing pass result`,
+            );
+          }
+        };
+
+        await runBurstTest(5);
+        await runBurstTest(10);
+
+        // Pass-1 rejection must not poison the trailing pass
+        {
+          const deferreds: Array<{
+            resolve: (val: { synced: boolean; hasOpenTasks: boolean }) => void;
+            reject: (err: unknown) => void;
+          }> = [];
+          let calls = 0;
+          coalesceEngine.syncTasksFromLiveRuntimeSerialized = () => {
+            calls += 1;
+            return new Promise((resolve, reject) => {
+              deferreds.push({ resolve, reject });
+            });
+          };
+          const p1 = coalesceEngine.syncTasksFromLiveRuntime({ id: 1 });
+          const p2 = coalesceEngine.syncTasksFromLiveRuntime({ id: 2 });
+          const p3 = coalesceEngine.syncTasksFromLiveRuntime({ id: 3 });
+          deferreds[0]?.reject(new Error('pass-1-failed'));
+          await assert.rejects(() => p1, /pass-1-failed/);
+          await Promise.resolve();
+          await Promise.resolve();
+          assert.equal(calls, 2);
+          deferreds[1]?.resolve({ synced: true, hasOpenTasks: true });
+          assert.deepEqual(await p2, { synced: true, hasOpenTasks: true });
+          assert.deepEqual(await p3, { synced: true, hasOpenTasks: true });
+        }
+
+        // Clean shutdown while a pass is in flight and trailing pass is queued
+        {
+          let releaseActive!: (val: {
+            synced: boolean;
+            hasOpenTasks: boolean;
+          }) => void;
+          let shutdownCalls = 0;
+          coalesceEngine.syncTasksFromLiveRuntimeSerialized = () => {
+            shutdownCalls += 1;
+            return new Promise((resolve) => {
+              releaseActive = resolve;
+            });
+          };
+          const activeP = coalesceEngine.syncTasksFromLiveRuntime({ id: 'a' });
+          const trailingP = coalesceEngine.syncTasksFromLiveRuntime({
+            id: 'b',
+          });
+          const closeP = coalesceServer.engine.close();
+          releaseActive({ synced: true, hasOpenTasks: false });
+          await closeP;
+          assert.deepEqual(await activeP, {
+            synced: true,
+            hasOpenTasks: false,
+          });
+          assert.deepEqual(await trailingP, {
+            synced: false,
+            hasOpenTasks: false,
+          });
+          assert.equal(
+            shutdownCalls,
+            1,
+            'Shutdown must not start a new trailing pass after close() begins',
+          );
+        }
+      } finally {
+        await coalesceServer.close().catch(() => undefined);
+      }
+
+      pass(
+        'Group 7: Parallel projection equivalence, bounded concurrency, error parity, and live task sync coalescing',
+      );
+    }
     console.log('ALL W2 BOARD / ARTIFACTS / SESSION-ACCESS CHECKS PASSED');
   } finally {
     if (server) await server.close().catch(() => undefined);
