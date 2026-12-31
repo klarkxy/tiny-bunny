@@ -2,7 +2,7 @@
 
 [Documentation](README.md) · [CI workflow](../.github/workflows/ci.yml) · [Local setup and command order](../AGENTS.md)
 
-Use the table to choose checks for a change. For a full run, follow AGENTS.md in order, including the native rebuild and the separate Electron verification build. Renderer tests and `verify:p2-bridges` are optional local suites. The [W6 report](reports/w6-release-verification.md) records results for an earlier commit.
+Use the table to choose checks for a change. For a full run, follow AGENTS.md in order, including the native rebuild and the separate Electron verification build. CI runs both the Renderer tests and `verify:p2-bridges`. The [W6 report](reports/w6-release-verification.md) records results for an earlier commit.
 
 ## Offline checks
 
@@ -12,14 +12,14 @@ Run after `build:all`. Use a clean test environment without provider keys for of
 | --- | --- | --- |
 | Isolation | `pnpm run verify:electron-isolation -- --require-runtime` | Static & live production bundle isolation, forbidden CLI flags (`--verify*`/`--offline*`) and poisoned env refusal |
 | Electron | `pnpm --filter @tiny-bunny/electron test` | `CoreManager` health/retry/reconnect/history/artifact proxying, production isolation guards, and all 15 Worker & Swarm IPC channels + boundary validation |
-| Renderer | `pnpm --filter @tiny-bunny/renderer test` | Vitest unit tests for a11y primitives, streaming batching/feed, UI Phase 1–2 (`Streamdown`, `Motion`, `shadcn/ui`, Agent blocks, `CommandPalette`), and M-S3 Swarm/Workers UI (local suite) |
+| Renderer | `pnpm --filter @tiny-bunny/renderer test` | Vitest unit tests for a11y primitives, streaming batching/feed, UI Phase 1–2 (`Streamdown`, `Motion`, `shadcn/ui`, Agent blocks, `CommandPalette`), and M-S3 Swarm/Workers UI |
 | M0 | `pnpm run smoke:probe` | Isolated startup, desktop vs CLI host, model precedence and skill discovery |
 | M1 | `pnpm run verify:m1-core` | Core HTTP/SSE, state, cards, rollover, automatic Pure History archiving and `/v1/history/query` + `/context` |
 | P1-A | `pnpm run verify:p1-account` | Dual MiniMax model sources (`token_plan` / `minimax_api_key` pay-as-you-go), 4-protocol BYOK and OAuth lifecycle |
 | P1-B | `pnpm run verify:p1-security` | Permission modes, allow/deny rules, sandbox policy and zero-touch `~/.minimax` isolation |
 | P1-C | `pnpm run verify:p1-chat` | Conversation send paths, supported slash commands, busy-state guards and compaction request forwarding |
 | P1-D | `pnpm run verify:p1-extensions` | MCP/Skill/Plugin management and single-authority plugin switches |
-| P2-E | `pnpm run verify:p2-bridges` | Narrow desktop bridges (Cron V2, Hooks, Diff, Layered Memory, Sandbox violations; optional local suite) |
+| P2-E | `pnpm run verify:p2-bridges` | Narrow desktop bridges (Cron V2, Hooks, Diff, Layered Memory, Sandbox violations) |
 | M2 | `pnpm run verify:m2` | Eleven offline checks including SQLite capability snapshots, model routing, dynamic MCP selection, Space `context.md` isolation and default-OFF memory guards |
 | W0 | `pnpm run verify:w0-reliability` | Assignment dispatch reliability, recovery and upstream U7 hotfix behavior |
 | W2 | `pnpm run verify:w2-roles-collab` | Role boundaries, planning handoff and multi-session collaboration |

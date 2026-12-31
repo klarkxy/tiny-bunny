@@ -3,7 +3,6 @@ import {
   closeSync,
   existsSync,
   fstatSync,
-  mkdirSync,
   openSync,
   readSync,
   truncateSync,
@@ -759,10 +758,6 @@ export class CoreEventLog {
       }
     }
   }
-}
-
-export function ensureEventLogDirSync(dataDir: string): void {
-  mkdirSync(dataDir, { recursive: true });
 }
 
 interface StoredQueueEventRecord {
