@@ -1431,7 +1431,22 @@ export class TinyBunnyCoreEngine {
   private bunnyGlobalSyncPending = false;
   private modelsSettingsChain: Promise<void> = Promise.resolve();
   private bunnyReplySyncChain: Promise<void> = Promise.resolve();
-  private taskSyncChain: Promise<void> = Promise.resolve();
+  private activeTaskSync?: Promise<{
+    readonly synced: boolean;
+    readonly hasOpenTasks: boolean;
+  }>;
+  private trailingTaskSync?: {
+    host: TinyBunnyRuntimeHost;
+    readonly promise: Promise<{
+      readonly synced: boolean;
+      readonly hasOpenTasks: boolean;
+    }>;
+    readonly resolve: (value: {
+      readonly synced: boolean;
+      readonly hasOpenTasks: boolean;
+    }) => void;
+    readonly reject: (reason: unknown) => void;
+  };
   private bunnyTurnOverInProgress = false;
   private pendingBunnyTurnOverDeferredSyncs: Array<{
     readonly finishedTurnId?: string;
@@ -5144,19 +5159,79 @@ export class TinyBunnyCoreEngine {
     }
   }
 
-  private async syncTasksFromLiveRuntime(
+  private syncTasksFromLiveRuntime(
     host: TinyBunnyRuntimeHost,
   ): Promise<{ readonly synced: boolean; readonly hasOpenTasks: boolean }> {
-    const run = async (): Promise<{
+    if (this.closed) {
+      return Promise.resolve({ synced: false, hasOpenTasks: false });
+    }
+    if (!this.activeTaskSync) {
+      return this.startTaskSyncPass(host);
+    }
+    if (this.trailingTaskSync) {
+      this.trailingTaskSync.host = host;
+      return this.trailingTaskSync.promise;
+    }
+
+    let resolveTrailing!: (value: {
       readonly synced: boolean;
       readonly hasOpenTasks: boolean;
-    }> => this.syncTasksFromLiveRuntimeSerialized(host);
-    const next = this.taskSyncChain.then(run, run);
-    this.taskSyncChain = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
+    }) => void;
+    let rejectTrailing!: (reason: unknown) => void;
+    const promise = new Promise<{
+      readonly synced: boolean;
+      readonly hasOpenTasks: boolean;
+    }>((resolve, reject) => {
+      resolveTrailing = resolve;
+      rejectTrailing = reject;
+    });
+    // Prevent unhandled rejection if no caller awaits or during shutdown; callers still observe rejection when awaiting `promise`.
+    promise.catch(() => undefined);
+
+    this.trailingTaskSync = {
+      host,
+      promise,
+      resolve: resolveTrailing,
+      reject: rejectTrailing,
+    };
+    return promise;
+  }
+
+  private startTaskSyncPass(
+    host: TinyBunnyRuntimeHost,
+  ): Promise<{ readonly synced: boolean; readonly hasOpenTasks: boolean }> {
+    let passPromise: Promise<{
+      readonly synced: boolean;
+      readonly hasOpenTasks: boolean;
+    }>;
+    try {
+      passPromise = Promise.resolve(
+        this.syncTasksFromLiveRuntimeSerialized(host),
+      );
+    } catch (error) {
+      passPromise = Promise.reject(error);
+    }
+    this.activeTaskSync = passPromise;
+
+    const finalize = (): void => {
+      if (this.activeTaskSync !== passPromise) return;
+      const trailing = this.trailingTaskSync;
+      if (!trailing) {
+        this.activeTaskSync = undefined;
+        return;
+      }
+      this.trailingTaskSync = undefined;
+      if (this.closed) {
+        this.activeTaskSync = undefined;
+        trailing.resolve({ synced: false, hasOpenTasks: false });
+        return;
+      }
+      const nextPass = this.startTaskSyncPass(trailing.host);
+      nextPass.then(trailing.resolve, trailing.reject);
+    };
+
+    passPromise.then(finalize, finalize);
+    return passPromise;
   }
 
   private async syncTasksFromLiveRuntimeSerialized(
@@ -17459,6 +17534,8 @@ export class TinyBunnyCoreEngine {
       ...this.activeNativeTurnObservers,
       ...this.nativeQueueRefreshChains.values(),
       this.bunnyReplySyncChain,
+      ...(this.activeTaskSync ? [this.activeTaskSync] : []),
+      ...(this.trailingTaskSync ? [this.trailingTaskSync.promise] : []),
     ]);
     this.activeObserverPromisesByKey.clear();
     this.pendingQueueMetaCommits.clear();
@@ -17491,6 +17568,13 @@ export class TinyBunnyCoreEngine {
         if (timer !== undefined) clearTimeout(timer);
       }
       this.runtimeEventPump = undefined;
+    }
+
+    if (this.activeTaskSync || this.trailingTaskSync) {
+      await Promise.allSettled([
+        ...(this.activeTaskSync ? [this.activeTaskSync] : []),
+        ...(this.trailingTaskSync ? [this.trailingTaskSync.promise] : []),
+      ]);
     }
 
     await this.swarm.shutdown().catch(() => undefined);

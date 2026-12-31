@@ -18,6 +18,38 @@ export const BOARD_TASK_FETCH_LIMIT = 500;
 const BOARD_TASK_EXPANDED_FETCH_LIMIT = 2000;
 const SESSION_TREE_PAGE_LIMIT = 200;
 const MAX_SESSION_TREE_PAGES = 10;
+export const BOARD_PROJECTION_MAX_CONCURRENCY = 4;
+
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  mapper: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  let failed = false;
+
+  const worker = async (): Promise<void> => {
+    while (!failed && nextIndex < items.length) {
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+      try {
+        results[currentIndex] = await mapper(
+          items[currentIndex] as T,
+          currentIndex,
+        );
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return results;
+}
 
 type TreeStatusLike =
   | string
@@ -516,40 +548,11 @@ export async function projectBoardTasksFromRuntime(
   const { cliService, bunnyAgentName, bunnyMainSessionId } = input;
   const fetchLimit = input.limit ?? BOARD_TASK_FETCH_LIMIT;
 
-  // 1. Space catalog (keyed by unique spaceId so same-name projects never collide).
-  const spaceNamesById = new Map<string, string>();
-  if (typeof cliService.listBunnySpaces === 'function') {
-    const spaces = await cliService.listBunnySpaces().catch(() => []);
-    for (const space of spaces) {
-      const id = space.id?.trim();
-      const name = space.name?.trim();
-      if (id && name) {
-        spaceNamesById.set(id, name);
-      }
-    }
-  }
-
-  // 2. Discover ALL Bunny root session IDs across segments/turn-overs & restarts.
-  const rootIdSet = new Set<string>();
-  if (bunnyMainSessionId.trim()) rootIdSet.add(bunnyMainSessionId.trim());
-  for (const id of input.knownBunnyRootSessionIds) {
-    const trimmed = id.trim();
-    if (trimmed) rootIdSet.add(trimmed);
-  }
-
-  const bunnyTree = await fetchPaginatedSessionTree(cliService, bunnyAgentName);
-  const bunnyTreeNodes = bunnyTree.nodes;
-  let projectionIncomplete =
-    !bunnyTree.complete && typeof cliService.getSessionTree === 'function';
-  for (const node of bunnyTreeNodes) {
-    if (!node.parentSessionId && node.agentName === bunnyAgentName) {
-      rootIdSet.add(node.sessionId);
-    }
-  }
-  const allRootIds = [...rootIdSet];
-
-  // 3. Query authoritative Assignment statuses (spans all roots & spaces, adaptively expanding
-  //    500 -> 2000 -> 10000 when saturated) AND dispatched task sessions (per-root + adaptive expansion).
+  // 1-3. Run independent Phase 1 RPCs concurrently:
+  //   - Space catalog (keyed by unique spaceId so same-name projects never collide; silent fallback to []).
+  //   - Bunny session tree (to discover ALL Bunny root session IDs across segments/turn-overs & restarts).
+  //   - Authoritative Assignment statuses (spans all roots & spaces, adaptively expanding 500 -> 2000 -> 10000).
+  let projectionIncomplete = false;
   const BOARD_TASK_MAX_FETCH_LIMIT = 10_000;
   const fetchAdaptive = async <T>(
     fetcher: (limit: number) => Promise<readonly T[]>,
@@ -581,29 +584,77 @@ export async function projectBoardTasksFromRuntime(
     return current;
   };
 
-  const statusBySessionId = new Map<string, CliBunnyAssignmentStatus>();
   const listBunnyAssignmentStatuses = cliService.listBunnyAssignmentStatuses;
   const hasAssignmentStatusApi =
     typeof listBunnyAssignmentStatuses === 'function';
-  if (hasAssignmentStatusApi) {
-    let statuses = await listBunnyAssignmentStatuses.call(
-      cliService,
-      bunnyAgentName,
-      fetchLimit,
-    );
-    if (statuses.length >= fetchLimit) {
-      statuses = await fetchAdaptive(
-        (lim) =>
-          listBunnyAssignmentStatuses.call(cliService, bunnyAgentName, lim),
-        statuses,
-        fetchLimit,
-      );
+
+  const spacesPromise: Promise<readonly CliBunnySpace[]> =
+    typeof cliService.listBunnySpaces === 'function'
+      ? cliService.listBunnySpaces().catch(() => [])
+      : Promise.resolve([]);
+  const bunnyTreePromise = fetchPaginatedSessionTree(
+    cliService,
+    bunnyAgentName,
+  );
+  const assignmentStatusesPromise: Promise<
+    readonly CliBunnyAssignmentStatus[]
+  > = hasAssignmentStatusApi
+    ? (async () => {
+        let statuses = await listBunnyAssignmentStatuses.call(
+          cliService,
+          bunnyAgentName,
+          fetchLimit,
+        );
+        if (statuses.length >= fetchLimit) {
+          statuses = await fetchAdaptive(
+            (lim) =>
+              listBunnyAssignmentStatuses.call(cliService, bunnyAgentName, lim),
+            statuses,
+            fetchLimit,
+          );
+        }
+        return statuses;
+      })()
+    : Promise.resolve([]);
+
+  const [spaces, bunnyTree, assignmentStatuses] = await Promise.all([
+    spacesPromise,
+    bunnyTreePromise,
+    assignmentStatusesPromise,
+  ]);
+
+  const spaceNamesById = new Map<string, string>();
+  for (const space of spaces) {
+    const id = space.id?.trim();
+    const name = space.name?.trim();
+    if (id && name) {
+      spaceNamesById.set(id, name);
     }
-    for (const status of statuses) {
-      const sid = status.sessionId?.trim();
-      if (sid) {
-        statusBySessionId.set(sid, status);
-      }
+  }
+
+  const rootIdSet = new Set<string>();
+  if (bunnyMainSessionId.trim()) rootIdSet.add(bunnyMainSessionId.trim());
+  for (const id of input.knownBunnyRootSessionIds) {
+    const trimmed = id.trim();
+    if (trimmed) rootIdSet.add(trimmed);
+  }
+
+  const bunnyTreeNodes = bunnyTree.nodes;
+  if (!bunnyTree.complete && typeof cliService.getSessionTree === 'function') {
+    projectionIncomplete = true;
+  }
+  for (const node of bunnyTreeNodes) {
+    if (!node.parentSessionId && node.agentName === bunnyAgentName) {
+      rootIdSet.add(node.sessionId);
+    }
+  }
+  const allRootIds = [...rootIdSet];
+
+  const statusBySessionId = new Map<string, CliBunnyAssignmentStatus>();
+  for (const status of assignmentStatuses) {
+    const sid = status.sessionId?.trim();
+    if (sid) {
+      statusBySessionId.set(sid, status);
     }
   }
 
@@ -646,25 +697,32 @@ export async function projectBoardTasksFromRuntime(
       projectionIncomplete = true;
     } else if (dispatched.length >= fetchLimit) {
       if (allRootIds.length > 1) {
+        const perRootBatches = await mapWithConcurrency(
+          allRootIds,
+          BOARD_PROJECTION_MAX_CONCURRENCY,
+          async (rootId) => {
+            let perRootFailed = false;
+            let perRoot: readonly CliDispatchedTaskSession[] =
+              await listDispatchedTaskSessions
+                .call(cliService, [rootId], fetchLimit)
+                .catch(() => {
+                  perRootFailed = true;
+                  projectionIncomplete = true;
+                  return [];
+                });
+            if (!perRootFailed && perRoot.length >= fetchLimit) {
+              perRoot = await fetchAdaptive(
+                (lim) =>
+                  listDispatchedTaskSessions.call(cliService, [rootId], lim),
+                perRoot,
+                fetchLimit,
+              );
+            }
+            return perRoot;
+          },
+        );
         const mergedDispatched: CliDispatchedTaskSession[] = [...dispatched];
-        for (const rootId of allRootIds) {
-          let perRootFailed = false;
-          let perRoot: readonly CliDispatchedTaskSession[] =
-            await listDispatchedTaskSessions
-              .call(cliService, [rootId], fetchLimit)
-              .catch(() => {
-                perRootFailed = true;
-                projectionIncomplete = true;
-                return [];
-              });
-          if (!perRootFailed && perRoot.length >= fetchLimit) {
-            perRoot = await fetchAdaptive(
-              (lim) =>
-                listDispatchedTaskSessions.call(cliService, [rootId], lim),
-              perRoot,
-              fetchLimit,
-            );
-          }
+        for (const perRoot of perRootBatches) {
           mergedDispatched.push(...perRoot);
         }
         dispatched = mergedDispatched;
@@ -716,8 +774,13 @@ export async function projectBoardTasksFromRuntime(
         extraAgents.add(item.agentName.trim());
       }
     }
-    for (const agent of extraAgents) {
-      const res = await fetchPaginatedSessionTree(cliService, agent);
+    const extraAgentList = [...extraAgents];
+    const extraTreeResults = await mapWithConcurrency(
+      extraAgentList,
+      BOARD_PROJECTION_MAX_CONCURRENCY,
+      (agent) => fetchPaginatedSessionTree(cliService, agent),
+    );
+    for (const res of extraTreeResults) {
       if (!res.complete) {
         childTreeComplete = false;
         projectionIncomplete = true;
