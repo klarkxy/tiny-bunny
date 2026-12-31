@@ -1,10 +1,8 @@
 import { spawn } from 'node:child_process';
-import { createRequire } from 'node:module';
-import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveElectronBinary } from './lib/electron-binary.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const require = createRequire(path.join(root, 'package.json'));
 
 const cliArgs = process.argv.slice(2);
 if (cliArgs.length === 0) {
@@ -16,19 +14,9 @@ if (cliArgs.length === 0) {
 
 let electronBinary;
 try {
-  electronBinary = require('electron');
+  electronBinary = resolveElectronBinary(root);
 } catch (error) {
-  console.error(
-    'Electron is not installed yet. Run `pnpm install` before launching Tiny Bunny Core.',
-  );
   console.error(error instanceof Error ? error.message : String(error));
-  process.exit(1);
-}
-
-if (typeof electronBinary !== 'string' || electronBinary.length === 0) {
-  console.error(
-    'Resolved `electron` package did not return an executable path.',
-  );
   process.exit(1);
 }
 
