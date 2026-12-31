@@ -288,6 +288,7 @@ export interface WorkerRunResult {
   readonly status: 'completed' | 'failed' | 'aborted';
   readonly text?: string;
   readonly error?: string;
+  readonly errorCode?: string;
   readonly sessionId?: string;
   readonly effectiveModel?: WorkerEffectiveModel;
   readonly usage?: AdapterUsageReport;
@@ -345,4 +346,196 @@ export interface ExternalAgentAdapter {
     hooks: WorkerDriverHooks,
   ): Promise<WorkerRunHandle>;
   dispose(reason?: string): Promise<void>;
+}
+
+const MUTATING_TOOL_KINDS: ReadonlySet<string> = new Set([
+  'edit',
+  'delete',
+  'move',
+  'execute',
+  'write',
+  'create',
+  'modify',
+  'patch',
+  'shell',
+  'bash',
+  'command',
+  'terminal',
+]);
+
+const READONLY_TOOL_KINDS: ReadonlySet<string> = new Set([
+  'read',
+  'search',
+  'think',
+  'fetch',
+  'plan',
+  'list',
+  'inspect',
+  'glob',
+  'grep',
+]);
+
+const MUTATING_TOOL_TOKEN_PATTERN =
+  /(?:^|[_.:/\s-])(?:write|edit|editor|patch|create|update|replace|delete|remove|unlink|mkdir|rmdir|move|rename|chmod|chown|truncate|append|insert|bash|shell|powershell|pwsh|cmd|exec|execute|terminal|run_command|command|spawn|deploy|website_deploy|computer|install|uninstall|commit|push|merge|rebase|checkout|reset|clean|rm)(?:$|[_.:/\s-])/iu;
+
+const MUTATING_COMPACT_TOOLS: ReadonlySet<string> = new Set([
+  'write',
+  'edit',
+  'writefile',
+  'createfile',
+  'editfile',
+  'deletefile',
+  'updatefile',
+  'multiedit',
+  'notebookedit',
+  'todowrite',
+  'applypatch',
+  'strreplaceeditor',
+  'runcommand',
+  'shellcommand',
+  'bashcommand',
+  'websitedeploy',
+  'gitcommit',
+  'gitpush',
+  'gitreset',
+  'gitcheckout',
+  'gitclean',
+]);
+
+const MUTATING_TOOL_SUFFIX_RE = /(?:write|edit|delete|patch)$/iu;
+
+const KNOWN_READONLY_COMPACT_TOOLS: ReadonlySet<string> = new Set([
+  'read',
+  'readfile',
+  'readtextfile',
+  'readmanyfiles',
+  'readfilecontent',
+  'view',
+  'viewfile',
+  'cat',
+  'openfile',
+  'inspect',
+  'inspectfile',
+  'grep',
+  'grepsearch',
+  'ripgrep',
+  'rg',
+  'glob',
+  'find',
+  'findfiles',
+  'findbyname',
+  'search',
+  'searchfiles',
+  'codesearch',
+  'filesearch',
+  'ls',
+  'list',
+  'listdir',
+  'listdirectory',
+  'listfiles',
+  'tree',
+  'stat',
+  'websearch',
+  'webfetch',
+  'fetch',
+  'fetchurl',
+  'plan',
+  'think',
+  'todoread',
+  'swarmboard',
+  'skill',
+  'gitstatus',
+  'gitdiff',
+  'gitlog',
+  'gitshow',
+]);
+
+function normalizeToolSnake(raw: string): string {
+  return raw
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/gu, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/gu, '$1_$2')
+    .toLowerCase();
+}
+
+function normalizeToolCompact(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]/gu, '');
+}
+
+function matchesExplicitMutatingIdentifier(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const snake = normalizeToolSnake(trimmed);
+  if (MUTATING_TOOL_TOKEN_PATTERN.test(snake)) {
+    return true;
+  }
+  const compact = normalizeToolCompact(trimmed);
+  if (!compact) return false;
+  return (
+    MUTATING_COMPACT_TOOLS.has(compact) || MUTATING_TOOL_SUFFIX_RE.test(compact)
+  );
+}
+
+function isKnownReadOnlyIdentifier(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const compact = normalizeToolCompact(raw);
+  if (!compact) return false;
+  return KNOWN_READONLY_COMPACT_TOOLS.has(compact);
+}
+
+/**
+ * Single-source-of-truth fail-closed mutating tool detector shared across BuiltinPiWorkerDriver,
+ * ExternalAgentWorkerDriver, external adapters, and SwarmDecisionInbox:
+ * - Prioritizes `toolKind` when provided (mutating kinds immediately return `true`;
+ *   explicitly read-only kinds return `false` unless `toolName`/`action` explicitly signals mutation;
+ *   unrecognized kinds other than `'other'` fail closed as `true`).
+ * - Falls back to checking explicit mutating patterns and an explicit read-only tool allowlist:
+ *   any unrecognized tool name or action fails closed and is treated as mutating (`true`).
+ */
+export function isMutatingToolRequest(
+  toolName: string,
+  toolKind?: string | null,
+  action?: string,
+): boolean {
+  const normalizedKind = toolKind?.trim().toLowerCase() ?? '';
+
+  if (normalizedKind) {
+    if (MUTATING_TOOL_KINDS.has(normalizedKind)) {
+      return true;
+    }
+    if (READONLY_TOOL_KINDS.has(normalizedKind)) {
+      if (
+        matchesExplicitMutatingIdentifier(toolName) ||
+        matchesExplicitMutatingIdentifier(action)
+      ) {
+        return true;
+      }
+      return false;
+    }
+    if (normalizedKind !== 'other') {
+      return true;
+    }
+  }
+
+  if (
+    matchesExplicitMutatingIdentifier(toolName) ||
+    matchesExplicitMutatingIdentifier(action)
+  ) {
+    return true;
+  }
+
+  if (!isKnownReadOnlyIdentifier(toolName)) {
+    return true;
+  }
+
+  const trimmedAction = action?.trim();
+  if (trimmedAction && !isKnownReadOnlyIdentifier(trimmedAction)) {
+    return true;
+  }
+
+  return false;
 }

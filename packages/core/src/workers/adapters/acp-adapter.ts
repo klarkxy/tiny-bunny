@@ -67,6 +67,7 @@ import {
   resolveAgyCommandCandidate,
   resolveEffectiveAccess,
   resolveEffectiveProcessEnv,
+  sanitizeRedactedStderrTail,
 } from './common.js';
 
 export type AcpBackendId = 'acp:agy' | 'acp:gemini' | 'acp:opencode';
@@ -125,6 +126,8 @@ export interface AcpWorkerAdapterOptions {
   readonly initializeTimeoutMs?: number;
   /** Fail-closed timeout for reverse `session/request_permission` calls (default 5 min). */
   readonly permissionTimeoutMs?: number;
+  readonly dataDir?: string;
+  readonly extraSecrets?: () => readonly string[];
   /** Optional hook receiving non-JSON stdout lines filtered before `ndJsonStream`. */
   readonly onFilteredStdoutLine?: (line: string) => void;
 }
@@ -225,15 +228,18 @@ function filterMcpServersByCapabilities(
 }
 
 function isPlanOrReadOnlyModeChoice(id: string, name?: string): boolean {
-  const lowerId = id.toLowerCase();
-  const lowerName = (name ?? '').toLowerCase();
+  const lowerId = id.toLowerCase().trim();
+  const lowerName = (name ?? '').toLowerCase().trim();
+  // STRICT (WP-A2): NEVER treat 'ask' mode as read-only!
   return (
     lowerId === 'read-only' ||
     lowerId === 'readonly' ||
+    lowerId === 'read_only' ||
     lowerId === 'plan' ||
-    lowerId === 'ask' ||
     lowerId.endsWith('#plan') ||
-    lowerName === 'plan'
+    lowerName === 'plan' ||
+    lowerName === 'read-only' ||
+    lowerName === 'read only'
   );
 }
 
@@ -425,6 +431,8 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
   private readonly cancelGraceMs: number;
   private readonly initializeTimeoutMs?: number;
   private readonly permissionTimeoutMs: number;
+  private readonly dataDir?: string;
+  private readonly extraSecrets?: () => readonly string[];
   private readonly onFilteredStdoutLine?: (line: string) => void;
   private readonly activeHandles = new Map<string, WorkerRunHandle>();
   private disposed = false;
@@ -443,6 +451,8 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
     this.initializeTimeoutMs = options.initializeTimeoutMs;
     this.permissionTimeoutMs =
       options.permissionTimeoutMs ?? DEFAULT_PERMISSION_TIMEOUT_MS;
+    this.dataDir = options.dataDir;
+    this.extraSecrets = options.extraSecrets;
     this.onFilteredStdoutLine = options.onFilteredStdoutLine;
   }
 
@@ -456,6 +466,8 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
       supportsEffort: this.descriptor.supportsEffort,
       env: this.commandOverride?.env,
       nodeExecutable: this.commandOverride?.nodeExecutable,
+      dataDir: this.dataDir,
+      extraSecrets: this.extraSecrets?.(),
       signal,
     });
   }
@@ -567,6 +579,7 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
     );
 
     let rawLegacyModelsAdvertised = false;
+    let rawLegacyCurrentModeId: string | undefined;
     let rawLegacyModes: readonly {
       readonly id: string;
       readonly name?: string;
@@ -593,6 +606,9 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
           !Array.isArray(res.modes)
             ? (res.modes as Record<string, unknown>)
             : undefined;
+        if (typeof modesObj?.currentModeId === 'string') {
+          rawLegacyCurrentModeId = modesObj.currentModeId;
+        }
         if (Array.isArray(modesObj?.availableModes)) {
           rawLegacyModes = modesObj.availableModes
             .filter(
@@ -706,7 +722,11 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
           diffFiles.push({
             relativePath: safeRel,
             kind,
-            diff: redactWorkerText(rawDiff, { workspaceDir: workspaceAbs }),
+            diff: redactWorkerText(rawDiff, {
+              workspaceDir: workspaceAbs,
+              dataDir: this.dataDir,
+              extraSecrets: this.extraSecrets?.(),
+            }),
           });
         }
       }
@@ -1167,7 +1187,11 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
               },
             ),
             managedHandle.exit.then((exit) => {
-              const tail = sanitizePublicProbeReason(exit.stderrTail.trim());
+              const tail = sanitizeRedactedStderrTail(exit.stderrTail, {
+                workspaceDir: workspaceAbs,
+                dataDir: this.dataDir,
+                extraSecrets: this.extraSecrets?.(),
+              });
               throw new Error(
                 `ACP subprocess exited during initialize (code=${String(exit.code)})${tail ? `: ${tail}` : ''}.`,
               );
@@ -1386,8 +1410,15 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
           }
         }
 
-        // Enforce read-only / `#plan` URI mode when `effectiveAccess === 'read'`.
-        if (activeSessionId && effectiveAccess === 'read') {
+        // Enforce read-only / `#plan` URI mode FAIL-CLOSED when `effectiveAccess === 'read'`
+        // or `approvalPolicy === 'read-only'` (WP-A2). If the agent neither declares a read-only/plan
+        // mode nor confirms switching into it, refuse to run immediately with `READ_ONLY_UNENFORCEABLE`.
+        if (
+          activeSessionId &&
+          (effectiveAccess === 'read' ||
+            request.target.approvalPolicy === 'read-only')
+        ) {
+          let readOnlyEnforced = false;
           const modeOpt = findConfigOption(
             sessionConfigOptions,
             ['mode'],
@@ -1398,16 +1429,30 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
               modeOpt,
               (val, name) => isPlanOrReadOnlyModeChoice(val, name),
             );
-            if (
-              readModeCandidate &&
-              modeOpt.currentValue !== readModeCandidate
-            ) {
-              const status = await trySetConfigOption(
-                modeOpt.id,
-                readModeCandidate,
-              );
-              if (status === 'method_not_found') {
-                await tryLegacySetMode(readModeCandidate);
+            if (readModeCandidate) {
+              if (modeOpt.currentValue === readModeCandidate) {
+                readOnlyEnforced = true;
+              } else {
+                const status = await trySetConfigOption(
+                  modeOpt.id,
+                  readModeCandidate,
+                );
+                if (status === 'applied') {
+                  const refreshedModeOpt = findConfigOption(
+                    sessionConfigOptions,
+                    ['mode'],
+                    ['mode', 'permission_mode'],
+                  );
+                  if (
+                    refreshedModeOpt?.type !== 'select' ||
+                    !refreshedModeOpt.currentValue ||
+                    isPlanOrReadOnlyModeChoice(refreshedModeOpt.currentValue)
+                  ) {
+                    readOnlyEnforced = true;
+                  }
+                } else if (status === 'method_not_found') {
+                  readOnlyEnforced = await tryLegacySetMode(readModeCandidate);
+                }
               }
             }
           } else {
@@ -1415,8 +1460,40 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
               isPlanOrReadOnlyModeChoice(m.id, m.name),
             );
             if (legacyReadMode) {
-              await tryLegacySetMode(legacyReadMode.id);
+              if (
+                rawLegacyCurrentModeId &&
+                isPlanOrReadOnlyModeChoice(rawLegacyCurrentModeId)
+              ) {
+                readOnlyEnforced = true;
+              } else {
+                readOnlyEnforced = await tryLegacySetMode(legacyReadMode.id);
+              }
             }
+          }
+
+          if (!readOnlyEnforced) {
+            const shutdownOk = await shutdownChildAndConfirmExit();
+            const baseErr = `READ_ONLY_UNENFORCEABLE: ACP backend "${this.backendId}" does not advertise or failed to switch into a read-only/plan mode; refusing to run under access="read".`;
+            const finalErr =
+              !shutdownOk && !exitConfirmed
+                ? `UNCONFIRMED_PROCESS_EXIT: ${baseErr}`
+                : baseErr;
+            safeEmitStream(hooks, {
+              type: 'turn.finished',
+              status: 'failed',
+              error: finalErr,
+            });
+            return {
+              runId: request.runId,
+              status: 'failed',
+              error: finalErr,
+              errorCode: 'READ_ONLY_UNENFORCEABLE',
+              ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+              ...(buildEffectiveModel()
+                ? { effectiveModel: buildEffectiveModel() }
+                : {}),
+              ...(latestUsage ? { usage: latestUsage } : {}),
+            };
           }
         }
 
@@ -1579,8 +1656,16 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
             });
           }
           sanitizedError =
-            sanitizePublicProbeReason(rawMessage) ??
-            redactWorkerText(rawMessage, { workspaceDir: workspaceAbs });
+            sanitizeRedactedStderrTail(rawMessage, {
+              workspaceDir: workspaceAbs,
+              dataDir: this.dataDir,
+              extraSecrets: this.extraSecrets?.(),
+            }) ??
+            redactWorkerText(rawMessage, {
+              workspaceDir: workspaceAbs,
+              dataDir: this.dataDir,
+              extraSecrets: this.extraSecrets?.(),
+            });
         }
         if (!catchShutdownConfirmed && !exitConfirmed) {
           sanitizedError = `UNCONFIRMED_PROCESS_EXIT: ${sanitizedError}`;

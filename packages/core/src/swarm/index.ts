@@ -18,7 +18,6 @@ export {
 } from './board.js';
 export {
   DEFAULT_SWARM_DECISION_TIMEOUT_MS,
-  isMutatingToolForReadOnlyGuard,
   type SwarmApprovalRequestInput,
   SwarmDecisionInbox,
   type SwarmDecisionInboxHooks,

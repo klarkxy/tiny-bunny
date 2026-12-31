@@ -4,58 +4,14 @@ import type {
   WorkerAccessMode,
 } from '@tiny-bunny/shared-contract';
 import { HttpError } from '../server/validation.js';
-import type {
-  SlotLease,
-  WorkerPermissionRequest,
+import {
+  isMutatingToolRequest,
+  type SlotLease,
+  type WorkerPermissionRequest,
 } from '../workers/contracts.js';
 import type { SwarmStore } from './store.js';
 
 export const DEFAULT_SWARM_DECISION_TIMEOUT_MS = 5 * 60_000;
-
-const READONLY_DENIED_TOOL_TOKEN_PATTERN =
-  /(?:^|[_.:/\s-])(?:write|edit|editor|patch|create|update|replace|delete|remove|unlink|mkdir|rmdir|move|rename|chmod|chown|truncate|append|insert|bash|shell|powershell|pwsh|cmd|exec|execute|terminal|run_command|command|spawn|deploy|website_deploy|computer|install|uninstall|commit|push|merge|rebase|checkout|reset)(?:$|[_.:/\s-])/iu;
-
-const READONLY_DENIED_COMPACT_TOOLS: ReadonlySet<string> = new Set([
-  'writefile',
-  'createfile',
-  'editfile',
-  'deletefile',
-  'updatefile',
-  'multiedit',
-  'notebookedit',
-  'todowrite',
-  'applypatch',
-  'strreplaceeditor',
-  'runcommand',
-  'shellcommand',
-  'bashcommand',
-  'websitedeploy',
-]);
-
-function matchesMutatingToolToken(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  // Split camelCase / PascalCase boundaries so `writeFile`, `NotebookEdit`, `MultiEdit`,
-  // `TodoWrite`, `create_file`, `str_replace_editor` are all caught reliably without false positives on reads.
-  const snakeNormalized = trimmed
-    .replace(/([a-z0-9])([A-Z])/gu, '$1_$2')
-    .replace(/([A-Z]+)([A-Z][a-z])/gu, '$1_$2')
-    .toLowerCase();
-  if (READONLY_DENIED_TOOL_TOKEN_PATTERN.test(snakeNormalized)) {
-    return true;
-  }
-  const compact = trimmed.toLowerCase().replace(/[^a-z0-9]/gu, '');
-  return READONLY_DENIED_COMPACT_TOOLS.has(compact);
-}
-
-export function isMutatingToolForReadOnlyGuard(
-  toolName: string,
-  action?: string,
-): boolean {
-  if (matchesMutatingToolToken(toolName)) return true;
-  if (action && matchesMutatingToolToken(action)) return true;
-  return false;
-}
 
 export interface SwarmDecisionInboxHooks {
   readonly onDecisionCreated?: (decision: SwarmDecisionRecord) => void;
@@ -196,8 +152,9 @@ export class SwarmDecisionInbox {
     // without ever presenting an approval card to a human.
     if (
       input.access === 'read' &&
-      isMutatingToolForReadOnlyGuard(
+      isMutatingToolRequest(
         input.request.toolName,
+        undefined,
         input.request.action,
       )
     ) {

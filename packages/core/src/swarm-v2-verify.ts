@@ -33,7 +33,6 @@ import {
   assertBroadcastAllowed,
   assertNoIdentitySpoofFields,
   extractMentions,
-  isMutatingToolForReadOnlyGuard,
   type SwarmCompletionReflowPayload,
   SwarmService,
   SwarmStore,
@@ -42,6 +41,7 @@ import {
   type BuiltinPiCliServiceLike,
   createDefaultWorkerSettings,
   type ExternalAgentAdapter,
+  isMutatingToolRequest,
   type WorkerDriver,
   type WorkerDriverHooks,
   type WorkerRunHandle,
@@ -3060,9 +3060,10 @@ async function testMargoP2P3PolishRegressions(rootDir: string): Promise<void> {
     'apply_patch',
     'runCommand',
     'bash',
+    'unknown_custom_tool',
   ]) {
     assert.equal(
-      isMutatingToolForReadOnlyGuard(mutating),
+      isMutatingToolRequest(mutating),
       true,
       `Expected "${mutating}" to be blocked under read-only access`,
     );
@@ -3076,7 +3077,7 @@ async function testMargoP2P3PolishRegressions(rootDir: string): Promise<void> {
     'swarm_board',
   ]) {
     assert.equal(
-      isMutatingToolForReadOnlyGuard(readonlyTool),
+      isMutatingToolRequest(readonlyTool),
       false,
       `Expected read-only tool "${readonlyTool}" to be allowed`,
     );

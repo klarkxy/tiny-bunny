@@ -1969,6 +1969,15 @@ export class TinyBunnyCoreEngine {
       },
       bindSessionPermissionHandler: (sessionId, handler) =>
         this.bindWorkerSessionPermissionHandler(sessionId, handler),
+      getExtraSecrets: () => {
+        const secrets = new Set<string>(
+          this.cliAccount.collectConfiguredSecrets(),
+        );
+        if (this.activeOwnerToken?.trim()) {
+          secrets.add(this.activeOwnerToken.trim());
+        }
+        return [...secrets];
+      },
       onProfilesUpdated: async () => {
         if (this.runtimeHost) {
           await this.syncWorkerCapabilityCatalog(this.runtimeHost).catch(

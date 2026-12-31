@@ -54,16 +54,17 @@ export {
   isMutatingToolRequest,
   type JsonRpcStdioBridge,
   MAX_JSON_RPC_LINE_BYTES,
-  MUTATING_TOOL_NAME_RE,
   mergeAdapterEnv,
   normalizeSafeRelativePath,
   OPENCODE_PASSTHROUGH_ENV_KEYS,
   type ProbeExternalCommandOptions,
   probeExternalCommand,
+  type RedactWorkerTextOptions,
   redactWorkerText,
   resolveAgyCommandCandidate,
   resolveEffectiveAccess,
   resolveEffectiveProcessEnv,
+  sanitizeRedactedStderrTail,
   truncateUtf8Bytes,
 } from './common.js';
 export {

@@ -1275,6 +1275,69 @@ export class CliAccountService {
   }
 
   /**
+   * Collects configured provider API keys, active OAuth tokens, and known provider key env vars
+   * for in-process redaction (`redactWorkerText`) without ever logging or persisting secrets.
+   */
+  collectConfiguredSecrets(): readonly string[] {
+    const secrets = new Set<string>();
+    const addSecret = (raw: string | undefined): void => {
+      const trimmed = raw?.trim();
+      if (trimmed && trimmed.length >= 6) {
+        secrets.add(trimmed);
+      }
+    };
+
+    try {
+      const cfg = this.readIsolatedRuntimeConfig();
+      if (typeof cfg?.minimax_api?.apiKey === 'string') {
+        const probe = probeProviderCredential({
+          field: 'minimax_api.apiKey',
+          provider: MINIMAX_API_PROVIDER_ID,
+          value: cfg.minimax_api.apiKey,
+        });
+        addSecret(probe.secret);
+      }
+      for (const [providerKey, provider] of Object.entries(
+        cfg?.custom_provider ?? {},
+      )) {
+        if (!provider || typeof provider.options?.apiKey !== 'string') continue;
+        const probe = probeProviderCredential({
+          field: 'options.apiKey',
+          provider: `${CUSTOM_PROVIDER_PREFIX}${providerKey}`,
+          value: provider.options.apiKey,
+        });
+        addSecret(probe.secret);
+      }
+    } catch {
+      // Best-effort secret collection; never break worker execution on malformed config.
+    }
+
+    try {
+      const auth = this.getRuntimeAuthContext();
+      addSecret(auth?.accessToken);
+    } catch {
+      // ignore
+    }
+
+    for (const envKey of [
+      'MINIMAX_API_KEY',
+      'MINIMAX_CODING_API_KEY',
+      'OPENAI_API_KEY',
+      'ANTHROPIC_API_KEY',
+      'GEMINI_API_KEY',
+      'GOOGLE_API_KEY',
+      'OPENROUTER_API_KEY',
+      'DEEPSEEK_API_KEY',
+      'XAI_API_KEY',
+      'MISTRAL_API_KEY',
+    ]) {
+      addSecret(process.env[envKey]);
+    }
+
+    return [...secrets];
+  }
+
+  /**
    * Builds the single authoritative, Renderer-safe `ProviderStatus[]` catalog for `Settings.models.providers`.
    * Contains canonical MiniMax status (honestly showing `keyConfigured: false` & empty models when
    * unconfigured) plus all enabled runnable 4-protocol custom providers and connected Codex OAuth.
