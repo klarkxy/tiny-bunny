@@ -454,6 +454,23 @@ app.onRequest(AGENT_METHODS.session_prompt, async ({ params, client }) => {
   const sid = params.sessionId;
   const promptText = params.prompt?.[0]?.type === 'text' ? params.prompt[0].text : '';
 
+  if (mode === 'dump_env_and_argv') {
+    await client.notify(CLIENT_METHODS.session_update, {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: {
+          type: 'text',
+          text: JSON.stringify({
+            argv: process.argv.slice(2),
+            env: process.env,
+          }),
+        },
+      },
+    });
+    return { stopReason: 'end_turn' };
+  }
+
   if (mode === 'full_stream_and_perms') {
     // Assert honest clientCapabilities
     if (
@@ -3962,6 +3979,602 @@ async function testMargoPolishRegressions(
   }
 }
 
+async function testWpA1EnvWhitelistAndCodexShellEnvPolicy(
+  tempRoot: string,
+  acpSdkUrl: string,
+): Promise<void> {
+  const wpDir = path.join(tempRoot, 'wp-a1');
+  const binDir = path.join(wpDir, 'bins');
+  mkdirSync(wpDir, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+
+  const pm = new WindowsSafeProcessManager({
+    dataDir: path.join(wpDir, 'data'),
+  });
+
+  const envDumpCliScript = `
+const argv = process.argv.slice(2);
+if (argv.includes('--version')) {
+  process.stdout.write('env-dump-cli 1.0.0\\n');
+  process.exit(0);
+}
+process.stdin.resume();
+process.stdin.on('end', () => {
+  process.stdout.write(JSON.stringify({ type: 'system', session_id: 'env-dump-1' }) + '\\n');
+  process.stdout.write(JSON.stringify({
+    type: 'text.delta',
+    text: JSON.stringify({ argv, env: process.env }),
+  }) + '\\n');
+  process.exit(0);
+});
+`;
+  const fakeEnvCli = writeFakeExecutable(
+    binDir,
+    'fake-env-dump-cli',
+    envDumpCliScript,
+    { wrapCmdShimOnWin: true },
+  );
+  const fakeAcpCodex = writeFakeExecutable(
+    binDir,
+    'fake-acp-codex',
+    createFakeAcpServerScript(acpSdkUrl),
+    { wrapCmdShimOnWin: true },
+  );
+
+  const injectedHostEnv: Record<string, string> = {
+    MINIMAX_API_KEY: 'mm-host-secret-must-not-leak',
+    TINY_BUNNY_DATA_DIR: path.join(wpDir, 'host-secret-data'),
+    MAVIS_SESSION_TOKEN: 'mavis-secret-must-not-leak',
+    MCODE_INTERNAL_KEY: 'mcode-secret-must-not-leak',
+    ELECTRON_CUSTOM_SECRET: 'electron-secret-must-not-leak',
+    NODE_OPTIONS: '--title=must-not-leak',
+    npm_config_auth_token: 'npm-secret-must-not-leak',
+    OPENAI_API_KEY: 'sk-openai-host-secret-codex-only',
+    ANTHROPIC_API_KEY: 'sk-ant-host-secret-claude-only',
+    GEMINI_API_KEY: 'gemini-host-secret-gemini-only',
+    HTTP_PROXY: 'http://127.0.0.1:8888',
+    UNLISTED_HOST_SECRET: 'unlisted-secret-must-not-leak',
+  };
+  const savedHostEnv = new Map<string, string | undefined>();
+  for (const [k, v] of Object.entries(injectedHostEnv)) {
+    savedHostEnv.set(k, process.env[k]);
+    process.env[k] = v;
+  }
+
+  const hasEnvKeyCaseAware = (
+    envObj: Record<string, string | undefined>,
+    key: string,
+  ): boolean => {
+    const lower = key.toLowerCase();
+    return Object.keys(envObj).some((k) => k.toLowerCase() === lower);
+  };
+
+  try {
+    // 1. Fake adapter (`cli-ndjson:gemini`) dumps child process.env:
+    //    - PATH & HTTP_PROXY & GEMINI_API_KEY (declared passthrough) MUST be present
+    //    - MINIMAX_API_KEY, TINY_BUNNY_DATA_DIR, MAVIS_*, MCODE_*, ELECTRON_*, NODE_OPTIONS, npm_*,
+    //      OPENAI_API_KEY (not declared for gemini), ANTHROPIC_API_KEY, UNLISTED_HOST_SECRET MUST be absent!
+    const geminiCli = new CliNdjsonAdapter({
+      backendId: 'cli-ndjson:gemini',
+      processManager: pm,
+      commandOverride: {
+        command: fakeEnvCli.command,
+        baseArgs: fakeEnvCli.baseArgs,
+        nodeExecutable: fakeEnvCli.nodeExecutable,
+      },
+    });
+    const geminiRes = await (
+      await geminiCli.startTurn(
+        {
+          runId: 'wp-a1-env-gemini',
+          profileId: 'gemini-env-test',
+          prompt: 'dump env',
+          workspaceDir: wpDir,
+          access: 'read',
+          target: {
+            kind: 'external',
+            backendId: 'cli-ndjson:gemini',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      )
+    ).done;
+    assert.equal(geminiRes.status, 'completed', geminiRes.error);
+    const geminiDump = JSON.parse(geminiRes.text ?? '{}') as {
+      argv: string[];
+      env: Record<string, string | undefined>;
+    };
+    assert.equal(
+      hasEnvKeyCaseAware(geminiDump.env, 'PATH'),
+      true,
+      'PATH must be preserved in child env whitelist',
+    );
+    assert.equal(
+      hasEnvKeyCaseAware(geminiDump.env, 'HTTP_PROXY'),
+      true,
+      'HTTP_PROXY must be preserved in child env whitelist',
+    );
+    assert.equal(
+      hasEnvKeyCaseAware(geminiDump.env, 'DO_NOT_TRACK'),
+      true,
+      'DO_NOT_TRACK zero-telemetry opt-out must be preserved in child env whitelist',
+    );
+    assert.equal(
+      hasEnvKeyCaseAware(geminiDump.env, 'GEMINI_API_KEY'),
+      true,
+      'Declared passthrough key GEMINI_API_KEY must pass through to Gemini adapter',
+    );
+    for (const forbiddenKey of [
+      'MINIMAX_API_KEY',
+      'TINY_BUNNY_DATA_DIR',
+      'MAVIS_SESSION_TOKEN',
+      'MCODE_INTERNAL_KEY',
+      'ELECTRON_CUSTOM_SECRET',
+      'NODE_OPTIONS',
+      'npm_config_auth_token',
+      'OPENAI_API_KEY',
+      'ANTHROPIC_API_KEY',
+      'UNLISTED_HOST_SECRET',
+    ]) {
+      assert.equal(
+        hasEnvKeyCaseAware(geminiDump.env, forbiddenKey),
+        false,
+        `Child env for cli-ndjson:gemini MUST NOT contain ${forbiddenKey}`,
+      );
+    }
+
+    // 2. `acp:codex` MUST NOT inject `shell_environment_policy.inherit=all` or `include_only=[]`,
+    //    MUST default to `shell_environment_policy.inherit=core`, AND must receive OPENAI_API_KEY
+    //    while NOT receiving MINIMAX_API_KEY / TINY_BUNNY_DATA_DIR / ANTHROPIC_API_KEY / GEMINI_API_KEY.
+    const codexAcp = new AcpWorkerAdapter({
+      backendId: 'acp:codex',
+      processManager: pm,
+      commandOverride: {
+        // Omit `baseArgs` so the real `acp:codex` spawnArgs builder executes!
+        command: fakeAcpCodex.command,
+        nodeExecutable: fakeAcpCodex.nodeExecutable,
+        env: { FAKE_ACP_MODE: 'dump_env_and_argv' },
+      },
+    });
+    const codexRes = await (
+      await codexAcp.startTurn(
+        {
+          runId: 'wp-a1-codex-acp-policy',
+          profileId: 'codex-acp-test',
+          prompt: 'dump argv and env',
+          workspaceDir: wpDir,
+          access: 'read',
+          target: {
+            kind: 'external',
+            backendId: 'acp:codex',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+            extraArgs: ['-c', 'shell_environment_policy.inherit=none'],
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      )
+    ).done;
+    assert.equal(codexRes.status, 'completed', codexRes.error);
+    const codexDump = JSON.parse(codexRes.text ?? '{}') as {
+      argv: string[];
+      env: Record<string, string | undefined>;
+    };
+    assert.equal(
+      codexDump.argv.includes('shell_environment_policy.inherit=all'),
+      false,
+      `acp:codex MUST NOT pass shell_environment_policy.inherit=all, got: ${JSON.stringify(codexDump.argv)}`,
+    );
+    assert.equal(
+      codexDump.argv.includes('shell_environment_policy.include_only=[]'),
+      false,
+      `acp:codex MUST NOT pass shell_environment_policy.include_only=[], got: ${JSON.stringify(codexDump.argv)}`,
+    );
+    assert.equal(
+      codexDump.argv.includes('shell_environment_policy.inherit=core'),
+      true,
+      `acp:codex must pass shell_environment_policy.inherit=core, got: ${JSON.stringify(codexDump.argv)}`,
+    );
+    assert.equal(
+      codexDump.argv.includes('shell_environment_policy.inherit=none'),
+      true,
+      'User tightening via extraArgs shell_environment_policy.inherit=none must be forwarded',
+    );
+    assert.equal(
+      hasEnvKeyCaseAware(codexDump.env, 'OPENAI_API_KEY'),
+      true,
+      'Codex adapter must receive declared passthrough key OPENAI_API_KEY',
+    );
+    assert.equal(
+      hasEnvKeyCaseAware(codexDump.env, 'ANTHROPIC_API_KEY'),
+      false,
+      'Codex adapter must NOT receive ANTHROPIC_API_KEY',
+    );
+    assert.equal(
+      hasEnvKeyCaseAware(codexDump.env, 'MINIMAX_API_KEY'),
+      false,
+      'Codex adapter must NOT receive MINIMAX_API_KEY',
+    );
+    assert.equal(
+      hasEnvKeyCaseAware(codexDump.env, 'TINY_BUNNY_DATA_DIR'),
+      false,
+      'Codex adapter must NOT receive TINY_BUNNY_DATA_DIR',
+    );
+
+    // 3. `shell_environment_policy` extraArgs validation: allow tightening, block weakening!
+    const allowedTighteningCases = [
+      ['-c', 'shell_environment_policy.inherit=none'],
+      ['-c', 'shell_environment_policy.inherit=core'],
+      ['--config=shell_environment_policy.inherit="none"'],
+      ['-c', 'shell_environment_policy.exclude=["AWS_*"]'],
+      ['-c', 'shell_environment_policy.include_only=["PATH"]'],
+      ['-c', 'shell_environment_policy.ignore_default_excludes=false'],
+    ];
+    for (const args of allowedTighteningCases) {
+      assert.doesNotThrow(
+        () => assertSafeExtraArgsForBackend('acp:codex', args),
+        `Expected shell_environment_policy tightening ${JSON.stringify(args)} to be allowed`,
+      );
+    }
+
+    const forbiddenWeakeningCases = [
+      ['-c', 'shell_environment_policy.inherit=all'],
+      ['--config=shell_environment_policy.inherit="all"'],
+      ['-cshell_environment_policy.inherit=all'],
+      ['-c', 'shell_environment_policy.ignore_default_excludes=true'],
+      ['-c', 'shell_environment_policy.include_only=[]'],
+      ['-c', 'shell_environment_policy.include_only=["*"]'],
+      ['-c', 'shell_environment_policy.include_only=["PATH","*"]'],
+      ['-c', 'shell_environment_policy={inherit="all"}'],
+      ['-c', 'shell_environment_policy["inherit"]=all'],
+      ['-c', 'shell_environment_policy."inherit"=all'],
+      ['-c', 'shell_environment_policy.set.FOO=bar'],
+    ];
+    for (const args of forbiddenWeakeningCases) {
+      assert.throws(
+        () => assertSafeExtraArgsForBackend('acp:codex', args),
+        (err: unknown) =>
+          err instanceof HttpError &&
+          err.status === 403 &&
+          err.code === 'FORBIDDEN_EXTRA_ARG',
+        `Expected shell_environment_policy weakening ${JSON.stringify(args)} to be rejected`,
+      );
+    }
+
+    // 4. Direct WindowsSafeProcessManager.spawnManaged hard-denylist + wildcard guard:
+    //    Even if passthroughEnvKeys tries to allow MINIMAX_API_KEY / TINY_BUNNY_DATA_DIR / bare '*',
+    //    or explicit env overrides try to set MINIMAX_* / NODE_OPTIONS / npm_*, they MUST be stripped,
+    //    while legitimate passthroughEnvKeys (CUSTOM_ALLOWED_KEY) DO pass through!
+    savedHostEnv.set('CUSTOM_ALLOWED_KEY', process.env.CUSTOM_ALLOWED_KEY);
+    process.env.CUSTOM_ALLOWED_KEY = 'custom-allowed-val';
+    let directDumpOut = '';
+    const directHandle = await pm.spawnManaged({
+      runId: 'wp-a1-direct-env-check',
+      command: fakeEnvCli.command,
+      args: [...fakeEnvCli.baseArgs],
+      cwd: wpDir,
+      ownership: 'per-run',
+      closeStdinImmediately: true,
+      passthroughEnvKeys: [
+        'MINIMAX_API_KEY',
+        'TINY_BUNNY_DATA_DIR',
+        'CUSTOM_ALLOWED_KEY',
+        '*',
+      ],
+      env: {
+        MINIMAX_OVERRIDE_SECRET: 'must-strip',
+        NODE_OPTIONS: '--must-strip',
+        npm_config_token: 'must-strip',
+      },
+      nodeExecutable: fakeEnvCli.nodeExecutable,
+      onStdout: (chunk) => {
+        directDumpOut += chunk.toString('utf8');
+      },
+    });
+    const directExit = await directHandle.exit;
+    assert.equal(directExit.code, 0, directExit.stderrTail);
+    const directLines = directDumpOut
+      .split(/\r?\n/u)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const deltaLine = directLines.find((l) => l.includes('"text.delta"'));
+    assert.ok(deltaLine, `Expected text.delta line, got: ${directDumpOut}`);
+    const deltaPayload = JSON.parse(deltaLine) as { text: string };
+    const directDump = JSON.parse(deltaPayload.text) as {
+      env: Record<string, string | undefined>;
+    };
+    assert.equal(
+      hasEnvKeyCaseAware(directDump.env, 'CUSTOM_ALLOWED_KEY'),
+      true,
+      'Valid passthroughEnvKeys entry CUSTOM_ALLOWED_KEY must pass through',
+    );
+    assert.equal(
+      hasEnvKeyCaseAware(directDump.env, 'UNLISTED_HOST_SECRET'),
+      false,
+      'Bare "*" in passthroughEnvKeys must NOT bypass env whitelist',
+    );
+    for (const deniedKey of [
+      'MINIMAX_API_KEY',
+      'TINY_BUNNY_DATA_DIR',
+      'MINIMAX_OVERRIDE_SECRET',
+      'NODE_OPTIONS',
+      'npm_config_token',
+    ]) {
+      assert.equal(
+        hasEnvKeyCaseAware(directDump.env, deniedKey),
+        false,
+        `Hard denylist must strip ${deniedKey} even if listed in passthroughEnvKeys or env overrides`,
+      );
+    }
+
+    // 5. Claude BYOK adapter passes ANTHROPIC_API_KEY while stripping unrelated provider/cloud/Core keys!
+    savedHostEnv.set(
+      'AWS_SECRET_ACCESS_KEY',
+      process.env.AWS_SECRET_ACCESS_KEY,
+    );
+    process.env.AWS_SECRET_ACCESS_KEY = 'aws-secret-must-not-leak-to-byok';
+    const claudeEnvDump = new CliNdjsonAdapter({
+      backendId: 'cli-ndjson:claude',
+      processManager: pm,
+      commandOverride: {
+        command: fakeEnvCli.command,
+        baseArgs: fakeEnvCli.baseArgs,
+        nodeExecutable: fakeEnvCli.nodeExecutable,
+      },
+    });
+    const claudeRes = await (
+      await claudeEnvDump.startTurn(
+        {
+          runId: 'wp-a1-claude-byok-env',
+          profileId: 'claude-env-test',
+          prompt: 'dump env',
+          workspaceDir: wpDir,
+          access: 'read',
+          target: {
+            kind: 'external',
+            backendId: 'cli-ndjson:claude',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      )
+    ).done;
+    assert.equal(claudeRes.status, 'completed', claudeRes.error);
+    const claudeDump = JSON.parse(claudeRes.text ?? '{}') as {
+      env: Record<string, string | undefined>;
+    };
+    assert.equal(
+      hasEnvKeyCaseAware(claudeDump.env, 'ANTHROPIC_API_KEY'),
+      true,
+      'Claude BYOK adapter must receive ANTHROPIC_API_KEY',
+    );
+    for (const forbiddenForClaudeByok of [
+      'OPENAI_API_KEY',
+      'GEMINI_API_KEY',
+      'AWS_SECRET_ACCESS_KEY',
+      'MINIMAX_API_KEY',
+      'TINY_BUNNY_DATA_DIR',
+    ]) {
+      assert.equal(
+        hasEnvKeyCaseAware(claudeDump.env, forbiddenForClaudeByok),
+        false,
+        `Claude BYOK child env MUST NOT contain ${forbiddenForClaudeByok}`,
+      );
+    }
+
+    // 6. Claude cloud-IAM passes Bedrock/AWS vars while stripping ANTHROPIC_API_KEY / OPENAI_API_KEY / Core vars!
+    savedHostEnv.set(
+      'CLAUDE_CODE_USE_BEDROCK',
+      process.env.CLAUDE_CODE_USE_BEDROCK,
+    );
+    savedHostEnv.set('AWS_REGION', process.env.AWS_REGION);
+    process.env.CLAUDE_CODE_USE_BEDROCK = '1';
+    process.env.AWS_REGION = 'us-west-2';
+    const claudeIamRes = await (
+      await claudeEnvDump.startTurn(
+        {
+          runId: 'wp-a1-claude-iam-env',
+          profileId: 'claude-iam-env-test',
+          prompt: 'dump env',
+          workspaceDir: wpDir,
+          access: 'read',
+          target: {
+            kind: 'external',
+            backendId: 'cli-ndjson:claude',
+            authMode: 'cloud-iam',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      )
+    ).done;
+    assert.equal(claudeIamRes.status, 'completed', claudeIamRes.error);
+    const claudeIamDump = JSON.parse(claudeIamRes.text ?? '{}') as {
+      env: Record<string, string | undefined>;
+    };
+    assert.equal(
+      hasEnvKeyCaseAware(claudeIamDump.env, 'CLAUDE_CODE_USE_BEDROCK'),
+      true,
+      'Claude cloud-IAM must receive CLAUDE_CODE_USE_BEDROCK',
+    );
+    assert.equal(
+      hasEnvKeyCaseAware(claudeIamDump.env, 'AWS_REGION'),
+      true,
+      'Claude cloud-IAM must receive AWS_REGION',
+    );
+    for (const forbiddenForClaudeIam of [
+      'ANTHROPIC_API_KEY',
+      'OPENAI_API_KEY',
+      'GEMINI_API_KEY',
+      'MINIMAX_API_KEY',
+      'TINY_BUNNY_DATA_DIR',
+    ]) {
+      assert.equal(
+        hasEnvKeyCaseAware(claudeIamDump.env, forbiddenForClaudeIam),
+        false,
+        `Claude cloud-IAM child env MUST NOT contain ${forbiddenForClaudeIam}`,
+      );
+    }
+
+    // 7. `acp:agy` and `acp:opencode` pass only their declared passthroughEnvKeys (no cross-provider leakage)!
+    savedHostEnv.set('AGY_CUSTOM_TOKEN', process.env.AGY_CUSTOM_TOKEN);
+    savedHostEnv.set('OPENCODE_CONFIG_DIR', process.env.OPENCODE_CONFIG_DIR);
+    process.env.AGY_CUSTOM_TOKEN = 'agy-secret-token';
+    process.env.OPENCODE_CONFIG_DIR = path.join(wpDir, 'opencode-cfg');
+
+    const agyAcp = new AcpWorkerAdapter({
+      backendId: 'acp:agy',
+      processManager: pm,
+      commandOverride: {
+        command: fakeAcpCodex.command,
+        nodeExecutable: fakeAcpCodex.nodeExecutable,
+        env: { FAKE_ACP_MODE: 'dump_env_and_argv' },
+      },
+    });
+    const agyRes = await (
+      await agyAcp.startTurn(
+        {
+          runId: 'wp-a1-agy-env',
+          profileId: 'agy-env-test',
+          prompt: 'dump env',
+          workspaceDir: wpDir,
+          access: 'read',
+          target: {
+            kind: 'external',
+            backendId: 'acp:agy',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      )
+    ).done;
+    assert.equal(agyRes.status, 'completed', agyRes.error);
+    const agyDump = JSON.parse(agyRes.text ?? '{}') as {
+      env: Record<string, string | undefined>;
+    };
+    assert.equal(
+      hasEnvKeyCaseAware(agyDump.env, 'AGY_CUSTOM_TOKEN'),
+      true,
+      'acp:agy must receive AGY_* passthrough env vars',
+    );
+    assert.equal(
+      hasEnvKeyCaseAware(agyDump.env, 'GEMINI_API_KEY'),
+      true,
+      'acp:agy must receive GEMINI_API_KEY',
+    );
+    for (const forbiddenForAgy of [
+      'OPENAI_API_KEY',
+      'ANTHROPIC_API_KEY',
+      'OPENCODE_CONFIG_DIR',
+      'MINIMAX_API_KEY',
+      'TINY_BUNNY_DATA_DIR',
+    ]) {
+      assert.equal(
+        hasEnvKeyCaseAware(agyDump.env, forbiddenForAgy),
+        false,
+        `acp:agy child env MUST NOT contain ${forbiddenForAgy}`,
+      );
+    }
+
+    const opencodeAcp = new AcpWorkerAdapter({
+      backendId: 'acp:opencode',
+      processManager: pm,
+      commandOverride: {
+        command: fakeAcpCodex.command,
+        nodeExecutable: fakeAcpCodex.nodeExecutable,
+        env: { FAKE_ACP_MODE: 'dump_env_and_argv' },
+      },
+    });
+    const opencodeRes = await (
+      await opencodeAcp.startTurn(
+        {
+          runId: 'wp-a1-opencode-env',
+          profileId: 'opencode-env-test',
+          prompt: 'dump env',
+          workspaceDir: wpDir,
+          access: 'read',
+          target: {
+            kind: 'external',
+            backendId: 'acp:opencode',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      )
+    ).done;
+    assert.equal(opencodeRes.status, 'completed', opencodeRes.error);
+    const opencodeDump = JSON.parse(opencodeRes.text ?? '{}') as {
+      env: Record<string, string | undefined>;
+    };
+    assert.equal(
+      hasEnvKeyCaseAware(opencodeDump.env, 'OPENCODE_CONFIG_DIR'),
+      true,
+      'acp:opencode must receive OPENCODE_* passthrough env vars',
+    );
+    for (const forbiddenForOpenCode of [
+      'OPENAI_API_KEY',
+      'ANTHROPIC_API_KEY',
+      'GEMINI_API_KEY',
+      'AGY_CUSTOM_TOKEN',
+      'MINIMAX_API_KEY',
+      'TINY_BUNNY_DATA_DIR',
+    ]) {
+      assert.equal(
+        hasEnvKeyCaseAware(opencodeDump.env, forbiddenForOpenCode),
+        false,
+        `acp:opencode child env MUST NOT contain ${forbiddenForOpenCode}`,
+      );
+    }
+
+    // 8. Verify native adapters also declare their expected passthroughEnvKeys.
+    const codexNativeAdapter = new CodexAppServerAdapter({
+      processManager: pm,
+    });
+    assert.ok(
+      codexNativeAdapter.passthroughEnvKeys.includes('OPENAI_API_KEY') &&
+        codexNativeAdapter.passthroughEnvKeys.includes('CODEX_*'),
+      'CodexAppServerAdapter must declare OPENAI_API_KEY and CODEX_* passthrough keys',
+    );
+    const claudeNativeAdapter = new ClaudeBareAdapter({
+      processManager: pm,
+    });
+    assert.ok(
+      claudeNativeAdapter.passthroughEnvKeys.includes('ANTHROPIC_API_KEY') &&
+        claudeNativeAdapter.passthroughEnvKeys.includes('CLAUDE_CODE_USE_*') &&
+        !claudeNativeAdapter.passthroughEnvKeys.includes(
+          'CLAUDE_CODE_OAUTH_TOKEN',
+        ),
+      'ClaudeBareAdapter must declare BYOK + cloud-IAM keys without OAuth tokens',
+    );
+  } finally {
+    for (const [k, prev] of savedHostEnv.entries()) {
+      if (prev === undefined) {
+        delete process.env[k];
+      } else {
+        process.env[k] = prev;
+      }
+    }
+    await pm.disposeAll('wp_a1_verify_done');
+  }
+}
+
 async function main(): Promise<void> {
   scrubInheritedEnvironment();
   enforceZeroTelemetryEnvironment();
@@ -3979,41 +4592,46 @@ async function main(): Promise<void> {
   try {
     await testAcpWorkerAdapterEndToEnd(tempRoot, acpSdkUrl);
     console.log(
-      '[verify:external-workers] 1/7 PASS: AcpWorkerAdapter (@agentclientprotocol/sdk, .cmd shim, banner pre-filter, set_config_option + -32601 degrade, -32000 auth, permissions + timeout + waitingSlotPolicy, session/cancel confirmed exit, Claude OAuth rejection)',
+      '[verify:external-workers] 1/8 PASS: AcpWorkerAdapter (@agentclientprotocol/sdk, .cmd shim, banner pre-filter, set_config_option + -32601 degrade, -32000 auth, permissions + timeout + waitingSlotPolicy, session/cancel confirmed exit, Claude OAuth rejection)',
     );
 
     await testCodexAppServerPooledDaemon(tempRoot);
     console.log(
-      '[verify:external-workers] 2/7 PASS: CodexAppServerAdapter (pooled-daemon reuse, turn/steer, turn/interrupt preserves shared daemon PID, sandbox/approval mapping, idle TTL eviction)',
+      '[verify:external-workers] 2/8 PASS: CodexAppServerAdapter (pooled-daemon reuse, turn/steer, turn/interrupt preserves shared daemon PID, sandbox/approval mapping, idle TTL eviction)',
     );
 
     await testClaudeBareComplianceAndCircuitBreaker(tempRoot);
     console.log(
-      '[verify:external-workers] 3/7 PASS: ClaudeBareAdapter (--bare mandatory, hard reject local-cli-session, BYOK & cloud IAM, control_request, turn-count circuit breaker, isolated 429 bucket cooldown)',
+      '[verify:external-workers] 3/8 PASS: ClaudeBareAdapter (--bare mandatory, hard reject local-cli-session, BYOK & cloud IAM, control_request, turn-count circuit breaker, isolated 429 bucket cooldown)',
     );
 
     await testCliNdjsonOneShotAndCancel(tempRoot);
     console.log(
-      '[verify:external-workers] 4/7 PASS: CliNdjsonAdapter (immediate stdin EOF, NDJSON normalization, Claude --bare/OAuth guard, per-run tree-kill cancel)',
+      '[verify:external-workers] 4/8 PASS: CliNdjsonAdapter (immediate stdin EOF, NDJSON normalization, Claude --bare/OAuth guard, per-run tree-kill cancel)',
     );
 
     await testDriverFallbackDiffRedactionAndLeakChecks(tempRoot);
     await testWorkerServiceDefaultAdaptersAndProbeSmoke(tempRoot);
     console.log(
-      '[verify:external-workers] 5/7 PASS: ExternalAgentWorkerDriver (tool output throttle/truncation, fallback worktree git diff + path confinement + secret redaction, binary/oversized skip, DTO leak checks, 11-adapter WorkerService wiring & read-only probe smoke)',
+      '[verify:external-workers] 5/8 PASS: ExternalAgentWorkerDriver (tool output throttle/truncation, fallback worktree git diff + path confinement + secret redaction, binary/oversized skip, DTO leak checks, 11-adapter WorkerService wiring & read-only probe smoke)',
     );
 
     await testQaAuditRegressions(tempRoot);
     console.log(
-      '[verify:external-workers] 6/7 PASS: QA audit regressions (unconfirmed cancel lease retention, Codex stdin-close crash recovery + tombstone + cross-turn approval isolation, permission timeout/concurrent lease resume, symlink diff containment, extraArgs privilege blocking + codex trailing -, pool capacity race & neutral CWD)',
+      '[verify:external-workers] 6/8 PASS: QA audit regressions (unconfirmed cancel lease retention, Codex stdin-close crash recovery + tombstone + cross-turn approval isolation, permission timeout/concurrent lease resume, symlink diff containment, extraArgs privilege blocking + codex trailing -, pool capacity race & neutral CWD)',
     );
 
     await testMargoPolishRegressions(tempRoot, acpSdkUrl);
     console.log(
-      '[verify:external-workers] 7/7 PASS: Margo P2/P3 polish regressions (NotebookEdit/MultiEdit/TodoWrite read-only + --resume validation, cli-ndjson read-only guards, cross-chunk + summary redaction, post-start abort & non-cancel unconfirmed-exit lease retention, Codex bounded interrupt timeout & ambiguous threadId fail-closed, concurrent probeAdaptersPublic, unapplied effectiveModel omission)',
+      '[verify:external-workers] 7/8 PASS: Margo P2/P3 polish regressions (NotebookEdit/MultiEdit/TodoWrite read-only + --resume validation, cli-ndjson read-only guards, cross-chunk + summary redaction, post-start abort & non-cancel unconfirmed-exit lease retention, Codex bounded interrupt timeout & ambiguous threadId fail-closed, concurrent probeAdaptersPublic, unapplied effectiveModel omission)',
     );
 
-    console.log('[verify:external-workers] ALL CHECKS PASSED (7/7)');
+    await testWpA1EnvWhitelistAndCodexShellEnvPolicy(tempRoot, acpSdkUrl);
+    console.log(
+      '[verify:external-workers] 8/8 PASS: WP-A1 child env whitelist, hard denylist, per-adapter passthroughEnvKeys & acp:codex shell_environment_policy tightening',
+    );
+
+    console.log('[verify:external-workers] ALL CHECKS PASSED (8/8)');
   } finally {
     try {
       rmSync(tempRoot, {

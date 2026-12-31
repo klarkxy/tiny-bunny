@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import {
   appendFileSync,
   closeSync,
@@ -28,6 +29,7 @@ export type CoreEventPayload = DistributiveOmit<CoreEvent, 'cursor' | 'at'>;
 
 interface StoredEventRecord {
   readonly seq: number;
+  readonly cursor: Cursor;
   readonly event: CoreEvent;
 }
 
@@ -37,11 +39,18 @@ interface SseClient {
   readonly heartbeat: ReturnType<typeof setInterval>;
 }
 
-const CURSOR_REGEX = /^ev-(\d+)$/u;
+const EPOCH_CURSOR_REGEX = /^ev-([A-Za-z0-9]+)-(\d+)$/u;
+const LEGACY_CURSOR_REGEX = /^ev-(\d+)$/u;
 const DEFAULT_MAX_RETAINED_EVENTS = 2_000;
+export const DEFAULT_MAX_PENDING_LINES = 10_000;
+export const STARTUP_SEQ_MARGIN = 1_000;
+const MAX_OVERFLOWED_EPOCH_HISTORY = 64;
 const HEARTBEAT_INTERVAL_MS = 15_000;
 const TAIL_READ_CHUNK_BYTES = 64 * 1024;
 const MIN_ESTIMATED_EVENT_LINE_BYTES = 64;
+// Batched async writes flush every 10ms without per-batch fsync. Up to ~10ms of
+// in-flight events may be lost on an unclean crash; per-startup cursor epoch
+// rotation plus STARTUP_SEQ_MARGIN forces clients to resync from /v1/snapshot.
 const FLUSH_BATCH_DELAY_MS = 10;
 const WRITE_RETRY_MAX_DELAY_MS = 1_000;
 const MAX_BATCH_LINES = 256;
@@ -49,6 +58,19 @@ const RENAME_MAX_ATTEMPTS = 5;
 const RENAME_RETRY_BASE_DELAY_MS = 20;
 
 let compactionTempSeq = 0;
+
+function generateEpoch(): string {
+  return randomBytes(6).toString('hex');
+}
+
+function extractDiskCursorSeq(cursor: unknown): number {
+  if (typeof cursor !== 'string') return NaN;
+  const epochMatch = EPOCH_CURSOR_REGEX.exec(cursor);
+  if (epochMatch) return Number(epochMatch[2]);
+  const legacyMatch = LEGACY_CURSOR_REGEX.exec(cursor);
+  if (legacyMatch) return Number(legacyMatch[1]);
+  return NaN;
+}
 
 export async function renameWithRetry(
   src: string,
@@ -81,34 +103,57 @@ export async function renameWithRetry(
 
 export interface CoreEventLogOptions {
   readonly maxRetainedEvents?: number;
+  readonly maxPendingLines?: number;
+}
+
+export interface ParsedCursor {
+  readonly epoch?: string;
+  readonly seq: number;
+}
+
+export function parseCursor(cursor: string): ParsedCursor {
+  const trimmed = cursor.trim();
+  const epochMatch = EPOCH_CURSOR_REGEX.exec(trimmed);
+  if (epochMatch) {
+    const seq = Number(epochMatch[2]);
+    if (!Number.isSafeInteger(seq) || seq < 0) {
+      throw new HttpError(
+        400,
+        'INVALID_CURSOR',
+        `Invalid cursor sequence: "${cursor}".`,
+      );
+    }
+    return { epoch: epochMatch[1], seq };
+  }
+  const legacyMatch = LEGACY_CURSOR_REGEX.exec(trimmed);
+  if (legacyMatch) {
+    const seq = Number(legacyMatch[1]);
+    if (!Number.isSafeInteger(seq) || seq < 0) {
+      throw new HttpError(
+        400,
+        'INVALID_CURSOR',
+        `Invalid cursor sequence: "${cursor}".`,
+      );
+    }
+    return { seq };
+  }
+  throw new HttpError(
+    400,
+    'INVALID_CURSOR',
+    `Invalid cursor format: "${cursor}".`,
+  );
 }
 
 export function parseCursorSequence(cursor: string): number {
-  const match = CURSOR_REGEX.exec(cursor.trim());
-  if (!match) {
-    throw new HttpError(
-      400,
-      'INVALID_CURSOR',
-      `Invalid cursor format: "${cursor}".`,
-    );
-  }
-  const seq = Number(match[1]);
-  if (!Number.isSafeInteger(seq) || seq < 0) {
-    throw new HttpError(
-      400,
-      'INVALID_CURSOR',
-      `Invalid cursor sequence: "${cursor}".`,
-    );
-  }
-  return seq;
+  return parseCursor(cursor).seq;
 }
 
-export function formatCursor(seq: number): Cursor {
-  return `ev-${seq}`;
+export function formatCursor(seq: number, epoch?: string): Cursor {
+  return epoch ? `ev-${epoch}-${seq}` : `ev-${seq}`;
 }
 
-function formatSseFrame(event: CoreEvent): string {
-  return `id: ${event.cursor}\ndata: ${JSON.stringify(event)}\n\n`;
+function formatSseFrame(event: CoreEvent, cursor: Cursor): string {
+  return `id: ${cursor}\ndata: ${JSON.stringify(event)}\n\n`;
 }
 
 function countNewlinesInBuffer(buf: Buffer, end: number): number {
@@ -130,12 +175,17 @@ function countNewlinesInBuffer(buf: Buffer, end: number): number {
 export class CoreEventLog {
   readonly filePath: string;
   private readonly maxRetainedEvents: number;
+  private readonly maxPendingLines: number;
   private readonly compactionWatermark: number;
   private readonly retainedRing: Array<StoredEventRecord | undefined>;
   private retainedHead = 0;
   private retainedSize = 0;
   private readonly clients = new Set<SseClient>();
+  private epoch: string;
+  private minEpochSeq = 0;
   private seq = 0;
+  private readonly overflowedEpochs = new Set<string>();
+  private pendingOverflowDrops = 0;
   private writeQueue: Promise<void> = Promise.resolve();
   private lastWriteError: Error | undefined;
   private consecutiveWriteErrors = 0;
@@ -154,11 +204,60 @@ export class CoreEventLog {
       options.maxRetainedEvents > 0
         ? options.maxRetainedEvents
         : DEFAULT_MAX_RETAINED_EVENTS;
+    this.maxPendingLines =
+      typeof options.maxPendingLines === 'number' &&
+      Number.isInteger(options.maxPendingLines) &&
+      options.maxPendingLines > 0
+        ? options.maxPendingLines
+        : DEFAULT_MAX_PENDING_LINES;
     this.compactionWatermark = this.maxRetainedEvents * 2;
     this.retainedRing = new Array<StoredEventRecord | undefined>(
       this.maxRetainedEvents,
     );
-    this.loadFromDisk();
+    this.epoch = generateEpoch();
+    const maxSeqOnDisk = this.loadFromDisk();
+    this.seq = maxSeqOnDisk + STARTUP_SEQ_MARGIN;
+    this.minEpochSeq = this.seq;
+  }
+
+  get currentEpoch(): string {
+    return this.epoch;
+  }
+
+  get pendingLineCount(): number {
+    return this.pendingLines.length;
+  }
+
+  get overflowDropCount(): number {
+    return this.pendingOverflowDrops;
+  }
+
+  private nextUniqueEpoch(): string {
+    let next = generateEpoch();
+    while (next === this.epoch || this.overflowedEpochs.has(next)) {
+      next = generateEpoch();
+    }
+    return next;
+  }
+
+  private rememberOverflowedEpoch(epoch: string): void {
+    this.overflowedEpochs.add(epoch);
+    if (this.overflowedEpochs.size > MAX_OVERFLOWED_EPOCH_HISTORY) {
+      const oldest = this.overflowedEpochs.values().next().value;
+      if (oldest !== undefined) {
+        this.overflowedEpochs.delete(oldest);
+      }
+    }
+  }
+
+  private handlePendingLinesOverflow(): void {
+    const dropped = this.pendingLines.length;
+    this.pendingLines.length = 0;
+    this.pendingOverflowDrops += dropped;
+    this.needsCompaction = true;
+    this.rememberOverflowedEpoch(this.epoch);
+    this.epoch = this.nextUniqueEpoch();
+    this.minEpochSeq = this.seq;
   }
 
   private pushRetained(record: StoredEventRecord): void {
@@ -201,11 +300,12 @@ export class CoreEventLog {
     return { content: lines.join(''), count: lines.length };
   }
 
-  private loadFromDisk(): void {
-    if (!existsSync(this.filePath)) return;
+  private loadFromDisk(): number {
+    if (!existsSync(this.filePath)) return 0;
 
     const fd = openSync(this.filePath, 'r');
     let fileSize = 0;
+    let maxSeqOnDisk = 0;
     let endsWithNewline = false;
     let lastValidLineEnd: number | undefined;
     let lastLineWasValid = false;
@@ -218,7 +318,7 @@ export class CoreEventLog {
 
     try {
       fileSize = fstatSync(fd).size;
-      if (fileSize === 0) return;
+      if (fileSize === 0) return 0;
 
       const chunkBuf = Buffer.allocUnsafe(
         Math.min(TAIL_READ_CHUNK_BYTES, fileSize),
@@ -251,16 +351,21 @@ export class CoreEventLog {
 
         try {
           const event = JSON.parse(trimmed) as CoreEvent;
-          const match =
-            event &&
-            typeof event === 'object' &&
+          const eventSeq =
+            event && typeof event === 'object'
+              ? extractDiskCursorSeq(event.cursor)
+              : NaN;
+          if (
+            Number.isSafeInteger(eventSeq) &&
+            eventSeq > 0 &&
             typeof event.cursor === 'string'
-              ? CURSOR_REGEX.exec(event.cursor)
-              : null;
-          const eventSeq = match ? Number(match[1]) : NaN;
-          if (Number.isSafeInteger(eventSeq) && eventSeq > 0) {
-            if (eventSeq > this.seq) this.seq = eventSeq;
-            collectedReverse.push({ seq: eventSeq, event });
+          ) {
+            if (eventSeq > maxSeqOnDisk) maxSeqOnDisk = eventSeq;
+            collectedReverse.push({
+              seq: eventSeq,
+              cursor: event.cursor,
+              event,
+            });
             if (lastValidLineEnd === undefined) {
               lastValidLineEnd = lineEnd;
             }
@@ -424,6 +529,8 @@ export class CoreEventLog {
       this.needsCompaction = true;
       this.scheduleFlush();
     }
+
+    return maxSeqOnDisk;
   }
 
   private async ensureDir(): Promise<void> {
@@ -513,9 +620,15 @@ export class CoreEventLog {
       this.consecutiveWriteErrors = 0;
       return true;
     } catch (error) {
-      // Restore the failed batch at the head of pendingLines so events are never lost
-      // and remain in chronological order ahead of any lines emitted during the failed write.
-      this.pendingLines = batch.concat(this.pendingLines);
+      // Restore the failed batch at the head of pendingLines while respecting the
+      // pendingLines memory cap. If restoring would exceed maxPendingLines, drop
+      // the pending buffer, schedule compaction, and rotate epoch to force 409 resync.
+      if (batch.length + this.pendingLines.length > this.maxPendingLines) {
+        this.pendingOverflowDrops += batch.length;
+        this.handlePendingLinesOverflow();
+      } else {
+        this.pendingLines = batch.concat(this.pendingLines);
+      }
       this.consecutiveWriteErrors += 1;
       this.lastWriteError =
         error instanceof Error ? error : new Error(String(error));
@@ -524,22 +637,34 @@ export class CoreEventLog {
   }
 
   currentCursor(): Cursor {
-    return formatCursor(this.seq);
+    return formatCursor(this.seq, this.epoch);
   }
 
   activeClientCount(): number {
     return this.clients.size;
   }
 
+  getRetainedEvents(): readonly CoreEvent[] {
+    const result: CoreEvent[] = [];
+    this.forEachRetained((record) => {
+      result.push(record.event);
+    });
+    return result;
+  }
+
   emit(payload: CoreEventPayload, at = new Date().toISOString()): CoreEvent {
+    if (this.pendingLines.length >= this.maxPendingLines) {
+      this.handlePendingLinesOverflow();
+    }
     const nextSeq = ++this.seq;
+    const cursor = formatCursor(nextSeq, this.epoch);
     const event: CoreEvent = {
       ...payload,
-      cursor: formatCursor(nextSeq),
+      cursor,
       at,
     } as CoreEvent;
 
-    this.pushRetained({ seq: nextSeq, event });
+    this.pushRetained({ seq: nextSeq, cursor, event });
 
     const line = `${JSON.stringify(event)}\n`;
     this.pendingLines.push(line);
@@ -549,7 +674,7 @@ export class CoreEventLog {
       this.scheduleFlush();
     }
 
-    const frame = formatSseFrame(event);
+    const frame = formatSseFrame(event, cursor);
     for (const client of [...this.clients]) {
       if (client.res.writableEnded || client.res.destroyed) {
         this.detachClient(client);
@@ -568,18 +693,18 @@ export class CoreEventLog {
   }
 
   /**
-   * Fans out a live, high-frequency ephemeral event (e.g. `worker.occupancy.changed`) to
-   * connected SSE clients WITHOUT advancing the monotonic cursor, writing to `events.jsonl`,
-   * or evicting durable events (`message.delta`, `task.changed`, `swarm.*`) from the replay ring.
+   * Fans out a live, high-frequency ephemeral event (e.g. `message.delta`,
+   * `worker.occupancy.changed`) to connected SSE clients WITHOUT a `cursor`,
+   * WITHOUT advancing the monotonic sequence, writing to `events.jsonl`,
+   * or evicting durable events (`message.upsert`, `task.changed`, `swarm.*`) from the replay ring.
    */
   broadcastEphemeral(
     payload: CoreEventPayload,
     at = new Date().toISOString(),
   ): void {
     if (this.clients.size === 0) return;
-    const event: CoreEvent = {
+    const event = {
       ...payload,
-      cursor: this.currentCursor(),
       at,
     } as CoreEvent;
     const frame = `data: ${JSON.stringify(event)}\n\n`;
@@ -597,7 +722,47 @@ export class CoreEventLog {
   }
 
   private validateReplayCursor(afterCursor: Cursor): number {
-    const afterSeq = parseCursorSequence(afterCursor);
+    const parsed = parseCursor(afterCursor);
+    if (!parsed.epoch) {
+      throw new HttpError(
+        409,
+        'CURSOR_RESYNC_REQUIRED',
+        `Legacy cursor "${afterCursor}" lacks instance epoch; fetch /v1/snapshot to resync.`,
+        {
+          reason: 'legacy_cursor',
+          afterCursor,
+          currentCursor: this.currentCursor(),
+        },
+      );
+    }
+    if (parsed.epoch !== this.epoch) {
+      const reason = this.overflowedEpochs.has(parsed.epoch)
+        ? 'buffer_overflow'
+        : 'epoch_mismatch';
+      throw new HttpError(
+        409,
+        'CURSOR_RESYNC_REQUIRED',
+        `Cursor "${afterCursor}" does not match current instance epoch "${this.epoch}"; fetch /v1/snapshot to resync.`,
+        {
+          reason,
+          afterCursor,
+          currentCursor: this.currentCursor(),
+        },
+      );
+    }
+    const afterSeq = parsed.seq;
+    if (afterSeq < this.minEpochSeq) {
+      throw new HttpError(
+        409,
+        'CURSOR_RESYNC_REQUIRED',
+        `Cursor "${afterCursor}" precedes current epoch start "${formatCursor(this.minEpochSeq, this.epoch)}"; fetch /v1/snapshot to resync.`,
+        {
+          reason: 'epoch_mismatch',
+          afterCursor,
+          currentCursor: this.currentCursor(),
+        },
+      );
+    }
     if (afterSeq > this.seq) {
       throw new HttpError(
         409,
@@ -611,17 +776,17 @@ export class CoreEventLog {
       );
     }
     const earliest = this.earliestRetained();
-    if (earliest) {
+    if (earliest && earliest.seq > this.minEpochSeq) {
       const earliestRetainedSeq = earliest.seq;
       if (afterSeq < earliestRetainedSeq - 1) {
         throw new HttpError(
           410,
           'CURSOR_EXPIRED',
-          `Cursor "${afterCursor}" fell outside retained event window (earliest resumable cursor is "${formatCursor(earliestRetainedSeq - 1)}"); fetch /v1/snapshot to resync.`,
+          `Cursor "${afterCursor}" fell outside retained event window (earliest resumable cursor is "${formatCursor(earliestRetainedSeq - 1, this.epoch)}"); fetch /v1/snapshot to resync.`,
           {
             reason: 'evicted',
             afterCursor,
-            earliestCursor: formatCursor(earliestRetainedSeq - 1),
+            earliestCursor: formatCursor(earliestRetainedSeq - 1, this.epoch),
             currentCursor: this.currentCursor(),
           },
         );
@@ -645,7 +810,7 @@ export class CoreEventLog {
   /**
    * Attaches an HTTP response as an SSE stream.
    * When `afterCursor` is supplied, validates it against the retained window and replays all events strictly after that cursor before live streaming.
-   * Rejects ahead-of-head (409) or evicted (410) cursors instead of silently dropping events.
+   * Rejects stale/legacy/ahead cursors (409) or evicted cursors (410) instead of silently dropping events.
    * When omitted, starts at the live edge.
    */
   attachSseClient(
@@ -672,19 +837,17 @@ export class CoreEventLog {
     if (replayAfterSeq !== undefined) {
       this.forEachRetained((record) => {
         if (record.seq <= replayAfterSeq) return;
-        res.write(formatSseFrame(record.event));
+        res.write(formatSseFrame(record.event, record.cursor));
         lastSentSeq = record.seq;
       });
     }
 
     if (initialEphemeralPayloads && initialEphemeralPayloads.length > 0) {
       const now = new Date().toISOString();
-      const cursor = this.currentCursor();
       for (const payload of initialEphemeralPayloads) {
         if (res.writableEnded || res.destroyed) break;
-        const event: CoreEvent = {
+        const event = {
           ...payload,
-          cursor,
           at: now,
         } as CoreEvent;
         try {

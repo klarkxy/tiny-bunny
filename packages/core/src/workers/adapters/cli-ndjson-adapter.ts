@@ -35,6 +35,7 @@ import {
   mergeAdapterEnv,
   probeExternalCommand,
   redactWorkerText,
+  resolveAdapterPassthroughEnvKeys,
   resolveAgyCommandCandidate,
   resolveEffectiveAccess,
   resolveEffectiveProcessEnv,
@@ -228,6 +229,7 @@ export class CliNdjsonAdapter implements ExternalAgentAdapter {
   readonly backendId: CliNdjsonBackendId;
   readonly waitingSlotPolicy: WaitingSlotPolicy = 'release-llm-keep-process';
   readonly processOwnership: ProcessOwnership = 'per-run';
+  readonly passthroughEnvKeys: readonly string[];
 
   private readonly descriptor: CliNdjsonDescriptor;
   private readonly processManager: WindowsSafeProcessManager;
@@ -242,6 +244,10 @@ export class CliNdjsonAdapter implements ExternalAgentAdapter {
     this.backendId = this.descriptor.backendId;
     this.processManager = options.processManager;
     this.commandOverride = options.commandOverride;
+    this.passthroughEnvKeys = resolveAdapterPassthroughEnvKeys(
+      this.backendId,
+      options.commandOverride?.passthroughEnvKeys,
+    );
     this.cancelGraceMs = options.cancelGraceMs ?? 3_000;
     this.onFilteredStdoutLine = options.onFilteredStdoutLine;
   }
@@ -570,6 +576,12 @@ export class CliNdjsonAdapter implements ExternalAgentAdapter {
       },
     });
 
+    const turnPassthroughEnvKeys = resolveAdapterPassthroughEnvKeys(
+      this.backendId,
+      this.commandOverride?.passthroughEnvKeys,
+      request.target.authMode,
+    );
+
     const managedHandle: ManagedProcessHandle =
       await this.processManager.spawnManaged({
         runId: request.runId,
@@ -577,6 +589,7 @@ export class CliNdjsonAdapter implements ExternalAgentAdapter {
         args: spawnArgs,
         cwd: workspaceAbs,
         env: childEnv,
+        passthroughEnvKeys: turnPassthroughEnvKeys,
         ownership: this.processOwnership,
         closeStdinImmediately: true,
         stdinText: request.prompt,

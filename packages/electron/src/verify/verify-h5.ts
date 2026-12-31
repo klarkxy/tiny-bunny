@@ -131,10 +131,18 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
       miniAppSend.requestId === 'h5-miniapp-req-1' &&
       miniAppSend.deliveryMode === 'send';
     const deadline = Date.now() + 5000;
-    while (received.length === 0 && Date.now() < deadline) {
+    while (
+      !received.some((e) => typeof e?.cursor === 'string' && e.cursor.length > 0) &&
+      Date.now() < deadline
+    ) {
       await new Promise((r) => setTimeout(r, 50));
     }
-    const lastCursor = received.length ? received[received.length - 1].cursor : snap.cursor;
+    const durableEvents = received.filter(
+      (e) => typeof e?.cursor === 'string' && e.cursor.length > 0,
+    );
+    const lastCursor = durableEvents.length
+      ? durableEvents[durableEvents.length - 1].cursor
+      : snap.cursor;
     unsub();
     return {
       hasBridge,

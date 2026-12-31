@@ -1340,6 +1340,18 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         writeIpcFile: false,
       });
       await g1Server2.engine.waitForIdle();
+      // WP-D: Pre-restart cursor from g1Server1 carries an old epoch and MUST return HTTP 409 on g1Server2.
+      const staleEpochAfterRestartRes = await rawHttpRequest({
+        port: g1Server2.port,
+        method: 'GET',
+        path: `/v1/events?afterCursor=${encodeURIComponent(cursorBeforeUiClose)}`,
+        headers: authHeaders(g1Server2.ownerToken, g1Server2.port),
+      });
+      assert.equal(
+        staleEpochAfterRestartRes.status,
+        409,
+        'WP-D: Stale-epoch cursor from previous Core instance must return HTTP 409 CURSOR_RESYNC_REQUIRED',
+      );
       const msgsAfterRestart =
         g1Server2.engine.getSnapshot().state.bunny.messages;
       assert.equal(
@@ -2476,7 +2488,17 @@ export async function runW0ReliabilityVerify(): Promise<void> {
                 msgText(ev.message).includes('响应流意外中断'),
             );
             assert.ok(deltaEv && deltaEv.type === 'message.delta');
+            assert.equal(
+              deltaEv.cursor,
+              undefined,
+              'WP-D: Live ephemeral message.delta must omit cursor',
+            );
             assert.ok(noticeEv && noticeEv.type === 'message.upsert');
+            assert.match(
+              noticeEv.cursor,
+              /^ev-[A-Za-z0-9]+-\d+$/u,
+              'WP-D: Durable terminal message.upsert must carry epoch cursor',
+            );
             assert.equal(
               noticeEv.message.id,
               deltaEv.messageId,

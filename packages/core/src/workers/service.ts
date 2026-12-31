@@ -130,12 +130,31 @@ export class WorkerService {
       ...deps.schedulerOptions,
       config: deps.getWorkerSettings().concurrency,
     });
-    this.workspaceManager = new WorkspaceManager({
-      dataDir: deps.dataDir,
-      ...(deps.worktreeBaseRoot
-        ? { worktreeBaseRoot: deps.worktreeBaseRoot }
-        : {}),
-    });
+    const configuredWorktreeRoot = deps
+      .getWorkerSettings()
+      .worktreeRoot?.trim();
+    if (deps.worktreeBaseRoot) {
+      this.workspaceManager = new WorkspaceManager({
+        dataDir: deps.dataDir,
+        worktreeBaseRoot: deps.worktreeBaseRoot,
+      });
+    } else if (configuredWorktreeRoot) {
+      try {
+        this.workspaceManager = new WorkspaceManager({
+          dataDir: deps.dataDir,
+          worktreeBaseRoot: configuredWorktreeRoot,
+        });
+      } catch {
+        // Fall back to safe sibling default if persisted settings.json contains an unsafe worktreeRoot.
+        this.workspaceManager = new WorkspaceManager({
+          dataDir: deps.dataDir,
+        });
+      }
+    } else {
+      this.workspaceManager = new WorkspaceManager({
+        dataDir: deps.dataDir,
+      });
+    }
     this.processManager = new WindowsSafeProcessManager({
       dataDir: deps.dataDir,
       ...deps.processManagerOptions,

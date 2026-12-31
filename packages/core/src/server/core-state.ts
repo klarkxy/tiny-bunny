@@ -10442,7 +10442,7 @@ export class TinyBunnyCoreEngine {
           const safeDelta = getXmlFilter(chunkKey).push(update.textDelta);
           if (safeDelta.length > 0) {
             streamTracker.emittedDelta = true;
-            this.events.emit({
+            this.events.broadcastEphemeral({
               type: 'message.delta',
               source,
               segmentId,
@@ -10479,7 +10479,7 @@ export class TinyBunnyCoreEngine {
           const flushedTail = filter.flush();
           if (flushedTail.length > 0) {
             streamTracker.emittedDelta = true;
-            this.events.emit({
+            this.events.broadcastEphemeral({
               type: 'message.delta',
               source,
               segmentId,
@@ -13977,7 +13977,7 @@ export class TinyBunnyCoreEngine {
       if (!isStillCurrent()) return false;
       emittedParts.push(chunk);
       streamTracker.emittedDelta = true;
-      this.events.emit({
+      this.events.broadcastEphemeral({
         type: 'message.delta',
         source,
         segmentId,
@@ -13992,7 +13992,7 @@ export class TinyBunnyCoreEngine {
       const steerNote = `（已采纳插话：${steers.join('；')}）`;
       emittedParts.push(steerNote);
       streamTracker.emittedDelta = true;
-      this.events.emit({
+      this.events.broadcastEphemeral({
         type: 'message.delta',
         source,
         segmentId,

@@ -1010,4 +1010,252 @@ describe('CoreManager probing and reactive retry', () => {
       'openMiniApp must forward artifactId to Core',
     );
   });
+
+  it('subscribeEvents emits resync-required on HTTP 410 and 409, clears stale cursor, and resumes at live edge', async () => {
+    const dataDir = makeDataDir();
+    const seenEventPaths: string[] = [];
+    let nextStatus: 410 | 409 | 200 = 410;
+
+    const srv = await startMockCoreServer({
+      ownerToken: 'tok-resync-1',
+      onRequest: (req, res, url) => {
+        if (req.method === 'GET' && url.pathname === '/v1/events') {
+          seenEventPaths.push(url.pathname + url.search);
+          if (nextStatus === 410 || nextStatus === 409) {
+            const status = nextStatus;
+            nextStatus = 200;
+            res.writeHead(status, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                error: {
+                  code:
+                    status === 410
+                      ? 'CURSOR_EXPIRED'
+                      : 'CURSOR_RESYNC_REQUIRED',
+                  message: `Simulated HTTP ${status}`,
+                },
+              }),
+            );
+            return true;
+          }
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(
+            `data: ${JSON.stringify({ type: 'notice.read', noticeId: 'n-live', cursor: 'ev-ep1-1005', at: new Date().toISOString() })}\n\n`,
+          );
+          return true;
+        }
+        return false;
+      },
+    });
+    cleanupServers.push(srv);
+    writeIpcDescriptor(dataDir, srv.port, 'tok-resync-1');
+
+    const cm = new CoreManager({ dataDir });
+    cleanupManagers.push(cm);
+
+    const resyncSignals: Array<{
+      type: string;
+      reason: string;
+      statusCode?: number;
+      lastCursor?: string;
+    }> = [];
+    const received: string[] = [];
+
+    const unsub1 = cm.subscribeEvents(
+      { afterCursor: 'ev-ep1-1001' },
+      (ev) => {
+        if (ev.cursor) received.push(ev.cursor);
+      },
+      {
+        onResyncRequired: (signal) => resyncSignals.push(signal),
+      },
+    );
+
+    await waitFor(
+      () => resyncSignals.length >= 1 && received.includes('ev-ep1-1005'),
+    );
+    assert.equal(resyncSignals[0]?.type, 'resync-required');
+    assert.equal(resyncSignals[0]?.reason, 'cursor-expired');
+    assert.equal(resyncSignals[0]?.statusCode, 410);
+    assert.equal(resyncSignals[0]?.lastCursor, 'ev-ep1-1001');
+    assert.deepEqual(seenEventPaths, [
+      '/v1/events?afterCursor=ev-ep1-1001',
+      '/v1/events',
+    ]);
+    unsub1();
+
+    // Now verify HTTP 409 (e.g. stale epoch / cursor ahead) also emits resync-required.
+    seenEventPaths.length = 0;
+    resyncSignals.length = 0;
+    received.length = 0;
+    nextStatus = 409;
+
+    const unsub2 = cm.subscribeEvents(
+      { afterCursor: 'ev-stale-1001' },
+      (ev) => {
+        if (ev.cursor) received.push(ev.cursor);
+      },
+      {
+        onResyncRequired: (signal) => resyncSignals.push(signal),
+      },
+    );
+
+    await waitFor(
+      () => resyncSignals.length >= 1 && received.includes('ev-ep1-1005'),
+    );
+    assert.equal(resyncSignals[0]?.type, 'resync-required');
+    assert.equal(resyncSignals[0]?.reason, 'cursor-resync-required');
+    assert.equal(resyncSignals[0]?.statusCode, 409);
+    assert.equal(resyncSignals[0]?.lastCursor, 'ev-stale-1001');
+    assert.deepEqual(seenEventPaths, [
+      '/v1/events?afterCursor=ev-stale-1001',
+      '/v1/events',
+    ]);
+    unsub2();
+  });
+
+  it('subscribeEvents detects Core instance change, discards stale cursor, and emits resync-required', async () => {
+    const dataDir = makeDataDir();
+    let srv1SseRes: http.ServerResponse | undefined;
+    const srv2EventPaths: string[] = [];
+
+    const srv1 = await startMockCoreServer({
+      ownerToken: 'tok-inst-1',
+      onRequest: (req, res, url) => {
+        if (req.method === 'GET' && url.pathname === '/v1/events') {
+          srv1SseRes = res;
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(
+            `data: ${JSON.stringify({ type: 'notice.read', noticeId: 'n-1', cursor: 'ev-inst1-1001', at: new Date().toISOString() })}\n\n`,
+          );
+          return true;
+        }
+        return false;
+      },
+    });
+    cleanupServers.push(srv1);
+    writeIpcDescriptor(dataDir, srv1.port, 'tok-inst-1');
+
+    const cm = new CoreManager({ dataDir });
+    cleanupManagers.push(cm);
+
+    const cursors: string[] = [];
+    const resyncSignals: Array<{
+      type: string;
+      reason: string;
+      lastCursor?: string;
+    }> = [];
+
+    const unsub = cm.subscribeEvents(
+      {},
+      (ev) => {
+        if (ev.cursor) cursors.push(ev.cursor);
+      },
+      {
+        onResyncRequired: (signal) => resyncSignals.push(signal),
+      },
+    );
+
+    await waitFor(() => cursors.includes('ev-inst1-1001'));
+    assert.equal(resyncSignals.length, 0);
+
+    // Replace srv1 with a brand-new Core instance (new port + new ownerToken).
+    const srv2 = await startMockCoreServer({
+      ownerToken: 'tok-inst-2',
+      onRequest: (req, res, url) => {
+        if (req.method === 'GET' && url.pathname === '/v1/events') {
+          srv2EventPaths.push(url.pathname + url.search);
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(
+            `data: ${JSON.stringify({ type: 'notice.read', noticeId: 'n-2', cursor: 'ev-inst2-2001', at: new Date().toISOString() })}\n\n`,
+          );
+          return true;
+        }
+        return false;
+      },
+    });
+    cleanupServers.push(srv2);
+    writeIpcDescriptor(dataDir, srv2.port, 'tok-inst-2');
+    srv1SseRes?.end();
+    await srv1.close();
+
+    await waitFor(
+      () => resyncSignals.length >= 1 && cursors.includes('ev-inst2-2001'),
+    );
+    assert.equal(resyncSignals[0]?.type, 'resync-required');
+    assert.equal(resyncSignals[0]?.reason, 'core-instance-changed');
+    assert.equal(resyncSignals[0]?.lastCursor, 'ev-inst1-1001');
+    assert.deepEqual(
+      srv2EventPaths,
+      ['/v1/events'],
+      'instance change must discard stale cursor instead of sending old afterCursor to new Core',
+    );
+
+    unsub();
+  });
+
+  it('subscribeEvents forwards ephemeral frames without cursor and never overwrites lastCursor from ephemeral frames', async () => {
+    const dataDir = makeDataDir();
+    const seenEventPaths: string[] = [];
+    let attempt = 0;
+
+    const srv = await startMockCoreServer({
+      ownerToken: 'tok-eph-1',
+      onRequest: (req, res, url) => {
+        if (req.method === 'GET' && url.pathname === '/v1/events') {
+          attempt += 1;
+          seenEventPaths.push(url.pathname + url.search);
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          if (attempt === 1) {
+            // 1. Durable event advances lastCursor to ev-ep1-1002
+            res.write(
+              `data: ${JSON.stringify({ type: 'notice.read', noticeId: 'd-1', cursor: 'ev-ep1-1002', at: new Date().toISOString() })}\n\n`,
+            );
+            // 2. Ephemeral message.delta with NO cursor must still be delivered
+            res.write(
+              `data: ${JSON.stringify({ type: 'message.delta', source: { kind: 'bunny' }, segmentId: 'seg-1', messageId: 'm-1', text: 'hello', at: new Date().toISOString() })}\n\n`,
+            );
+            // 3. Even a hypothetical ephemeral frame carrying a bogus cursor MUST NOT overwrite lastCursor
+            res.write(
+              `data: ${JSON.stringify({ type: 'worker.occupancy.changed', cursor: 'ev-bogus-9999', occupancy: { updatedAt: new Date().toISOString(), globalActive: 0, globalMirroredActive: 0, globalLimit: 4, queuedCount: 0, waitingCount: 0, buckets: [] }, at: new Date().toISOString() })}\n\n`,
+            );
+            // Close stream to trigger reconnect with lastCursor
+            res.end();
+          } else {
+            res.write(
+              `data: ${JSON.stringify({ type: 'notice.read', noticeId: 'd-2', cursor: 'ev-ep1-1003', at: new Date().toISOString() })}\n\n`,
+            );
+          }
+          return true;
+        }
+        return false;
+      },
+    });
+    cleanupServers.push(srv);
+    writeIpcDescriptor(dataDir, srv.port, 'tok-eph-1');
+
+    const cm = new CoreManager({ dataDir });
+    cleanupManagers.push(cm);
+
+    const receivedTypes: string[] = [];
+    const unsub = cm.subscribeEvents({}, (ev) => {
+      receivedTypes.push(ev.type);
+    });
+
+    await waitFor(
+      () => seenEventPaths.length >= 2 && receivedTypes.length >= 4,
+    );
+    assert.deepEqual(receivedTypes.slice(0, 4), [
+      'notice.read',
+      'message.delta',
+      'worker.occupancy.changed',
+      'notice.read',
+    ]);
+    assert.equal(
+      seenEventPaths[1],
+      '/v1/events?afterCursor=ev-ep1-1002',
+      'reconnect must resume from last durable cursor, never overwritten by ephemeral frames',
+    );
+    unsub();
+  });
 });

@@ -159,6 +159,7 @@ import type {
   ConversationQueue,
   ConversationQueueEvent,
   CoreEvent,
+  CoreResyncRequiredEvent,
   DeleteQueuedMessageInput,
   DetailState,
   DetailTurnOver,
@@ -221,6 +222,16 @@ export interface CoreStatus {
   readonly managedByUs: boolean;
   readonly dataDir: string;
 }
+
+export interface SubscribeEventsCallbacks {
+  readonly onError?: (error: Error) => void;
+  readonly onResyncRequired?: (event: CoreResyncRequiredEvent) => void;
+}
+
+const EPHEMERAL_CORE_EVENT_TYPES = new Set<string>([
+  'message.delta',
+  'worker.occupancy.changed',
+]);
 
 export class CoreHttpError extends Error {
   readonly statusCode: number;
@@ -3343,14 +3354,29 @@ export class CoreManager {
   /**
    * Opens an authenticated SSE stream (`GET /v1/events?afterCursor=...`) in Electron Main
    * and forwards parsed `CoreEvent` records to the caller. Automatically reconnects from
-   * the latest applied cursor if the connection drops while active.
+   * the latest applied durable cursor if the connection drops while active, and notifies
+   * callers via `onResyncRequired` on HTTP 409/410 or Core instance changes.
    */
   subscribeEvents(
     options: EventSubscription,
     onEvent: (event: CoreEvent) => void,
-    onError?: (error: Error) => void,
+    callbacksOrOnError?: ((error: Error) => void) | SubscribeEventsCallbacks,
   ): () => void {
+    const callbacks: SubscribeEventsCallbacks =
+      typeof callbacksOrOnError === 'function'
+        ? { onError: callbacksOrOnError }
+        : (callbacksOrOnError ?? {});
     let lastCursor = options.afterCursor;
+    let connectedInstanceKey: string | undefined;
+    let pendingInstanceChangeResync: CoreResyncRequiredEvent | undefined;
+
+    const notifyResyncRequired = (signal: CoreResyncRequiredEvent): void => {
+      try {
+        callbacks.onResyncRequired?.(signal);
+      } catch {
+        // Ignore observer errors so SSE lifecycle cleanup remains intact.
+      }
+    };
 
     return this.subscribeSseStream({
       buildPath: () => {
@@ -3360,11 +3386,45 @@ export class CoreManager {
         return `/v1/events${query}`;
       },
       httpErrorPrefix: 'SSE returned HTTP',
-      onError,
+      onError: callbacks.onError,
+      onBeforeRequest: (descriptor) => {
+        const instanceKey = `${descriptor.pid}:${descriptor.port}:${descriptor.ownerToken}`;
+        if (connectedInstanceKey && connectedInstanceKey !== instanceKey) {
+          const prevCursor =
+            lastCursor ?? pendingInstanceChangeResync?.lastCursor;
+          // Core restarted or switched instances; discard stale cursor and require authoritative snapshot resync.
+          lastCursor = undefined;
+          pendingInstanceChangeResync = {
+            type: 'resync-required',
+            reason: 'core-instance-changed',
+            at: new Date().toISOString(),
+            ...(prevCursor ? { lastCursor: prevCursor } : {}),
+          };
+        }
+        connectedInstanceKey = instanceKey;
+      },
       onHttpErrorStatus: (statusCode) => {
         if (statusCode === 409 || statusCode === 410) {
-          // Cursor fell outside the Core retention window; resume from live edge on next retry.
+          const prevCursor = lastCursor;
+          // Cursor epoch mismatched, overflowed, ahead, or evicted; resume from live edge on next retry
+          // and signal the caller to fetch an authoritative /v1/snapshot.
           lastCursor = undefined;
+          pendingInstanceChangeResync = undefined;
+          notifyResyncRequired({
+            type: 'resync-required',
+            reason:
+              statusCode === 410 ? 'cursor-expired' : 'cursor-resync-required',
+            at: new Date().toISOString(),
+            statusCode,
+            ...(prevCursor ? { lastCursor: prevCursor } : {}),
+          });
+        }
+      },
+      onConnected: (_descriptor, isClosed) => {
+        if (pendingInstanceChangeResync && !isClosed()) {
+          const signal = pendingInstanceChangeResync;
+          pendingInstanceChangeResync = undefined;
+          notifyResyncRequired(signal);
         }
       },
       onFrame: (parsed) => {
@@ -3372,9 +3432,15 @@ export class CoreManager {
         if (
           event &&
           typeof event === 'object' &&
-          typeof event.cursor === 'string'
+          typeof event.type === 'string'
         ) {
-          lastCursor = event.cursor;
+          if (
+            !EPHEMERAL_CORE_EVENT_TYPES.has(event.type) &&
+            typeof event.cursor === 'string' &&
+            event.cursor.length > 0
+          ) {
+            lastCursor = event.cursor;
+          }
           onEvent(event);
         }
       },

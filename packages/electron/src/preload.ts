@@ -92,6 +92,7 @@ import type {
   ConversationQueue,
   ConversationQueueEvent,
   CoreEvent,
+  CoreResyncRequiredEvent,
   DeleteQueuedMessageInput,
   DetailState,
   DetailTurnOver,
@@ -163,6 +164,7 @@ const docSubscriptionPrefix =
     ? crypto.randomUUID()
     : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 let nextSubscriptionSeq = 0;
+const activeEventSubscriptionIds = new Set<string>();
 
 /**
  * Tracks native host paths observed directly on Chromium-trusted (`event.isTrusted`) OS drop events.
@@ -1031,6 +1033,7 @@ const bridge: BunnyBridge = {
   ): () => void {
     const subscriptionId = `${docSubscriptionPrefix}-sub-${++nextSubscriptionSeq}`;
     let active = true;
+    activeEventSubscriptionIds.add(subscriptionId);
 
     const listener = (
       _event: IpcRendererEvent,
@@ -1051,8 +1054,44 @@ const bridge: BunnyBridge = {
     return () => {
       if (!active) return;
       active = false;
+      activeEventSubscriptionIds.delete(subscriptionId);
       ipcRenderer.removeListener(IPC_CHANNELS.eventsData, listener);
       ipcRenderer.send(IPC_CHANNELS.eventsUnsubscribe, subscriptionId);
+    };
+  },
+
+  onResyncRequired(
+    listener: (event: CoreResyncRequiredEvent) => void,
+  ): () => void {
+    let active = true;
+    const ipcListener = (
+      _event: IpcRendererEvent,
+      message: {
+        subscriptionId?: string;
+        event?: CoreResyncRequiredEvent;
+      },
+    ) => {
+      if (!active) return;
+      if (
+        message?.subscriptionId &&
+        !activeEventSubscriptionIds.has(message.subscriptionId)
+      ) {
+        return;
+      }
+      if (message?.event && message.event.type === 'resync-required') {
+        listener(message.event);
+      }
+    };
+
+    ipcRenderer.on(IPC_CHANNELS.eventsResyncRequired, ipcListener);
+
+    return () => {
+      if (!active) return;
+      active = false;
+      ipcRenderer.removeListener(
+        IPC_CHANNELS.eventsResyncRequired,
+        ipcListener,
+      );
     };
   },
 
