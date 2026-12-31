@@ -4,6 +4,8 @@ import type {
   BuiltinWorkerTargetSpec,
   ExternalBackendId,
   ExternalWorkerTargetSpec,
+  SwarmLimits,
+  SwarmLimitsOverride,
   WorkerAccessMode,
   WorkerApprovalPolicy,
   WorkerBuiltinProfileOverride,
@@ -46,6 +48,33 @@ export const MIN_EXTERNAL_POOL_IDLE_TTL_MS = 5_000;
 export const MAX_EXTERNAL_POOL_IDLE_TTL_MS = 3_600_000;
 export const DEFAULT_LOCAL_CLI_SESSION_LIMIT = 2;
 export const MAX_CUSTOM_WORKER_PROFILES = 64;
+
+export const DEFAULT_SWARM_MAX_TURNS = 60;
+export const MIN_SWARM_MAX_TURNS = 1;
+export const MAX_SWARM_MAX_TURNS = 1_000;
+
+export const DEFAULT_SWARM_MAX_MEMBERS = 8;
+export const MIN_SWARM_MAX_MEMBERS = 1;
+export const MAX_SWARM_MAX_MEMBERS = 64;
+
+export const DEFAULT_SWARM_MAX_STALL_NUDGES = 3;
+export const MIN_SWARM_MAX_STALL_NUDGES = 1;
+export const MAX_SWARM_MAX_STALL_NUDGES = 100;
+
+export const DEFAULT_SWARM_MAX_BODY_CHARS = 16_000;
+export const MIN_SWARM_MAX_BODY_CHARS = 128;
+export const MAX_SWARM_MAX_BODY_CHARS = 200_000;
+
+export const DEFAULT_SWARM_LIMITS: SwarmLimits = {
+  maxTurns: DEFAULT_SWARM_MAX_TURNS,
+  maxMembers: DEFAULT_SWARM_MAX_MEMBERS,
+  maxStallNudges: DEFAULT_SWARM_MAX_STALL_NUDGES,
+  maxBodyChars: DEFAULT_SWARM_MAX_BODY_CHARS,
+};
+
+export function createDefaultSwarmLimits(): SwarmLimits {
+  return { ...DEFAULT_SWARM_LIMITS };
+}
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 
@@ -1115,6 +1144,143 @@ function validateOptionalWorktreeRoot(raw: unknown): string | undefined {
   return trimmed;
 }
 
+function assertBoundedSwarmLimitInt(
+  value: unknown,
+  field: string,
+  min: number,
+  max: number,
+): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${field} must be an integer between ${min} and ${max}.`,
+    );
+  }
+  return value;
+}
+
+const VALID_SWARM_LIMIT_KEYS = new Set([
+  'maxTurns',
+  'maxMembers',
+  'maxStallNudges',
+  'maxBodyChars',
+]);
+
+export function validateSwarmLimitsOverride(
+  raw: unknown,
+  label = 'limits',
+): SwarmLimitsOverride {
+  if (!isPlainRecord(raw)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${label} must be an object.`);
+  }
+  for (const key of Object.keys(raw)) {
+    if (!VALID_SWARM_LIMIT_KEYS.has(key)) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Unexpected field "${key}" in ${label}.`,
+      );
+    }
+  }
+  const out: {
+    maxTurns?: number;
+    maxMembers?: number;
+    maxStallNudges?: number;
+    maxBodyChars?: number;
+  } = {};
+  if (raw.maxTurns !== undefined) {
+    out.maxTurns = assertBoundedSwarmLimitInt(
+      raw.maxTurns,
+      `${label}.maxTurns`,
+      MIN_SWARM_MAX_TURNS,
+      MAX_SWARM_MAX_TURNS,
+    );
+  }
+  if (raw.maxMembers !== undefined) {
+    out.maxMembers = assertBoundedSwarmLimitInt(
+      raw.maxMembers,
+      `${label}.maxMembers`,
+      MIN_SWARM_MAX_MEMBERS,
+      MAX_SWARM_MAX_MEMBERS,
+    );
+  }
+  if (raw.maxStallNudges !== undefined) {
+    out.maxStallNudges = assertBoundedSwarmLimitInt(
+      raw.maxStallNudges,
+      `${label}.maxStallNudges`,
+      MIN_SWARM_MAX_STALL_NUDGES,
+      MAX_SWARM_MAX_STALL_NUDGES,
+    );
+  }
+  if (raw.maxBodyChars !== undefined) {
+    out.maxBodyChars = assertBoundedSwarmLimitInt(
+      raw.maxBodyChars,
+      `${label}.maxBodyChars`,
+      MIN_SWARM_MAX_BODY_CHARS,
+      MAX_SWARM_MAX_BODY_CHARS,
+    );
+  }
+  return out;
+}
+
+export function resolveSwarmLimits(
+  base?: Partial<SwarmLimits>,
+  override?: SwarmLimitsOverride,
+): SwarmLimits {
+  return {
+    maxTurns: override?.maxTurns ?? base?.maxTurns ?? DEFAULT_SWARM_MAX_TURNS,
+    maxMembers:
+      override?.maxMembers ?? base?.maxMembers ?? DEFAULT_SWARM_MAX_MEMBERS,
+    maxStallNudges:
+      override?.maxStallNudges ??
+      base?.maxStallNudges ??
+      DEFAULT_SWARM_MAX_STALL_NUDGES,
+    maxBodyChars:
+      override?.maxBodyChars ??
+      base?.maxBodyChars ??
+      DEFAULT_SWARM_MAX_BODY_CHARS,
+  };
+}
+
+export function sanitizeSwarmLimits(raw: unknown): SwarmLimits | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const maxTurns =
+    typeof raw.maxTurns === 'number' &&
+    Number.isInteger(raw.maxTurns) &&
+    raw.maxTurns >= MIN_SWARM_MAX_TURNS &&
+    raw.maxTurns <= MAX_SWARM_MAX_TURNS
+      ? raw.maxTurns
+      : DEFAULT_SWARM_MAX_TURNS;
+  const maxMembers =
+    typeof raw.maxMembers === 'number' &&
+    Number.isInteger(raw.maxMembers) &&
+    raw.maxMembers >= MIN_SWARM_MAX_MEMBERS &&
+    raw.maxMembers <= MAX_SWARM_MAX_MEMBERS
+      ? raw.maxMembers
+      : DEFAULT_SWARM_MAX_MEMBERS;
+  const maxStallNudges =
+    typeof raw.maxStallNudges === 'number' &&
+    Number.isInteger(raw.maxStallNudges) &&
+    raw.maxStallNudges >= MIN_SWARM_MAX_STALL_NUDGES &&
+    raw.maxStallNudges <= MAX_SWARM_MAX_STALL_NUDGES
+      ? raw.maxStallNudges
+      : DEFAULT_SWARM_MAX_STALL_NUDGES;
+  const maxBodyChars =
+    typeof raw.maxBodyChars === 'number' &&
+    Number.isInteger(raw.maxBodyChars) &&
+    raw.maxBodyChars >= MIN_SWARM_MAX_BODY_CHARS &&
+    raw.maxBodyChars <= MAX_SWARM_MAX_BODY_CHARS
+      ? raw.maxBodyChars
+      : DEFAULT_SWARM_MAX_BODY_CHARS;
+  return { maxTurns, maxMembers, maxStallNudges, maxBodyChars };
+}
+
 export function validateWorkerSettings(raw: unknown): WorkerSettings {
   if (!isPlainRecord(raw)) {
     throw new HttpError(
@@ -1130,6 +1296,13 @@ export function validateWorkerSettings(raw: unknown): WorkerSettings {
     raw.builtinProfileOverrides,
   );
   const worktreeRoot = validateOptionalWorktreeRoot(raw.worktreeRoot);
+  const swarmLimits =
+    raw.swarmLimits !== undefined
+      ? resolveSwarmLimits(
+          undefined,
+          validateSwarmLimitsOverride(raw.swarmLimits, 'workers.swarmLimits'),
+        )
+      : undefined;
   return {
     routingPolicy,
     concurrency,
@@ -1138,6 +1311,7 @@ export function validateWorkerSettings(raw: unknown): WorkerSettings {
       ? { builtinProfileOverrides }
       : {}),
     ...(worktreeRoot !== undefined ? { worktreeRoot } : {}),
+    ...(swarmLimits !== undefined ? { swarmLimits } : {}),
   };
 }
 
@@ -1303,6 +1477,7 @@ export function sanitizeStoredWorkerSettings(raw: unknown): WorkerSettings {
       worktreeRoot = trimmed;
     }
   }
+  const swarmLimits = sanitizeSwarmLimits(raw.swarmLimits);
 
   return {
     routingPolicy,
@@ -1312,5 +1487,6 @@ export function sanitizeStoredWorkerSettings(raw: unknown): WorkerSettings {
       ? { builtinProfileOverrides }
       : {}),
     ...(worktreeRoot !== undefined ? { worktreeRoot } : {}),
+    ...(swarmLimits !== undefined ? { swarmLimits } : {}),
   };
 }

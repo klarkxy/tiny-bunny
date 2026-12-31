@@ -9,10 +9,13 @@ import { afterEach, describe, it } from 'node:test';
 import { IPC_CHANNELS } from '../src/channels.ts';
 import { CoreManager } from '../src/core-manager.ts';
 import {
+  assertRetainedWorktreeCleanupOptions,
   assertSafePathSegment,
   assertSwarmDecisionReply,
   assertSwarmDecisionsOptions,
   assertSwarmDeleteOptions,
+  assertSwarmFinishSummary,
+  assertSwarmLimitsOverride,
   assertSwarmMessagesQuery,
   assertSwarmPostMessagePayload,
   assertSwarmStartInput,
@@ -179,7 +182,12 @@ async function startMockWorkerSwarmCoreServer(ownerToken: string) {
 
     if (
       (req.method === 'GET' && url.pathname === '/v1/swarms/sw-demo%3A1') ||
-      (req.method === 'POST' && url.pathname === '/v1/swarms/sw-demo%3A1/stop')
+      (req.method === 'POST' &&
+        url.pathname === '/v1/swarms/sw-demo%3A1/stop') ||
+      (req.method === 'POST' &&
+        url.pathname === '/v1/swarms/sw-demo%3A1/finish') ||
+      (req.method === 'POST' &&
+        url.pathname === '/v1/swarms/sw-demo%3A1/members/mem-1%3Aa/kill')
     ) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
@@ -189,7 +197,11 @@ async function startMockWorkerSwarmCoreServer(ownerToken: string) {
             mode: 'team',
             title: 'Demo',
             goal: 'Ship M-S3',
-            status: req.method === 'POST' ? 'stopped' : 'active',
+            status: url.pathname.endsWith('/finish')
+              ? 'completed'
+              : url.pathname.endsWith('/stop')
+                ? 'stopped'
+                : 'active',
             sourceConversationId: 'bunny',
             rootWorkspacePath: '/repo',
             createdAt: '2026-04-12T00:00:00.000Z',
@@ -208,6 +220,80 @@ async function startMockWorkerSwarmCoreServer(ownerToken: string) {
           },
           pendingDecisions: 0,
           lastSeq: 0,
+        }),
+      );
+      return;
+    }
+
+    if (
+      req.method === 'POST' &&
+      url.pathname === '/v1/swarms/sw-demo%3A1/members/mem-1%3Aa/stop'
+    ) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'mem-1:a',
+          swarmId: 'sw-demo:1',
+          name: 'worker-1',
+          role: 'worker',
+          brief: 'Do work',
+          profileId: 'builtin:worker',
+          backendKind: 'builtin',
+          access: 'read-write',
+          workspaceKind: 'share',
+          workspaceLifecycle: 'active',
+          state: 'stopped',
+          stopReason: 'manual',
+          generation: 2,
+          createdAt: '2026-04-12T00:00:00.000Z',
+          updatedAt: '2026-04-12T00:00:00.000Z',
+        }),
+      );
+      return;
+    }
+
+    if (
+      req.method === 'GET' &&
+      url.pathname === '/v1/workers/retained-worktrees'
+    ) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          worktrees: [
+            {
+              id: 'rwt-1:a',
+              swarmId: 'sw-demo:1',
+              swarmTitle: 'Demo',
+              memberId: 'mem-1:a',
+              memberName: 'worker-1',
+              sourceWorkspacePath: '/repo',
+              worktreePath: '/worktrees/wt-1',
+              branch: 'tb/sw-demo/worker-1',
+              reason: 'dirty',
+              retainedAt: '2026-04-12T00:00:00.000Z',
+              existsOnDisk: true,
+              hasActiveOwner: false,
+              dirty: true,
+              unmergedCommits: 0,
+              inspectionFailed: false,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+
+    if (
+      req.method === 'POST' &&
+      url.pathname === '/v1/workers/retained-worktrees/rwt-1%3Aa/cleanup'
+    ) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'rwt-1:a',
+          worktreePath: '/worktrees/wt-1',
+          cleaned: true,
+          forced: true,
         }),
       );
       return;
@@ -326,7 +412,7 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
     }
   });
 
-  it('registers all 15 unique Worker & Swarm IPC channel names without collisions', () => {
+  it('registers all 20 unique Worker & Swarm IPC channel names without collisions', () => {
     const channelValues = Object.values(IPC_CHANNELS);
     assert.equal(
       new Set(channelValues).size,
@@ -340,20 +426,28 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
       IPC_CHANNELS.workersGetConcurrency,
       IPC_CHANNELS.workersUpdateConcurrency,
       IPC_CHANNELS.workersListAdapters,
+      IPC_CHANNELS.workersListRetainedWorktrees,
+      IPC_CHANNELS.workersCleanupRetainedWorktree,
       IPC_CHANNELS.swarmList,
       IPC_CHANNELS.swarmStart,
       IPC_CHANNELS.swarmGet,
       IPC_CHANNELS.swarmListMessages,
       IPC_CHANNELS.swarmPostMessage,
       IPC_CHANNELS.swarmStop,
+      IPC_CHANNELS.swarmFinish,
+      IPC_CHANNELS.swarmMemberStop,
+      IPC_CHANNELS.swarmMemberKill,
       IPC_CHANNELS.swarmDelete,
       IPC_CHANNELS.swarmListDecisions,
       IPC_CHANNELS.swarmReplyDecision,
     ];
-    assert.equal(expectedNewChannels.length, 15);
+    assert.equal(expectedNewChannels.length, 20);
     for (const ch of expectedNewChannels) {
       assert.match(ch, /^tiny-bunny:(workers|swarm):[a-z-]+$/u);
     }
+    assert.equal(IPC_CHANNELS.swarmMemberStop, 'tiny-bunny:swarm:member-stop');
+    assert.equal(IPC_CHANNELS.swarmMemberKill, 'tiny-bunny:swarm:member-kill');
+    assert.equal(IPC_CHANNELS.swarmFinish, 'tiny-bunny:swarm:finish');
   });
 
   it('rejects path traversal, spoofed author fields, allowAlways, and out-of-range concurrency payloads', () => {
@@ -537,6 +631,33 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
       pendingOnly: true,
     });
 
+    // WP-C limits, finish summary, and retained worktree cleanup validators
+    assert.deepEqual(
+      assertSwarmLimitsOverride({
+        maxTurns: 30,
+        maxMembers: 6,
+        maxStallNudges: 2,
+        maxBodyChars: 8000,
+      }),
+      {
+        maxTurns: 30,
+        maxMembers: 6,
+        maxStallNudges: 2,
+        maxBodyChars: 8000,
+      },
+    );
+    assert.throws(() => assertSwarmLimitsOverride({ maxTurns: 0 }));
+    assert.throws(() => assertSwarmLimitsOverride({ maxMembers: 65 }));
+    assert.throws(() => assertSwarmLimitsOverride({ unknown: 1 }));
+    assert.equal(assertSwarmFinishSummary('Done!'), 'Done!');
+    assert.equal(assertSwarmFinishSummary(undefined), undefined);
+    assert.throws(() => assertSwarmFinishSummary(123));
+    assert.deepEqual(assertRetainedWorktreeCleanupOptions({ force: true }), {
+      force: true,
+    });
+    assert.throws(() => assertRetainedWorktreeCleanupOptions({ force: 'yes' }));
+    assert.throws(() => assertRetainedWorktreeCleanupOptions({ extra: true }));
+
     // Defense-in-depth adapter probe sanitization
     const sanitized = sanitizePublicExternalWorkerProbe({
       backendId: 'acp:claude',
@@ -552,7 +673,7 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
     assert.equal('resolvedExecutable' in sanitized, false);
   });
 
-  it('CoreManager proxies all 15 Worker & Swarm endpoints with encoded IDs and strips resolvedExecutable', async () => {
+  it('CoreManager proxies all 20 Worker & Swarm endpoints with encoded IDs and strips resolvedExecutable', async () => {
     const dataDir = mkdtempSync(path.join(tmpdir(), 'tiny-bunny-ws-cm-'));
     cleanupDirs.push(dataDir);
     const srv = await startMockWorkerSwarmCoreServer('tok-ws-1');
@@ -604,6 +725,18 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
     await cm.listSwarmDecisions('sw-demo:1', { pendingOnly: true });
     await cm.replySwarmDecision('sw-demo:1', 'dec-1:a', 'allow-once');
     await cm.stopSwarm('sw-demo:1');
+    const finishedSnap = await cm.finishSwarm('sw-demo:1', 'All verified');
+    assert.equal(finishedSnap.swarm.status, 'completed');
+    const stoppedMember = await cm.stopSwarmMember('sw-demo:1', 'mem-1:a');
+    assert.equal(stoppedMember.id, 'mem-1:a');
+    await cm.killSwarmMember('sw-demo:1', 'mem-1:a');
+    const retained = await cm.listRetainedWorktrees();
+    assert.equal(retained.length, 1);
+    assert.equal(retained[0]?.id, 'rwt-1:a');
+    const cleaned = await cm.cleanupRetainedWorktree('rwt-1:a', {
+      force: true,
+    });
+    assert.equal(cleaned.cleaned, true);
     await cm.deleteSwarm('sw-demo:1', { force: true });
 
     // Path traversal blocked before issuing HTTP requests
@@ -611,6 +744,9 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
     await assert.rejects(() =>
       cm.replySwarmDecision('sw-demo:1', '../bad', 'deny'),
     );
+    await assert.rejects(() => cm.stopSwarmMember('sw-demo:1', '../evil'));
+    await assert.rejects(() => cm.killSwarmMember('sw-demo:1', 'a/b'));
+    await assert.rejects(() => cm.cleanupRetainedWorktree('../wt'));
 
     const recordedPaths = srv.requests.map(
       (r) => `${r.method} ${r.pathWithQuery}`,
@@ -621,6 +757,12 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
     assert.ok(recordedPaths.includes('GET /v1/workers/concurrency'));
     assert.ok(recordedPaths.includes('PUT /v1/workers/concurrency'));
     assert.ok(recordedPaths.includes('GET /v1/workers/adapters'));
+    assert.ok(recordedPaths.includes('GET /v1/workers/retained-worktrees'));
+    assert.ok(
+      recordedPaths.includes(
+        'POST /v1/workers/retained-worktrees/rwt-1%3Aa/cleanup',
+      ),
+    );
     assert.ok(recordedPaths.includes('GET /v1/swarms'));
     assert.ok(recordedPaths.includes('POST /v1/swarms'));
     assert.ok(recordedPaths.includes('GET /v1/swarms/sw-demo%3A1'));
@@ -639,6 +781,17 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
       recordedPaths.includes('POST /v1/swarms/sw-demo%3A1/decisions/dec-1%3Aa'),
     );
     assert.ok(recordedPaths.includes('POST /v1/swarms/sw-demo%3A1/stop'));
+    assert.ok(recordedPaths.includes('POST /v1/swarms/sw-demo%3A1/finish'));
+    assert.ok(
+      recordedPaths.includes(
+        'POST /v1/swarms/sw-demo%3A1/members/mem-1%3Aa/stop',
+      ),
+    );
+    assert.ok(
+      recordedPaths.includes(
+        'POST /v1/swarms/sw-demo%3A1/members/mem-1%3Aa/kill',
+      ),
+    );
     assert.ok(
       recordedPaths.includes('DELETE /v1/swarms/sw-demo%3A1?force=true'),
     );

@@ -2,6 +2,7 @@ export {
   assertBroadcastAllowed,
   assertNoIdentitySpoofFields,
   buildShardedMemberNames,
+  DEFAULT_REFLOW_MAX_BYTES,
   extractMentions,
   FORBIDDEN_IDENTITY_SPOOF_FIELDS,
   formatDirectWorkerPrompt,
@@ -10,10 +11,12 @@ export {
   formatTeamInitialBriefPrompt,
   MEMBER_NAME_PATTERN,
   type MentionResolutionMember,
+  RESTART_RESUME_PROMPT_PREFIX,
   resolveMentionRecipientIds,
   type SwarmCompletionReflowPayload,
   type SwarmReflowWorktreeSummary,
   stripCodeBlocksAndInlineCode,
+  truncateBoardBody,
   validateSwarmMemberName,
 } from './board.js';
 export {
@@ -57,6 +60,7 @@ export {
 export {
   type ClaimedDeliveryBatchItem,
   computeSwarmMemberCounts,
+  type StoredRetainedWorktree,
   type SwarmDeliveryRecord,
   type SwarmMemberInternalRecord,
   type SwarmRestartRecoveryReport,

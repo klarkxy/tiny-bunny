@@ -112,6 +112,9 @@ import type {
   QuestionResponse,
   RealtimeChatBridge,
   ReorderQueuedMessagesInput,
+  RetainedWorktreeCleanupInput,
+  RetainedWorktreeCleanupResult,
+  RetainedWorktreeRecord,
   SendConversationInput,
   SendConversationResult,
   Settings,
@@ -119,6 +122,7 @@ import type {
   ShellState,
   SwarmDecisionRecord,
   SwarmDeleteResult,
+  SwarmMemberRecord,
   SwarmMessage,
   SwarmPostMessageInput,
   SwarmSnapshot,
@@ -1275,6 +1279,21 @@ const bridge: BunnyBridge = {
     return ipcRenderer.invoke(IPC_CHANNELS.workersListAdapters);
   },
 
+  listRetainedWorktrees(): Promise<readonly RetainedWorktreeRecord[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.workersListRetainedWorktrees);
+  },
+
+  cleanupRetainedWorktree(
+    id: string,
+    options?: RetainedWorktreeCleanupInput,
+  ): Promise<RetainedWorktreeCleanupResult> {
+    return ipcRenderer.invoke(
+      IPC_CHANNELS.workersCleanupRetainedWorktree,
+      id,
+      options,
+    );
+  },
+
   listSwarms(): Promise<readonly SwarmSummary[]> {
     return ipcRenderer.invoke(IPC_CHANNELS.swarmList);
   },
@@ -1313,6 +1332,21 @@ const bridge: BunnyBridge = {
 
   stopSwarm(id: string): Promise<SwarmSnapshot> {
     return ipcRenderer.invoke(IPC_CHANNELS.swarmStop, id);
+  },
+
+  finishSwarm(id: string, summary?: string): Promise<SwarmSnapshot> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmFinish, id, summary);
+  },
+
+  stopSwarmMember(
+    swarmId: string,
+    memberId: string,
+  ): Promise<SwarmMemberRecord> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmMemberStop, swarmId, memberId);
+  },
+
+  killSwarmMember(swarmId: string, memberId: string): Promise<SwarmSnapshot> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmMemberKill, swarmId, memberId);
   },
 
   deleteSwarm(

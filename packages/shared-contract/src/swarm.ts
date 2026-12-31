@@ -14,7 +14,16 @@ export type SwarmMemberState =
   'pending' | 'working' | 'waiting' | 'stopped' | 'killed';
 
 export type SwarmStopReason =
-  'restart' | 'manual' | 'failure' | 'completed' | null;
+  'restart' | 'manual' | 'failure' | 'completed' | 'limit' | null;
+
+export interface SwarmLimits {
+  readonly maxTurns: number;
+  readonly maxMembers: number;
+  readonly maxStallNudges: number;
+  readonly maxBodyChars: number;
+}
+
+export type SwarmLimitsOverride = Partial<SwarmLimits>;
 
 export type SwarmWorkspaceKind = 'inherit' | 'share';
 
@@ -40,6 +49,10 @@ export interface SwarmRecord {
   readonly title: string;
   readonly goal: string;
   readonly status: SwarmStatus;
+  readonly stopReason?: SwarmStopReason;
+  readonly limits?: SwarmLimits;
+  readonly turnCount?: number;
+  readonly stallNudgeCount?: number;
   readonly coordinatorMemberId?: string;
   readonly sourceConversationId: string;
   readonly rootWorkspacePath: string;
@@ -156,6 +169,11 @@ export interface SwarmStartInput {
   readonly workspace?: SwarmWorkspaceKind;
   readonly priority?: SwarmPriority;
   readonly workerName?: string;
+  readonly limits?: SwarmLimitsOverride;
+}
+
+export interface SwarmFinishInput {
+  readonly summary?: string;
 }
 
 export interface SwarmAddMemberInput {

@@ -6,6 +6,7 @@ import type {
   SwarmDecisionRecord,
   SwarmDecisionResolveInput,
   SwarmDeleteResult,
+  SwarmFinishInput,
   SwarmMemberRecord,
   SwarmMessage,
   SwarmMessagesQuery,
@@ -46,6 +47,11 @@ export interface CoreSwarmApi {
   };
   'POST /v1/swarms/:id/stop': {
     params: { id: string };
+    response: SwarmSnapshot;
+  };
+  'POST /v1/swarms/:id/finish': {
+    params: { id: string };
+    body?: SwarmFinishInput;
     response: SwarmSnapshot;
   };
   'DELETE /v1/swarms/:id': {

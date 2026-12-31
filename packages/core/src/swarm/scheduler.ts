@@ -28,6 +28,7 @@ import {
   formatDirectWorkerPrompt,
   formatInboxBatchPrompt,
   formatTeamInitialBriefPrompt,
+  RESTART_RESUME_PROMPT_PREFIX,
 } from './board.js';
 import type { SwarmDecisionInbox } from './decision-inbox.js';
 import {
@@ -55,6 +56,16 @@ export interface SwarmSchedulerHooks {
     readonly result: WorkerRunResult;
     readonly postedDuringRun: boolean;
     readonly diffStat?: string;
+  }) => void;
+  readonly onTeamMemberFailed?: (input: {
+    readonly swarmId: string;
+    readonly member: SwarmMemberInternalRecord;
+    readonly error: string;
+  }) => void;
+  readonly onTurnLimitReached?: (input: {
+    readonly swarmId: string;
+    readonly turnCount: number;
+    readonly maxTurns: number;
   }) => void;
   readonly isMemberSwitching?: (memberId: string) => boolean;
   readonly hasUnthrottledPendingDelivery?: (
@@ -304,6 +315,8 @@ export class SwarmScheduler {
   /** Tracks unconfirmed runs detached from deleted swarms so `unconfirmedRuns` stays clean while reaper/shutdown still reclaim them. */
   private readonly orphanedRuns = new Map<string, ActiveMemberRun>();
   private readonly memberLastCompletedSeq = new Map<string, number>();
+  /** Tracks members paused by restart recovery so their first resumed turn prepends a workspace-verification notice. */
+  private readonly pendingRestartNoticeMemberIds = new Set<string>();
   private readonly pendingRecoveryTimers = new Set<
     ReturnType<typeof setTimeout>
   >();
@@ -334,6 +347,11 @@ export class SwarmScheduler {
       options.isPidAlive ??
       ((pid: number) => this.workerService.processManager.isPidAlive(pid));
     this.now = options.now ?? (() => Date.now());
+    if (!this.store.isClosed()) {
+      for (const memberId of this.store.listRestartStoppedMemberIds()) {
+        this.pendingRestartNoticeMemberIds.add(memberId);
+      }
+    }
   }
 
   setBuiltinDriverOverride(driver: WorkerDriver | undefined): void {
@@ -765,6 +783,7 @@ export class SwarmScheduler {
     const memberSet = new Set(memberIds);
     for (const memberId of memberSet) {
       this.memberLastCompletedSeq.delete(memberId);
+      this.pendingRestartNoticeMemberIds.delete(memberId);
     }
     for (const [memberId, entry] of [...this.unconfirmedRuns.entries()]) {
       if (entry.swarmId !== swarmId && !memberSet.has(memberId)) continue;
@@ -1038,6 +1057,12 @@ export class SwarmScheduler {
     let claimed: readonly ClaimedDeliveryBatchItem[];
     let turnRequest: WorkerTurnRequest;
     let driverHooks: WorkerDriverHooks;
+    let turnBudget: {
+      readonly allowed: boolean;
+      readonly turnCount: number;
+      readonly maxTurns: number;
+    };
+    let resumedAfterRestart = false;
 
     try {
       // Re-read member & swarm state after queueing to verify generation and active status.
@@ -1056,6 +1081,9 @@ export class SwarmScheduler {
       }
       latestSwarm = recheckedSwarm;
       member = latestMember;
+      resumedAfterRestart =
+        member.stopReason === 'restart' ||
+        this.pendingRestartNoticeMemberIds.has(member.id);
 
       // 2. Atomically claim pending deliveries (`pending -> dispatched`).
       claimed = this.store.claimPendingDeliveries(member.id, entry.runId);
@@ -1071,6 +1099,32 @@ export class SwarmScheduler {
       }
 
       entry.claimedDeliveryIds = claimed.map((item) => item.delivery.id);
+
+      // Enforce per-swarm `maxTurns` BEFORE launching the turn.
+      turnBudget = this.store.incrementSwarmTurnCountIfUnderLimit(
+        latestSwarm.id,
+      );
+      if (!turnBudget.allowed) {
+        this.store.revertDeliveriesToPending(entry.claimedDeliveryIds);
+        const cleared = this.store.updateMember(member.id, {
+          queuePosition: null,
+          blockedBy: null,
+        });
+        if (cleared) this.emitMemberUpdated(cleared);
+        lease.release();
+        entry.suppressImmediateFollowup = true;
+        try {
+          this.hooks.onTurnLimitReached?.({
+            swarmId: latestSwarm.id,
+            turnCount: turnBudget.turnCount,
+            maxTurns: turnBudget.maxTurns,
+          });
+        } catch {
+          // Isolate limit callback failures.
+        }
+        return;
+      }
+
       entry.phase = 'running';
 
       const workingMember = this.store.updateMember(member.id, {
@@ -1092,6 +1146,7 @@ export class SwarmScheduler {
         member,
         effectiveWorkspaceDir,
         claimed,
+        resumedAfterRestart,
       );
 
       turnRequest = {
@@ -1268,6 +1323,9 @@ export class SwarmScheduler {
     }
 
     entry.handle = handle;
+    if (resumedAfterRestart) {
+      this.pendingRestartNoticeMemberIds.delete(member.id);
+    }
     this.attachHandleDoneObserver(entry, handle);
     if (
       handle.sessionId &&
@@ -1432,6 +1490,26 @@ export class SwarmScheduler {
         } catch {
           // Isolate completion callback failures from scheduler state machine.
         }
+        // If this turn reached `maxTurns` and the swarm is still active (i.e. coordinator did
+        // not call `finish` during this turn), transition swarm to `stopped(limit)` + reflow!
+        if (
+          !this.store.isClosed() &&
+          turnBudget.turnCount >= turnBudget.maxTurns
+        ) {
+          const afterTurnSwarm = this.store.getSwarm(postSwarm.id);
+          if (afterTurnSwarm?.status === 'active') {
+            entry.suppressImmediateFollowup = true;
+            try {
+              this.hooks.onTurnLimitReached?.({
+                swarmId: postSwarm.id,
+                turnCount: turnBudget.turnCount,
+                maxTurns: turnBudget.maxTurns,
+              });
+            } catch {
+              // Isolate limit callback failures.
+            }
+          }
+        }
       }
       return;
     }
@@ -1439,29 +1517,41 @@ export class SwarmScheduler {
     if (result.status === 'aborted') {
       // Aborted without explicit manual stop/kill -> leave deliveries pending if shutting down,
       // otherwise mark failed/stopped cleanly.
+      const abortMessage = result.error ?? 'Worker turn was aborted.';
       const updated = this.store.updateMember(postMember.id, {
         state: 'stopped',
         stopReason: 'failure',
         activeRunId: null,
         queuePosition: null,
         blockedBy: null,
-        lastError: result.error ?? 'Worker turn was aborted.',
+        lastError: abortMessage,
       });
+      const finalMember = updated ?? postMember;
       if (updated) this.emitMemberUpdated(updated);
       this.store.cancelDeliveriesForMember(postMember.id);
       if (postSwarm.mode === 'direct-worker') {
         try {
           this.hooks.onDirectWorkerFinished?.({
             swarmId: postSwarm.id,
-            member: updated ?? postMember,
+            member: finalMember,
             result: {
               ...result,
               status: 'failed',
-              error: result.error ?? 'Worker turn was aborted.',
+              error: abortMessage,
             },
           });
         } catch {
           // Isolate completion callback failures from scheduler state machine.
+        }
+      } else {
+        try {
+          this.hooks.onTeamMemberFailed?.({
+            swarmId: postSwarm.id,
+            member: finalMember,
+            error: abortMessage,
+          });
+        } catch {
+          // Isolate failure callback errors from scheduler state machine.
         }
       }
       return;
@@ -1503,6 +1593,16 @@ export class SwarmScheduler {
       } catch {
         // Isolate completion callback failures from scheduler state machine.
       }
+    } else {
+      try {
+        this.hooks.onTeamMemberFailed?.({
+          swarmId: swarm.id,
+          member: finalMember,
+          error: errorMessage,
+        });
+      } catch {
+        // Isolate failure callback errors from scheduler state machine.
+      }
     }
   }
 
@@ -1535,6 +1635,16 @@ export class SwarmScheduler {
       } catch {
         // Isolate completion callback failures from scheduler state machine.
       }
+    } else {
+      try {
+        this.hooks.onTeamMemberFailed?.({
+          swarmId: swarm.id,
+          member: finalMember,
+          error: errorMessage,
+        });
+      } catch {
+        // Isolate failure callback errors from scheduler state machine.
+      }
     }
   }
 
@@ -1543,6 +1653,7 @@ export class SwarmScheduler {
     member: SwarmMemberInternalRecord,
     workspacePath: string,
     claimed: readonly ClaimedDeliveryBatchItem[],
+    resumedAfterRestart = false,
   ): string {
     const first = claimed[0];
     const briefItem = claimed.find((c) => c.message.kind === 'brief');
@@ -1551,8 +1662,9 @@ export class SwarmScheduler {
       this.store.hasDeliveredDeliveryForMember(member.id);
     const isInitialBrief = briefItem !== undefined && !hasCompletedBefore;
 
+    let body: string;
     if (swarm.mode === 'direct-worker') {
-      return formatDirectWorkerPrompt({
+      body = formatDirectWorkerPrompt({
         title: swarm.title,
         goal: briefItem?.message.body ?? first?.message.body ?? member.brief,
         workerName: member.name,
@@ -1561,16 +1673,14 @@ export class SwarmScheduler {
         ...(member.branch ? { branch: member.branch } : {}),
         access: member.access,
       });
-    }
-
-    if (isInitialBrief && briefItem) {
+    } else if (isInitialBrief && briefItem) {
       const parentName = member.parentMemberId
         ? this.store.getMemberInternal(member.parentMemberId)?.name
         : undefined;
       const additionalMessages = claimed
         .filter((c) => c.delivery.id !== briefItem.delivery.id)
         .map((c) => c.message);
-      return formatTeamInitialBriefPrompt({
+      body = formatTeamInitialBriefPrompt({
         swarmTitle: swarm.title,
         swarmGoal: swarm.goal,
         memberName: member.name,
@@ -1584,14 +1694,18 @@ export class SwarmScheduler {
         ...(parentName ? { parentName } : {}),
         ...(additionalMessages.length > 0 ? { additionalMessages } : {}),
       });
+    } else {
+      body = formatInboxBatchPrompt({
+        swarmTitle: swarm.title,
+        memberName: member.name,
+        role: member.role,
+        messages: claimed.map((c) => c.message),
+      });
     }
 
-    return formatInboxBatchPrompt({
-      swarmTitle: swarm.title,
-      memberName: member.name,
-      role: member.role,
-      messages: claimed.map((c) => c.message),
-    });
+    return resumedAfterRestart
+      ? `${RESTART_RESUME_PROMPT_PREFIX}\n\n${body}`
+      : body;
   }
 
   /**
@@ -1788,7 +1902,22 @@ export class SwarmScheduler {
     if (this.store.isClosed()) {
       return { revertedDeliveries: 0, pausedMembers: 0 };
     }
-    return this.store.revertDispatchedToPendingForShutdown();
+    const unconfirmedRunIds: string[] = [];
+    const unconfirmedMemberIds: string[] = [];
+    for (const active of toAbort) {
+      const confirmed =
+        !active.handle ||
+        active.cancelConfirmed ||
+        (active.doneSettled && !active.doneUnconfirmedExit);
+      if (!confirmed) {
+        unconfirmedRunIds.push(active.runId);
+        unconfirmedMemberIds.push(active.memberId);
+      }
+    }
+    return this.store.revertDispatchedToPendingForShutdown({
+      excludeRunIds: unconfirmedRunIds,
+      excludeMemberIds: unconfirmedMemberIds,
+    });
   }
 
   /** Waits for all currently active/queued member runs to settle (deterministic test helper). */

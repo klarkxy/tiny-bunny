@@ -1997,6 +1997,9 @@ export class TinyBunnyCoreEngine {
         this.runtimeHost?.cliService as unknown as
           | BuiltinPiCliServiceLike
           | undefined,
+      getBunnyRootSessionId: () => this.bunnyMainSessionId,
+      resolveSourceConversationId: (sessionId) =>
+        this.resolveConversationByRuntimeSessionId(sessionId)?.conversationId,
       onCompletionReflow: (payload) =>
         this.handleSwarmCompletionReflow(payload),
       onSwarmEvent: (event) => {
@@ -3036,42 +3039,70 @@ export class TinyBunnyCoreEngine {
     };
   }
 
+  private resolveSwarmReflowConversation(rawConversationId?: string): {
+    readonly source: Conversation;
+    readonly segmentId: string;
+  } {
+    const trimmed = rawConversationId?.trim();
+    if (trimmed?.startsWith('miniapp:')) {
+      const appId = trimmed.slice('miniapp:'.length).trim();
+      if (
+        appId &&
+        !FORBIDDEN_APP_KEYS.has(appId) &&
+        !appId.includes('/') &&
+        !appId.includes('\\') &&
+        !appId.startsWith('miniapp:')
+      ) {
+        const detail = this.ensureMiniAppDetail(appId);
+        return {
+          source: { kind: 'miniapp', appId },
+          segmentId: detail.segmentId,
+        };
+      }
+    }
+    return {
+      source: { kind: 'bunny' },
+      segmentId: this.state.bunny.segmentId,
+    };
+  }
+
   private handleSwarmCompletionReflow(
     payload: SwarmCompletionReflowPayload,
   ): void {
     if (this.closed) return;
     const now = new Date().toISOString();
-    const segmentId = this.state.bunny.segmentId;
+    const { source, segmentId } = this.resolveSwarmReflowConversation(
+      payload.sourceConversationId,
+    );
+    // WP-C4: Emit as a non-impersonating report/system notice (never `assistant/final` as Bunny),
+    // using `msg-swarm-<id>` as natural idempotency key for at-least-once reflow retries.
     const message: ChatMessage = {
       id: `msg-swarm-${payload.swarmId}`,
       at: now,
-      kind: 'assistant',
-      phase: 'final',
+      kind: 'notice',
+      tone: payload.status === 'failed' ? 'error' : 'info',
+      reportKind: 'swarm',
       text: payload.formattedMessage,
-      artifacts: [],
     };
-    this.appendConversationMessage({ kind: 'bunny' }, message, {
+    this.appendConversationMessage(source, message, {
       persist: false,
       emit: false,
     });
     const reportEntries = extractPureHistoryEntries(
-      { kind: 'bunny' },
+      source,
       segmentId,
       [message],
-      this.buildHistoryMetadata(
-        { kind: 'bunny' },
-        {
-          taskIdsByMessageId: { [message.id]: payload.swarmId },
-          entryKindsByMessageId: { [message.id]: 'report' },
-          persistProjectPin: false,
-        },
-      ),
+      this.buildHistoryMetadata(source, {
+        taskIdsByMessageId: { [message.id]: payload.swarmId },
+        entryKindsByMessageId: { [message.id]: 'report' },
+        persistProjectPin: false,
+      }),
     );
     this.stagePendingHistoryEntries(reportEntries, { persist: false });
     this.persistState();
     this.events.emit({
       type: 'message.upsert',
-      source: { kind: 'bunny' },
+      source,
       segmentId,
       message,
     });
@@ -3079,10 +3110,18 @@ export class TinyBunnyCoreEngine {
       this.archiveHistoryEntriesResilient(reportEntries),
     );
     const label = payload.mode === 'direct-worker' ? 'Worker' : 'Swarm';
+    const statusText =
+      payload.status === 'completed'
+        ? '已完成'
+        : payload.status === 'failed'
+          ? '执行失败'
+          : payload.stopReason === 'limit'
+            ? '因上限停止'
+            : '已停止';
     this.publishNotice({
       id: `notice-swarm-${payload.swarmId}`,
       at: now,
-      text: `${label} "${payload.title}" ${payload.status === 'completed' ? '已完成' : '执行失败'}`,
+      text: `${label} "${payload.title}" ${statusText}`,
       target: {
         kind: payload.status === 'completed' ? 'completed' : 'failed',
         taskId: payload.swarmId,

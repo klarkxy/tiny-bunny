@@ -576,7 +576,7 @@ export function createCoreHttpServer(
       return;
     }
 
-    // M-S1a Unified Worker profiles, 8-dim occupancy/concurrency, and public adapter probes
+    // M-S1a Unified Worker profiles, 8-dim occupancy/concurrency, public adapter probes & retained worktrees
     if (
       await handleWorkersHttpRoute({
         req,
@@ -584,6 +584,8 @@ export function createCoreHttpServer(
         method,
         pathname,
         workers: engine.workers,
+        swarm: engine.swarm,
+        decodeSegment,
         sendJson,
       })
     ) {

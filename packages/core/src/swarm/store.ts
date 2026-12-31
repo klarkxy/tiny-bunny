@@ -8,6 +8,7 @@ import type {
   SwarmDecisionRecord,
   SwarmDecisionState,
   SwarmDeliveryState,
+  SwarmLimits,
   SwarmMemberCounts,
   SwarmMemberRecord,
   SwarmMemberRole,
@@ -24,6 +25,11 @@ import type {
   WorkerAccessMode,
   WorkerTargetSpec,
 } from '@tiny-bunny/shared-contract';
+import {
+  DEFAULT_SWARM_LIMITS,
+  resolveSwarmLimits,
+  sanitizeSwarmLimits,
+} from '../workers/defaults.js';
 
 interface BetterSqlite3Statement {
   all(...params: unknown[]): unknown[];
@@ -90,6 +96,20 @@ export interface SwarmRestartRecoveryReport {
   readonly canceledDecisions: number;
 }
 
+export interface StoredRetainedWorktree {
+  readonly id: string;
+  readonly swarmId: string;
+  readonly swarmTitle: string;
+  readonly memberId: string;
+  readonly memberName: string;
+  readonly sourceWorkspacePath: string;
+  readonly worktreePath: string;
+  readonly branch?: string;
+  readonly baseRevision?: string;
+  readonly reason: string;
+  readonly retainedAt: string;
+}
+
 const SWARM_V2_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS swarms (
   id TEXT PRIMARY KEY,
@@ -97,6 +117,10 @@ CREATE TABLE IF NOT EXISTS swarms (
   title TEXT NOT NULL,
   goal TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('active', 'completed', 'stopped', 'failed')),
+  stop_reason TEXT CHECK (stop_reason IN ('restart', 'manual', 'failure', 'completed', 'limit') OR stop_reason IS NULL),
+  limits_json TEXT,
+  turn_count INTEGER NOT NULL DEFAULT 0,
+  stall_nudge_count INTEGER NOT NULL DEFAULT 0,
   coordinator_member_id TEXT,
   source_conversation_id TEXT NOT NULL,
   root_workspace_path TEXT NOT NULL,
@@ -126,7 +150,7 @@ CREATE TABLE IF NOT EXISTS members (
   base_revision TEXT,
   workspace_lifecycle TEXT NOT NULL CHECK (workspace_lifecycle IN ('active', 'retained', 'cleaned')),
   state TEXT NOT NULL CHECK (state IN ('pending', 'working', 'waiting', 'stopped', 'killed')),
-  stop_reason TEXT CHECK (stop_reason IN ('restart', 'manual', 'failure', 'completed') OR stop_reason IS NULL),
+  stop_reason TEXT CHECK (stop_reason IN ('restart', 'manual', 'failure', 'completed', 'limit') OR stop_reason IS NULL),
   generation INTEGER NOT NULL DEFAULT 1,
   runtime_session_id TEXT,
   active_run_id TEXT,
@@ -204,6 +228,22 @@ CREATE TABLE IF NOT EXISTS member_session_tombstones (
   member_id TEXT NOT NULL,
   recorded_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS retained_worktrees (
+  id TEXT PRIMARY KEY,
+  swarm_id TEXT NOT NULL,
+  swarm_title TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  member_name TEXT NOT NULL,
+  source_workspace_path TEXT NOT NULL,
+  worktree_path TEXT NOT NULL UNIQUE,
+  branch TEXT,
+  base_revision TEXT,
+  reason TEXT NOT NULL,
+  retained_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_retained_worktrees_swarm ON retained_worktrees(swarm_id);
 `;
 
 function openSwarmSqlite(dbPath: string): BetterSqlite3Database {
@@ -216,6 +256,34 @@ function openSwarmSqlite(dbPath: string): BetterSqlite3Database {
   db.pragma('foreign_keys = ON');
   db.pragma('busy_timeout = 5000');
   db.exec(SWARM_V2_SCHEMA_SQL);
+
+  // Idempotent column migrations for existing pre-WP-C swarm.sqlite files.
+  const swarmColumns = new Set(
+    (
+      db.prepare('PRAGMA table_info(swarms)').all() as Array<{
+        readonly name?: string;
+      }>
+    )
+      .map((c) => c.name)
+      .filter((n): n is string => typeof n === 'string'),
+  );
+  if (!swarmColumns.has('stop_reason')) {
+    db.exec('ALTER TABLE swarms ADD COLUMN stop_reason TEXT');
+  }
+  if (!swarmColumns.has('limits_json')) {
+    db.exec('ALTER TABLE swarms ADD COLUMN limits_json TEXT');
+  }
+  if (!swarmColumns.has('turn_count')) {
+    db.exec(
+      'ALTER TABLE swarms ADD COLUMN turn_count INTEGER NOT NULL DEFAULT 0',
+    );
+  }
+  if (!swarmColumns.has('stall_nudge_count')) {
+    db.exec(
+      'ALTER TABLE swarms ADD COLUMN stall_nudge_count INTEGER NOT NULL DEFAULT 0',
+    );
+  }
+
   return db;
 }
 
@@ -229,12 +297,23 @@ function parseJsonSafe<T>(raw: unknown, fallback: T): T {
 }
 
 function mapSwarmRow(row: Record<string, unknown>): SwarmRecord {
+  const parsedLimits =
+    sanitizeSwarmLimits(parseJsonSafe<unknown>(row.limits_json, undefined)) ??
+    DEFAULT_SWARM_LIMITS;
+  const stopReason =
+    typeof row.stop_reason === 'string' && row.stop_reason
+      ? (row.stop_reason as SwarmStopReason)
+      : null;
   return {
     id: String(row.id),
     mode: row.mode as SwarmMode,
     title: String(row.title),
     goal: String(row.goal),
     status: row.status as SwarmStatus,
+    stopReason,
+    limits: parsedLimits,
+    turnCount: Number(row.turn_count ?? 0),
+    stallNudgeCount: Number(row.stall_nudge_count ?? 0),
     ...(typeof row.coordinator_member_id === 'string' &&
     row.coordinator_member_id
       ? { coordinatorMemberId: row.coordinator_member_id }
@@ -247,6 +326,28 @@ function mapSwarmRow(row: Record<string, unknown>): SwarmRecord {
       : {}),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
+  };
+}
+
+function mapRetainedWorktreeRow(
+  row: Record<string, unknown>,
+): StoredRetainedWorktree {
+  return {
+    id: String(row.id),
+    swarmId: String(row.swarm_id),
+    swarmTitle: String(row.swarm_title),
+    memberId: String(row.member_id),
+    memberName: String(row.member_name),
+    sourceWorkspacePath: String(row.source_workspace_path),
+    worktreePath: String(row.worktree_path),
+    ...(typeof row.branch === 'string' && row.branch
+      ? { branch: row.branch }
+      : {}),
+    ...(typeof row.base_revision === 'string' && row.base_revision
+      ? { baseRevision: row.base_revision }
+      : {}),
+    reason: String(row.reason),
+    retainedAt: String(row.retained_at),
   };
 }
 
@@ -451,11 +552,23 @@ export function computeSwarmMemberCounts(
 export class SwarmStore {
   readonly dbPath: string;
   private db: BetterSqlite3Database;
+  private readonly memberAllowsLimitStopReason: boolean;
   private closed = false;
 
   constructor(dataDir: string, dbFilename = 'swarm.sqlite') {
     this.dbPath = path.join(dataDir, dbFilename);
     this.db = openSwarmSqlite(this.dbPath);
+    const membersDdl = this.db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'members'",
+      )
+      .get() as { readonly sql?: string } | undefined;
+    this.memberAllowsLimitStopReason =
+      typeof membersDdl?.sql === 'string' && membersDdl.sql.includes("'limit'");
+  }
+
+  supportsMemberLimitStopReason(): boolean {
+    return this.memberAllowsLimitStopReason;
   }
 
   isClosed(): boolean {
@@ -489,20 +602,23 @@ export class SwarmStore {
     readonly coordinatorMemberId?: string;
     readonly sourceConversationId: string;
     readonly rootWorkspacePath: string;
+    readonly limits?: SwarmLimits;
   }): SwarmRecord {
     const db = this.requireDb();
     const id = input.id ?? `sw-${randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
+    const limits = resolveSwarmLimits(input.limits);
     db.prepare(
       `INSERT INTO swarms (
-        id, mode, title, goal, status, coordinator_member_id,
-        source_conversation_id, root_workspace_path, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
+        id, mode, title, goal, status, stop_reason, limits_json, turn_count, stall_nudge_count,
+        coordinator_member_id, source_conversation_id, root_workspace_path, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'active', NULL, ?, 0, 0, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       input.mode,
       input.title,
       input.goal,
+      JSON.stringify(limits),
       input.coordinatorMemberId ?? null,
       input.sourceConversationId,
       input.rootWorkspacePath,
@@ -573,31 +689,89 @@ export class SwarmStore {
     swarmId: string,
     nextStatus: Exclude<SwarmStatus, 'active'>,
     summary?: string,
+    stopReason?: SwarmStopReason,
   ): SwarmRecord | undefined {
     if (this.closed) return undefined;
     const db = this.requireDb();
     const now = new Date().toISOString();
+    const effectiveStopReason: SwarmStopReason =
+      stopReason !== undefined
+        ? stopReason
+        : nextStatus === 'completed'
+          ? 'completed'
+          : nextStatus === 'failed'
+            ? 'failure'
+            : 'manual';
     const res = db
       .prepare(
         `UPDATE swarms
-         SET status = ?, summary = COALESCE(?, summary), updated_at = ?
+         SET status = ?, stop_reason = ?, summary = COALESCE(?, summary), updated_at = ?
          WHERE id = ? AND status = 'active'`,
       )
-      .run(nextStatus, summary ?? null, now, swarmId);
+      .run(nextStatus, effectiveStopReason, summary ?? null, now, swarmId);
     if (res.changes === 0) return undefined;
     return this.getSwarm(swarmId);
   }
 
   /**
-   * Lists terminal (`completed` | `failed`) swarms whose completion reflow was never claimed
-   * (e.g. process crashed between terminal transition and reflow claim).
+   * Atomically increments `turn_count` for an active swarm ONLY when `turn_count < limits.maxTurns`.
+   * Returns `{ allowed: false, turnCount, maxTurns }` when the limit has already been reached.
+   */
+  incrementSwarmTurnCountIfUnderLimit(swarmId: string): {
+    readonly allowed: boolean;
+    readonly turnCount: number;
+    readonly maxTurns: number;
+  } {
+    const db = this.requireDb();
+    const tx = db.transaction(() => {
+      const swarm = this.getSwarm(swarmId);
+      if (!swarm) {
+        return {
+          allowed: false,
+          turnCount: 0,
+          maxTurns: DEFAULT_SWARM_LIMITS.maxTurns,
+        };
+      }
+      const maxTurns = swarm.limits?.maxTurns ?? DEFAULT_SWARM_LIMITS.maxTurns;
+      const current = swarm.turnCount ?? 0;
+      if (current >= maxTurns) {
+        return { allowed: false, turnCount: current, maxTurns };
+      }
+      const nextCount = current + 1;
+      const now = new Date().toISOString();
+      db.prepare(
+        'UPDATE swarms SET turn_count = ?, updated_at = ? WHERE id = ?',
+      ).run(nextCount, now, swarmId);
+      return { allowed: true, turnCount: nextCount, maxTurns };
+    });
+    return tx.immediate();
+  }
+
+  incrementSwarmStallNudgeCount(swarmId: string): number {
+    const db = this.requireDb();
+    const tx = db.transaction(() => {
+      const now = new Date().toISOString();
+      db.prepare(
+        'UPDATE swarms SET stall_nudge_count = stall_nudge_count + 1, updated_at = ? WHERE id = ?',
+      ).run(now, swarmId);
+      const row = db
+        .prepare('SELECT stall_nudge_count FROM swarms WHERE id = ?')
+        .get(swarmId) as { readonly stall_nudge_count?: number } | undefined;
+      return Number(row?.stall_nudge_count ?? 0);
+    });
+    return tx.immediate();
+  }
+
+  /**
+   * Lists terminal (`completed` | `failed` | `stopped`) swarms whose completion reflow was never
+   * confirmed (`reflowed_at IS NULL`, e.g. process crashed or reflow failed prior to completion).
    */
   listTerminalSwarmsPendingReflow(): readonly SwarmRecord[] {
     const db = this.requireDb();
     const rows = db
       .prepare(
         `SELECT * FROM swarms
-         WHERE status IN ('completed', 'failed') AND reflowed_at IS NULL
+         WHERE status IN ('completed', 'failed', 'stopped') AND reflowed_at IS NULL
          ORDER BY updated_at ASC, id ASC`,
       )
       .all() as Record<string, unknown>[];
@@ -605,9 +779,10 @@ export class SwarmStore {
   }
 
   /**
-   * Atomically stamps `reflowed_at` once per swarm so completion reflow is strictly idempotent.
+   * Atomically stamps `reflowed_at` AFTER a completion reflow write has succeeded (at-least-once).
    */
-  claimCompletionReflow(swarmId: string): boolean {
+  markCompletionReflowed(swarmId: string): boolean {
+    if (this.closed) return false;
     const db = this.requireDb();
     const now = new Date().toISOString();
     const res = db
@@ -616,6 +791,13 @@ export class SwarmStore {
       )
       .run(now, now, swarmId);
     return res.changes > 0;
+  }
+
+  /**
+   * Backwards-compatible alias for `markCompletionReflowed`.
+   */
+  claimCompletionReflow(swarmId: string): boolean {
+    return this.markCompletionReflowed(swarmId);
   }
 
   deleteSwarm(swarmId: string): boolean {
@@ -651,6 +833,75 @@ export class SwarmStore {
       )
       .get(clean) as { readonly found?: number } | undefined;
     return Boolean(row?.found);
+  }
+
+  /**
+   * Atomically creates a Swarm row, its initial member (direct worker or team coordinator),
+   * and its initial brief message + pending delivery inside ONE IMMEDIATE SQLite transaction.
+   * Any mid-transaction failure rolls back completely so zero orphan swarm/member rows remain.
+   */
+  createSwarmWithInitialMemberAndBriefAtomic(input: {
+    readonly swarm: {
+      readonly id?: string;
+      readonly mode: SwarmMode;
+      readonly title: string;
+      readonly goal: string;
+      readonly coordinatorMemberId?: string;
+      readonly sourceConversationId: string;
+      readonly rootWorkspacePath: string;
+      readonly limits?: SwarmLimits;
+    };
+    readonly member: {
+      readonly id?: string;
+      readonly name: string;
+      readonly role: SwarmMemberRole;
+      readonly brief: string;
+      readonly parentMemberId?: string;
+      readonly groupId?: string;
+      readonly profileId: string;
+      readonly fallbackFromProfileId?: string;
+      readonly resolvedModel?: string;
+      readonly backendKind: SwarmBackendKind;
+      readonly target: WorkerTargetSpec;
+      readonly access: WorkerAccessMode;
+      readonly workspaceKind: SwarmWorkspaceKind;
+      readonly worktreePath?: string;
+      readonly branch?: string;
+      readonly baseRevision?: string;
+      readonly workspaceLifecycle?: SwarmWorkspaceLifecycle;
+      readonly state?: SwarmMemberState;
+      readonly priority?: SwarmPriority;
+    };
+    readonly brief: {
+      readonly author: string;
+      readonly authorType: 'user' | 'system';
+      readonly mentions: readonly string[];
+      readonly body: string;
+    };
+  }): {
+    readonly swarm: SwarmRecord;
+    readonly member: SwarmMemberInternalRecord;
+    readonly briefMessage: SwarmMessage;
+  } {
+    const db = this.requireDb();
+    const tx = db.transaction(() => {
+      const swarm = this.createSwarm(input.swarm);
+      const member = this.createMember({
+        swarmId: swarm.id,
+        ...input.member,
+      });
+      const { message: briefMessage } = this.appendMessageWithDeliveries({
+        swarmId: swarm.id,
+        author: input.brief.author,
+        authorType: input.brief.authorType,
+        kind: 'brief',
+        mentions: input.brief.mentions,
+        body: input.brief.body,
+        recipientMemberIds: [member.id],
+      });
+      return { swarm, member, briefMessage };
+    });
+    return tx.immediate();
   }
 
   /**
@@ -1283,11 +1534,17 @@ export class SwarmStore {
   }
 
   /**
-   * Graceful shutdown persistence invariant (PR #55 E3 fix):
-   * - Reverts ALL `dispatched` deliveries back to `pending` (NEVER `canceled`) so work resumes cleanly on restart.
-   * - Transitions `working` members in `active` swarms to `stopped` with `stop_reason = 'restart'`.
+   * Graceful shutdown persistence invariant (PR #55 E3 + WP-C12):
+   * - Reverts confirmed-cancel `dispatched` deliveries back to `pending` so work resumes cleanly on restart.
+   * - Does NOT revert unconfirmed-cancel runs (`excludeRunIds` / `excludeMemberIds`) back to `pending`;
+   *   instead marks those deliveries `canceled` and pauses those members as `stopped(stopReason = 'failure')`
+   *   so a potentially still-running process is never blindly re-dispatched on restart.
+   * - Transitions remaining `working` members in `active` swarms to `stopped` with `stop_reason = 'restart'`.
    */
-  revertDispatchedToPendingForShutdown(): {
+  revertDispatchedToPendingForShutdown(options?: {
+    readonly excludeRunIds?: readonly string[];
+    readonly excludeMemberIds?: readonly string[];
+  }): {
     readonly revertedDeliveries: number;
     readonly pausedMembers: number;
   } {
@@ -1295,8 +1552,43 @@ export class SwarmStore {
       return { revertedDeliveries: 0, pausedMembers: 0 };
     }
     const db = this.requireDb();
+    const excludeRunIds = [...new Set(options?.excludeRunIds ?? [])].filter(
+      Boolean,
+    );
+    const excludeMemberIds = [
+      ...new Set(options?.excludeMemberIds ?? []),
+    ].filter(Boolean);
+
     const tx = db.transaction(() => {
       const now = new Date().toISOString();
+
+      // 1. Unconfirmed-cancel runs MUST NOT revert to `pending`: cancel their dispatched deliveries
+      //    and mark their member rows stopped(failure) so restart never double-dispatches them.
+      if (excludeRunIds.length > 0) {
+        const runPh = excludeRunIds.map(() => '?').join(', ');
+        db.prepare(
+          `UPDATE deliveries
+           SET state = 'canceled', updated_at = ?
+           WHERE state = 'dispatched' AND run_id IN (${runPh})`,
+        ).run(now, ...excludeRunIds);
+      }
+      if (excludeMemberIds.length > 0) {
+        const memPh = excludeMemberIds.map(() => '?').join(', ');
+        db.prepare(
+          `UPDATE deliveries
+           SET state = 'canceled', updated_at = ?
+           WHERE state = 'dispatched' AND recipient_member_id IN (${memPh})`,
+        ).run(now, ...excludeMemberIds);
+        db.prepare(
+          `UPDATE members
+           SET state = 'stopped', stop_reason = 'failure', active_run_id = NULL,
+               queue_position = NULL, blocked_by_json = NULL,
+               last_error = 'Shutdown timed out with unconfirmed cancellation; delivery was not auto-requeued.',
+               updated_at = ?
+           WHERE state = 'working' AND id IN (${memPh})`,
+        ).run(now, ...excludeMemberIds);
+      }
+
       const delRes = db
         .prepare(
           `UPDATE deliveries
@@ -1334,6 +1626,125 @@ export class SwarmStore {
       };
     });
     return tx.immediate();
+  }
+
+  listRestartStoppedMemberIds(): readonly string[] {
+    if (this.closed) return [];
+    const db = this.requireDb();
+    const rows = db
+      .prepare(
+        `SELECT m.id FROM members m
+         JOIN swarms s ON s.id = m.swarm_id
+         WHERE s.status = 'active'
+           AND m.state = 'stopped'
+           AND m.stop_reason = 'restart'`,
+      )
+      .all() as Array<{ readonly id: string }>;
+    return rows.map((r) => String(r.id));
+  }
+
+  // --- Retained Worktrees Registry (WP-C11) ---
+
+  recordRetainedWorktree(input: {
+    readonly swarmId: string;
+    readonly swarmTitle: string;
+    readonly memberId: string;
+    readonly memberName: string;
+    readonly sourceWorkspacePath: string;
+    readonly worktreePath: string;
+    readonly branch?: string;
+    readonly baseRevision?: string;
+    readonly reason: string;
+  }): StoredRetainedWorktree {
+    const db = this.requireDb();
+    const existing = db
+      .prepare('SELECT * FROM retained_worktrees WHERE worktree_path = ?')
+      .get(input.worktreePath) as Record<string, unknown> | undefined;
+    const now = new Date().toISOString();
+    if (existing) {
+      const id = String(existing.id);
+      db.prepare(
+        `UPDATE retained_worktrees
+         SET swarm_id = ?, swarm_title = ?, member_id = ?, member_name = ?,
+             source_workspace_path = ?, branch = ?, base_revision = ?,
+             reason = ?, retained_at = ?
+         WHERE id = ?`,
+      ).run(
+        input.swarmId,
+        input.swarmTitle,
+        input.memberId,
+        input.memberName,
+        input.sourceWorkspacePath,
+        input.branch ?? null,
+        input.baseRevision ?? null,
+        input.reason,
+        now,
+        id,
+      );
+      const updated = this.getRetainedWorktree(id);
+      if (updated) return updated;
+    }
+    const id = `rwt-${randomUUID().slice(0, 12)}`;
+    db.prepare(
+      `INSERT INTO retained_worktrees (
+        id, swarm_id, swarm_title, member_id, member_name,
+        source_workspace_path, worktree_path, branch, base_revision,
+        reason, retained_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      input.swarmId,
+      input.swarmTitle,
+      input.memberId,
+      input.memberName,
+      input.sourceWorkspacePath,
+      input.worktreePath,
+      input.branch ?? null,
+      input.baseRevision ?? null,
+      input.reason,
+      now,
+    );
+    const created = this.getRetainedWorktree(id);
+    if (!created) {
+      throw new Error(`Failed to read back retained worktree "${id}".`);
+    }
+    return created;
+  }
+
+  getRetainedWorktree(id: string): StoredRetainedWorktree | undefined {
+    const db = this.requireDb();
+    const row = db
+      .prepare('SELECT * FROM retained_worktrees WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? mapRetainedWorktreeRow(row) : undefined;
+  }
+
+  listRetainedWorktrees(): readonly StoredRetainedWorktree[] {
+    const db = this.requireDb();
+    const rows = db
+      .prepare(
+        'SELECT * FROM retained_worktrees ORDER BY retained_at DESC, id DESC',
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map(mapRetainedWorktreeRow);
+  }
+
+  deleteRetainedWorktree(id: string): boolean {
+    if (this.closed) return false;
+    const db = this.requireDb();
+    const res = db
+      .prepare('DELETE FROM retained_worktrees WHERE id = ?')
+      .run(id);
+    return res.changes > 0;
+  }
+
+  deleteRetainedWorktreeByPath(worktreePath: string): boolean {
+    if (this.closed) return false;
+    const db = this.requireDb();
+    const res = db
+      .prepare('DELETE FROM retained_worktrees WHERE worktree_path = ?')
+      .run(worktreePath);
+    return res.changes > 0;
   }
 
   /**

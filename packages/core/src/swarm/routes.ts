@@ -178,6 +178,29 @@ export async function handleSwarmHttpRoute(
     return true;
   }
 
+  match = /^\/v1\/swarms\/([^/]+)\/finish$/u.exec(pathname);
+  if (match?.[1] && method === 'POST') {
+    const swarmId = decodeSegment(match[1]);
+    const rawBody = await readJsonBody(req);
+    let summary: string | undefined;
+    if (rawBody !== undefined && rawBody !== null) {
+      const body = requirePlainObject(rawBody, 'POST /v1/swarms/:id/finish');
+      if (body.summary !== undefined) {
+        if (typeof body.summary !== 'string') {
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            'Field "summary" must be a string.',
+          );
+        }
+        summary = body.summary;
+      }
+    }
+    const snapshot = await swarm.finishSwarm(swarmId, summary);
+    sendJson(res, 200, snapshot);
+    return true;
+  }
+
   match = /^\/v1\/swarms\/([^/]+)\/decisions$/u.exec(pathname);
   if (match?.[1] && method === 'GET') {
     const swarmId = decodeSegment(match[1]);

@@ -1,5 +1,6 @@
 import type { Timestamp } from './conversation.js';
 import type { Cursor } from './events.js';
+import type { SwarmLimits } from './swarm.js';
 import type { Task } from './workspace.js';
 
 export type ExternalBackendId =
@@ -149,6 +150,8 @@ export interface WorkerSettings {
    * Applied on Core startup; changes take effect after restarting Core.
    */
   readonly worktreeRoot?: string;
+  /** Optional default per-swarm limits (`maxTurns`, `maxMembers`, `maxStallNudges`, `maxBodyChars`). */
+  readonly swarmLimits?: SwarmLimits;
 }
 
 export interface WorkerBucketOccupancy {
@@ -225,6 +228,41 @@ export interface WorkerConcurrencyUpdateInput {
 export interface WorkerAdaptersResponse {
   /** Strictly Renderer-safe public adapter probes (never includes `resolvedExecutable`). */
   readonly adapters: readonly ExternalWorkerProbePublic[];
+}
+
+export interface RetainedWorktreeRecord {
+  readonly id: string;
+  readonly swarmId: string;
+  readonly swarmTitle: string;
+  readonly memberId: string;
+  readonly memberName: string;
+  readonly sourceWorkspacePath: string;
+  readonly worktreePath: string;
+  readonly branch?: string;
+  readonly baseRevision?: string;
+  readonly reason: string;
+  readonly retainedAt: Timestamp;
+  readonly existsOnDisk: boolean;
+  readonly hasActiveOwner: boolean;
+  readonly dirty: boolean;
+  readonly unmergedCommits: number;
+  readonly inspectionFailed: boolean;
+  readonly diffStat?: string;
+}
+
+export interface RetainedWorktreesResponse {
+  readonly worktrees: readonly RetainedWorktreeRecord[];
+}
+
+export interface RetainedWorktreeCleanupInput {
+  readonly force?: boolean;
+}
+
+export interface RetainedWorktreeCleanupResult {
+  readonly id: string;
+  readonly worktreePath: string;
+  readonly cleaned: boolean;
+  readonly forced: boolean;
 }
 
 /**

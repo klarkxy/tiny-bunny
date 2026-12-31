@@ -1,9 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
+  CoreRetainedWorktreeCleanupInput,
   CoreWorkerConcurrencyUpdateInput,
   CoreWorkerProfilesUpdateInput,
 } from '@tiny-bunny/core-contract';
 import { HttpError, readJsonBody } from '../server/validation.js';
+import type { SwarmService } from '../swarm/service.js';
 import type { WorkerService } from './service.js';
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -20,6 +22,8 @@ export interface WorkersHttpRouteContext {
   readonly method: string;
   readonly pathname: string;
   readonly workers: WorkerService;
+  readonly swarm?: SwarmService;
+  readonly decodeSegment?: (raw: string) => string;
   readonly sendJson: (
     res: ServerResponse,
     status: number,
@@ -126,6 +130,58 @@ export async function handleWorkersHttpRoute(
   if (pathname === '/v1/workers/adapters' && method === 'GET') {
     const adapters = await workers.probeAdaptersPublic();
     sendJson(res, 200, { adapters });
+    return true;
+  }
+
+  if (pathname === '/v1/workers/retained-worktrees' && method === 'GET') {
+    const worktrees = ctx.swarm ? ctx.swarm.listRetainedWorktrees() : [];
+    sendJson(res, 200, { worktrees });
+    return true;
+  }
+
+  const cleanupMatch =
+    /^\/v1\/workers\/retained-worktrees\/([^/]+)\/cleanup$/u.exec(pathname);
+  if (cleanupMatch?.[1] && method === 'POST') {
+    if (!ctx.swarm) {
+      throw new HttpError(
+        503,
+        'SWARM_UNAVAILABLE',
+        'Swarm retained worktree registry is unavailable.',
+      );
+    }
+    const worktreeId = ctx.decodeSegment
+      ? ctx.decodeSegment(cleanupMatch[1])
+      : decodeURIComponent(cleanupMatch[1]);
+    const raw = await readJsonBody(req);
+    let options: CoreRetainedWorktreeCleanupInput = {};
+    if (raw !== undefined && raw !== null) {
+      if (!isPlainRecord(raw)) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          'Retained worktree cleanup body must be an object.',
+        );
+      }
+      for (const key of Object.keys(raw)) {
+        if (key !== 'force') {
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            `Unexpected field "${key}" in retained worktree cleanup body.`,
+          );
+        }
+      }
+      if (raw.force !== undefined && typeof raw.force !== 'boolean') {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          'Field "force" must be a boolean.',
+        );
+      }
+      options = raw.force !== undefined ? { force: raw.force } : {};
+    }
+    const result = ctx.swarm.cleanupRetainedWorktree(worktreeId, options);
+    sendJson(res, 200, result);
     return true;
   }
 
