@@ -1351,11 +1351,11 @@ export function redactWorkerText(
   const isWin = process.platform === 'win32';
   for (const { variant, token } of pathReplacements) {
     const escaped = escapeRegExpLiteral(variant);
-    // Require path-segment boundaries (disallow trailing `[A-Za-z0-9_-]`) so `/home/dev` does NOT
-    // corrupt `/home/development/app.ts` or `/home/dev-2`, while still redacting shell operators
-    // like `cd /home/dev&& ...`, `ls /home/dev|wc -l`, and `rm -rf /home/dev*`.
+    // Require path-segment boundaries (disallow trailing Unicode letters/numbers/`_`/`-`)
+    // so `/home/dev` does NOT corrupt `/home/development/app.ts`, `/home/dev-2`, or `/home/dev数据/notes.txt`,
+    // while still redacting shell operators like `cd /home/dev&& ...`, `ls /home/dev|wc -l`, and `rm -rf /home/dev*`.
     const pattern = new RegExp(
-      `(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_-])`,
+      `(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_-])`,
       isWin ? 'giu' : 'gu',
     );
     if (

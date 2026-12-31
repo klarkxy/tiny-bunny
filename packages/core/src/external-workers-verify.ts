@@ -248,8 +248,8 @@ const argv = process.argv.slice(2);
 const mode = process.env.FAKE_ACP_MODE || 'normal';
 if (argv.includes('--version')) {
   if (mode === 'probe_fail_with_secret') {
-    // 34-char prefix ("Version probe exited with status 1: ") + 190 P's + 1 space = 225,
-    // so the 32-char FAKE_SECRET_EXTRA spans 225..257, straddling the 240-char cap!
+    // 36-char prefix ("Version probe exited with status 1: ") + 190 P's + 1 space = 227,
+    // so the 32-char FAKE_SECRET_EXTRA spans 227..259 in the combined reason string.
     const pad = 'P'.repeat(190);
     process.stderr.write(pad + ' ' + (process.env.FAKE_SECRET_EXTRA || '') + '\\n');
     process.exit(1);
@@ -263,8 +263,8 @@ if (mode === 'crash_on_init') {
   process.exit(42);
 }
 if (mode === 'crash_on_init_with_secret') {
-  // 53-char prefix ("ACP subprocess exited during initialize (code=42): ") + 170 X's + 1 space = 224,
-  // so the 32-char FAKE_SECRET_EXTRA spans 224..256, straddling the 240-char cap!
+  // 51-char prefix ("ACP subprocess exited during initialize (code=42): ") + 170 X's + 1 space = 222,
+  // so the 32-char FAKE_SECRET_EXTRA spans 222..254 in the combined error string.
   const pad = 'X'.repeat(170);
   process.stderr.write(pad + ' ' + (process.env.FAKE_SECRET_EXTRA || '') + '\\n');
   process.exit(42);
@@ -5411,7 +5411,7 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
       // `/home/development/app.ts` or `/home/dev-2`, while still redacting `cd /home/dev&& ...`,
       // `ls /home/dev|wc -l`, and `rm -rf /home/dev*`!
       const boundaryPreserved = redactWorkerText(
-        'reading /home/development/app.ts /home/dev-2/x and /home/dev/secret.txt; cd /home/dev&& ls /home/dev|wc -l; rm -rf /home/dev*',
+        'reading /home/development/app.ts /home/dev-2/x /home/dev数据/notes.txt and /home/dev/secret.txt; cd /home/dev&& ls /home/dev|wc -l; rm -rf /home/dev*',
         { homeDir: '/home/dev' },
       );
       assert.ok(
@@ -5419,8 +5419,9 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
         `Path prefix sibling must NOT be corrupted by home redaction, got: ${boundaryPreserved}`,
       );
       assert.ok(
-        boundaryPreserved.includes('/home/dev-2/x'),
-        `Hyphenated path sibling must NOT be corrupted by home redaction, got: ${boundaryPreserved}`,
+        boundaryPreserved.includes('/home/dev-2/x') &&
+          boundaryPreserved.includes('/home/dev数据/notes.txt'),
+        `Hyphenated and non-ASCII path siblings must NOT be corrupted by home redaction, got: ${boundaryPreserved}`,
       );
       assert.ok(
         boundaryPreserved.includes('<home>/secret.txt') &&
