@@ -19,6 +19,7 @@ import type { Settings, SettingsChange } from './settings.js';
 import type {
   SwarmDecisionRecord,
   SwarmDeleteResult,
+  SwarmMemberRecord,
   SwarmMessage,
   SwarmPostMessageInput,
   SwarmSnapshot,
@@ -27,6 +28,9 @@ import type {
 } from './swarm.js';
 import type {
   ExternalWorkerProbePublic,
+  RetainedWorktreeCleanupInput,
+  RetainedWorktreeCleanupResult,
+  RetainedWorktreeRecord,
   WorkerConcurrencyConfig,
   WorkerConcurrencyUpdateInput,
   WorkerOccupancySnapshot,
@@ -120,6 +124,11 @@ export interface BunnyBridge {
     input: WorkerConcurrencyUpdateInput,
   ): Promise<WorkerConcurrencyConfig>;
   listWorkerAdapters?(): Promise<readonly ExternalWorkerProbePublic[]>;
+  listRetainedWorktrees?(): Promise<readonly RetainedWorktreeRecord[]>;
+  cleanupRetainedWorktree?(
+    id: string,
+    options?: RetainedWorktreeCleanupInput,
+  ): Promise<RetainedWorktreeCleanupResult>;
 
   // Swarm v2 Orchestration & Decision Inbox (M-S3)
   listSwarms?(): Promise<readonly SwarmSummary[]>;
@@ -139,6 +148,12 @@ export interface BunnyBridge {
     },
   ): Promise<SwarmMessage>;
   stopSwarm?(id: string): Promise<SwarmSnapshot>;
+  finishSwarm?(id: string, summary?: string): Promise<SwarmSnapshot>;
+  stopSwarmMember?(
+    swarmId: string,
+    memberId: string,
+  ): Promise<SwarmMemberRecord>;
+  killSwarmMember?(swarmId: string, memberId: string): Promise<SwarmSnapshot>;
   deleteSwarm?(
     id: string,
     options?: { readonly force?: boolean },

@@ -1,6 +1,9 @@
 /** Private Electron Main ↔ Core contract for Unified Worker profiles, concurrency, and adapter probes. */
 
 import type {
+  RetainedWorktreeCleanupInput,
+  RetainedWorktreeCleanupResult,
+  RetainedWorktreesResponse,
   WorkerAdaptersResponse,
   WorkerConcurrencyConfig,
   WorkerConcurrencyUpdateInput,
@@ -15,6 +18,9 @@ export type CoreWorkerOccupancyResponse = WorkerOccupancySnapshot;
 export type CoreWorkerConcurrencyResponse = WorkerConcurrencyConfig;
 export type CoreWorkerConcurrencyUpdateInput = WorkerConcurrencyUpdateInput;
 export type CoreWorkerAdaptersResponse = WorkerAdaptersResponse;
+export type CoreRetainedWorktreesResponse = RetainedWorktreesResponse;
+export type CoreRetainedWorktreeCleanupInput = RetainedWorktreeCleanupInput;
+export type CoreRetainedWorktreeCleanupResult = RetainedWorktreeCleanupResult;
 
 export interface CoreWorkersApi {
   'GET /v1/workers/profiles': { response: CoreWorkerProfilesResponse };
@@ -29,4 +35,12 @@ export interface CoreWorkersApi {
     response: CoreWorkerConcurrencyResponse;
   };
   'GET /v1/workers/adapters': { response: CoreWorkerAdaptersResponse };
+  'GET /v1/workers/retained-worktrees': {
+    response: CoreRetainedWorktreesResponse;
+  };
+  'POST /v1/workers/retained-worktrees/:id/cleanup': {
+    params: { id: string };
+    body?: CoreRetainedWorktreeCleanupInput;
+    response: CoreRetainedWorktreeCleanupResult;
+  };
 }

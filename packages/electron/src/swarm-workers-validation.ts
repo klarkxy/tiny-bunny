@@ -6,6 +6,8 @@ import type {
   ExternalWorkerProbePublic,
   ExternalWorkerTargetSpec,
   PermissionReply,
+  RetainedWorktreeCleanupInput,
+  SwarmLimitsOverride,
   SwarmMessageKind,
   SwarmMessagesQuery,
   SwarmMode,
@@ -134,6 +136,13 @@ const VALID_SWARM_START_KEYS = new Set([
   'workspace',
   'priority',
   'workerName',
+  'limits',
+]);
+const VALID_SWARM_LIMIT_KEYS = new Set([
+  'maxTurns',
+  'maxMembers',
+  'maxStallNudges',
+  'maxBodyChars',
 ]);
 const VALID_SWARM_POST_OPTION_KEYS = new Set(['mentions', 'kind']);
 const VALID_SWARM_POST_KINDS = new Set<
@@ -997,6 +1006,10 @@ export function assertSwarmStartInput(raw: unknown): SwarmStartInput {
     priority = raw.priority as SwarmPriority;
   }
   const workerName = assertOptionalWorkerName(raw.workerName, 'workerName');
+  const limits =
+    raw.limits !== undefined
+      ? assertSwarmLimitsOverride(raw.limits)
+      : undefined;
 
   return {
     goal,
@@ -1012,7 +1025,75 @@ export function assertSwarmStartInput(raw: unknown): SwarmStartInput {
     ...(workspace ? { workspace } : {}),
     ...(priority ? { priority } : {}),
     ...(workerName ? { workerName } : {}),
+    ...(limits ? { limits } : {}),
   };
+}
+
+export function assertSwarmLimitsOverride(raw: unknown): SwarmLimitsOverride {
+  if (!isPlainRecord(raw)) {
+    throw new Error('Invalid limits: expected plain object.');
+  }
+  assertAllowedKeys(raw, VALID_SWARM_LIMIT_KEYS, 'limits');
+  const out: {
+    maxTurns?: number;
+    maxMembers?: number;
+    maxStallNudges?: number;
+    maxBodyChars?: number;
+  } = {};
+  if (raw.maxTurns !== undefined) {
+    out.maxTurns = assertConcurrencyInt(
+      raw.maxTurns,
+      'limits.maxTurns',
+      1,
+      1000,
+    );
+  }
+  if (raw.maxMembers !== undefined) {
+    out.maxMembers = assertConcurrencyInt(
+      raw.maxMembers,
+      'limits.maxMembers',
+      1,
+      64,
+    );
+  }
+  if (raw.maxStallNudges !== undefined) {
+    out.maxStallNudges = assertConcurrencyInt(
+      raw.maxStallNudges,
+      'limits.maxStallNudges',
+      1,
+      100,
+    );
+  }
+  if (raw.maxBodyChars !== undefined) {
+    out.maxBodyChars = assertConcurrencyInt(
+      raw.maxBodyChars,
+      'limits.maxBodyChars',
+      128,
+      200_000,
+    );
+  }
+  return out;
+}
+
+export function assertSwarmFinishSummary(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  return assertOptionalTrimmedString(raw, 'summary', 32_000);
+}
+
+export function assertRetainedWorktreeCleanupOptions(
+  raw: unknown,
+): RetainedWorktreeCleanupInput {
+  if (raw === undefined) return {};
+  if (!isPlainRecord(raw)) {
+    throw new Error(
+      'Invalid cleanupRetainedWorktree options: expected plain object.',
+    );
+  }
+  assertAllowedKeys(raw, new Set(['force']), 'cleanupRetainedWorktree options');
+  if (raw.force !== undefined && typeof raw.force !== 'boolean') {
+    throw new Error('Invalid cleanupRetainedWorktree.force: expected boolean.');
+  }
+  return raw.force !== undefined ? { force: raw.force } : {};
 }
 
 export function assertSwarmMessagesQuery(

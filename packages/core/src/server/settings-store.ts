@@ -403,6 +403,10 @@ export class SettingsStore {
             ),
           }
         : {}),
+      ...(workers.worktreeRoot ? { worktreeRoot: workers.worktreeRoot } : {}),
+      ...(workers.swarmLimits
+        ? { swarmLimits: { ...workers.swarmLimits } }
+        : {}),
     };
   }
 

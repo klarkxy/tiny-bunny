@@ -2,6 +2,8 @@ export {
   assertBroadcastAllowed,
   assertNoIdentitySpoofFields,
   buildShardedMemberNames,
+  COORDINATOR_UNTRUSTED_SECURITY_RULE,
+  DEFAULT_REFLOW_MAX_BYTES,
   extractMentions,
   FORBIDDEN_IDENTITY_SPOOF_FIELDS,
   formatDirectWorkerPrompt,
@@ -10,11 +12,14 @@ export {
   formatTeamInitialBriefPrompt,
   MEMBER_NAME_PATTERN,
   type MentionResolutionMember,
+  RESTART_RESUME_PROMPT_PREFIX,
   resolveMentionRecipientIds,
   type SwarmCompletionReflowPayload,
   type SwarmReflowWorktreeSummary,
   stripCodeBlocksAndInlineCode,
+  truncateBoardBody,
   validateSwarmMemberName,
+  wrapMemberMessageUntrusted,
 } from './board.js';
 export {
   DEFAULT_SWARM_DECISION_TIMEOUT_MS,
@@ -56,6 +61,7 @@ export {
 export {
   type ClaimedDeliveryBatchItem,
   computeSwarmMemberCounts,
+  type StoredRetainedWorktree,
   type SwarmDeliveryRecord,
   type SwarmMemberInternalRecord,
   type SwarmRestartRecoveryReport,
