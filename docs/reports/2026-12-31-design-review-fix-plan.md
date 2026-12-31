@@ -32,15 +32,18 @@ flowchart LR
   U3 --> U4["WP-UI-4 文案与首次启动"]
   D --> U1
   C --> U2
+  E --> U2
+  E --> U4
   U4 --> H
 ```
 
 - **可以并行的组**：{A1, B, D, E}。
-- **串行要求**：A2 和 A3 在 A1 合并之后开始（都会改 `adapters/common.ts`）。C 在 B 合并之后开始（都会改 `swarm/scheduler.ts`、`decision-inbox.ts`）。H 最后做。
+- **串行要求**：A2 和 A3 在 A1 合并之后开始（都会改 `adapters/common.ts`）。C 在 B 合并之后开始（都会改 `swarm/scheduler.ts`、`decision-inbox.ts`）。H 最后做。WP-UI-2 必须等 WP-C（成员操作 IPC）和 WP-E（`history:delete-entry`、换段路由调整）都合并后再开始；WP-UI-4 必须等 WP-E 合并后再开始。
 - **界面重构（WP-UI）会大面积改动 `packages/renderer/src`**。为避免冲突，其他 WP 中的 Renderer 部分统一并入 WP-UI，原 WP 只做 Core 和 Electron 部分：
   - WP-C10 的 SwarmPanel 按钮并入 WP-UI-2（C 只负责加 IPC 通道和校验）；
   - WP-D3 的 Renderer 重同步并入 WP-UI-1（D 只负责推送 `resync-required` 信号）；
-  - WP-E4 和 WP-E6 的 UI 改动并入 WP-UI-2/UI-4。
+  - WP-E4 和 WP-E6 的 UI 改动并入 WP-UI-2/UI-4；
+  - WP-E2 中 Renderer 的 `turnOver` 调用点并入 WP-UI-2。E2 只改 Core 路由和 IPC，而且会先保留旧 IPC 作为兼容层，等 WP-UI-2 切换完调用点后再删。
 - 在 WP-UI-1 合并之前，**不要**再往 `main.tsx`、`Panels.tsx` 里加新功能。
 - **WP-G 由用户决定**。如果决定裁减适配器，应在 A2/A3 **之前**完成，这样可以少改很多代码。
 
@@ -214,7 +217,7 @@ flowchart LR
 **改动**
 1. **游标带上实例纪元**：Core 每次启动生成一个 `epoch`（随机值或启动时间戳），游标格式改为 `ev-<epoch>-<seq>`，旧格式的游标一律返回 409。除此之外，启动时把 seq 提高到"磁盘上最大的 seq 加上一个安全余量（例如 1000）"，作为第二道保险。
 2. **主事件流检测 Core 实例变化**：在 `subscribeEvents` 中复用队列流的 `pid:port:ownerToken` 实例键逻辑，检测到实例变化时，走权威重同步流程。
-3. **把重同步信号送到 Renderer**：收到 409/410，或者发现 Core 实例变了，Electron 就通过 IPC 推送 `{ type: 'resync-required' }`，并在 preload/bridge 上提供订阅接口。Renderer 收到后怎么重新同步，归 WP-UI-1 做。如果 WP-UI-1 暂时还没排上，先在 `main.tsx` 里加最小处理：调用 `refreshSnapshotFromCore`，再重新订阅。
+3. **把重同步信号送到 Renderer**：收到 409/410，或者发现 Core 实例变了，Electron 就通过 IPC 推送 `{ type: 'resync-required' }`，并在 preload/bridge 上提供订阅接口。Renderer 收到后怎么重新同步，归 WP-UI-1 做，本 WP **不改** `main.tsx`。
 4. **`message.delta` 改为 ephemeral**：走 `broadcastEphemeral`，只有 `message.completed`（或 `message.upsert`）这类终态事件才持久化。要确认 Renderer 在重连之后，能够依靠快照和终态事件恢复完整的消息内容。
 5. **待写缓冲的上限**：给 `pendingLines` 设上限（例如 10_000 行）。超出时把这些事件标记为"已丢失"，并让后续游标请求返回 409，强制客户端重同步，而不是让内存无限增长。
 6. 可选：批量写盘之后执行 `fsync`，或者在文档里写明"崩溃时最多丢失 10ms 的事件，由 epoch 机制兜底"。
@@ -312,7 +315,7 @@ flowchart LR
 ### 目标信息架构
 
 ```text
-顶栏: [Bunny 头像 + 人话状态]                     [任务] [小程序] [⋯ 菜单: 设置 / 命令面板 Ctrl+K / 历史]
+顶栏: [Bunny 头像 + 人话状态]                     [任务] [小程序] [⋯ 菜单: 抽屉 / 找以前的对话(= 抽屉里的历史视图) / 命令面板 Ctrl+K / 设置]
 对话列: SwarmStrip(有活跃蜂群时) → 对话流(含派活便签) → 输入框[附件][⋯ 更多: 压缩/翻篇][发送]
 右侧(同一时间只有一个, 由 Route 决定):
   任务   : 列表(普通任务 + 蜂群任务) → 详情(蜂群详情 = 成员/留言板/待审批, 不含"工作器与并发")
@@ -354,7 +357,7 @@ flowchart LR
   - `features/<domain>/`：chat、tasks、swarm、drawer、miniapp、settings/*。
   - `screens/`：每个 Route 对应一个。
   - `App`。
-- 把 `Panels.tsx` 和 `main.tsx` 拆进上面的目录，每个文件控制在 600 行左右以内。拆分期间，在原路径留一个 re-export 文件，保证测试里的 import 路径还能用。
+- 把 `Panels.tsx` 和 `main.tsx` 拆进上面的目录，每个文件控制在 600 行左右以内。拆分期间，在原路径留一个 re-export 文件，保证测试里的 import 路径还能用。`main.tsx` 是 `index.html` 的入口，顶层挂载逻辑（`createRoot(...).render(...)`）要保留，或者同步修改 `packages/renderer/index.html` 的入口路径，避免开发服务器和打包后的页面变成空白。
 - **合入 WP-C10**：在蜂群详情的成员列表里加上"停止"和"终止"按钮；"终止"要用 `ConfirmAlertDialog` 再确认一次。
 - **合入 WP-E4**：加上删除历史条目的入口，按钮文案写"从纯净历史中隐藏"。
 
@@ -395,7 +398,7 @@ flowchart LR
   - 基于 Electron verify 构建，每次用一个新的临时数据目录。
   - 按固定顺序截这些画面：窄栏空状态、看板（任务、抽屉）、蜂群、小程序、设置的每个分节、首次启动引导。
   - 每个画面截浅色、深色两版。
-  - 截图存到 `H:\Temp\tiny-bunny-ui-snapshots\<git-sha>\`，**不要提交进仓库**。
+  - 截图输出目录读取环境变量 `TINY_BUNNY_UI_SNAPSHOT_DIR`；没有设置时，回退到 `os.tmpdir()/tiny-bunny-ui-snapshots/<git-sha>/`。不要写死任何盘符路径，也**不要提交进仓库**。
 - **每个 UI PR 都要附改动前后的截图对比**，至少包括窄栏和右侧展开两种宽度，并对照上面的"现状诊断"逐条写明解决了哪些问题。
 - 每个 PR 都要通过以下检查：`pnpm --filter @tiny-bunny/renderer test`、`pnpm run typecheck`、`pnpm run check`、`pnpm run build:all`、`pnpm run verify:electron-h5`、`pnpm run verify:m3-shell`、`pnpm run verify:m4-shell`。
 - WP-UI-3 动手之前，**先把"设计方向"和目标信息架构的草图（ASCII 示意或截图）交给用户确认**。
