@@ -314,6 +314,15 @@ export class SwarmScheduler {
   private readonly unconfirmedRuns = new Map<string, ActiveMemberRun>();
   /** Tracks unconfirmed runs detached from deleted swarms so `unconfirmedRuns` stays clean while reaper/shutdown still reclaim them. */
   private readonly orphanedRuns = new Map<string, ActiveMemberRun>();
+  /**
+   * Tracks members whose run was force-reclaimed by the reaper WITHOUT confirmed process exit
+   * (`termConfirmed === false`), so worktree cleanup continues to fail-closed (409 WORKTREE_OWNER_ACTIVE)
+   * until `handle.done` settles cleanly or the tracked OS PID is confirmed dead.
+   */
+  private readonly unconfirmedExitMembers = new Map<
+    string,
+    { readonly entry: ActiveMemberRun; readonly pid?: number }
+  >();
   private readonly memberLastCompletedSeq = new Map<string, number>();
   /** Tracks members paused by restart recovery so their first resumed turn prepends a workspace-verification notice. */
   private readonly pendingRestartNoticeMemberIds = new Set<string>();
@@ -373,13 +382,26 @@ export class SwarmScheduler {
   }
 
   /**
-   * Returns `true` if `memberId` still has an active, queued, unconfirmed, or detached
-   * orphaned run whose OS process may still be using the member's worktree directory.
+   * Returns `true` if `memberId` still has an active, queued, unconfirmed, detached
+   * orphaned, or force-reclaimed-without-confirmed-exit run whose OS process may still
+   * be using the member's worktree directory.
    */
   hasLiveOrOrphanedRunForMember(memberId: string): boolean {
     if (this.isMemberActiveOrQueued(memberId)) return true;
     for (const run of this.orphanedRuns.values()) {
       if (run.memberId === memberId) return true;
+    }
+    const unconfirmedExit = this.unconfirmedExitMembers.get(memberId);
+    if (unconfirmedExit) {
+      const { entry, pid } = unconfirmedExit;
+      if (
+        (entry.doneSettled && !entry.doneUnconfirmedExit) ||
+        (pid !== undefined && !this.checkPidAlive(pid))
+      ) {
+        this.unconfirmedExitMembers.delete(memberId);
+        return false;
+      }
+      return true;
     }
     return false;
   }
@@ -666,6 +688,11 @@ export class SwarmScheduler {
           entry.doneSettled = true;
           entry.doneUnconfirmedExit = isUnconfirmedExitResult(res);
           if (!entry.doneUnconfirmedExit) {
+            if (
+              this.unconfirmedExitMembers.get(entry.memberId)?.entry === entry
+            ) {
+              this.unconfirmedExitMembers.delete(entry.memberId);
+            }
             if (this.unconfirmedRuns.get(entry.memberId) === entry) {
               this.reclaimUnconfirmedEntry(entry, false);
             } else if (this.orphanedRuns.get(entry.runId) === entry) {
@@ -683,6 +710,11 @@ export class SwarmScheduler {
         try {
           entry.doneSettled = true;
           entry.doneUnconfirmedExit = false;
+          if (
+            this.unconfirmedExitMembers.get(entry.memberId)?.entry === entry
+          ) {
+            this.unconfirmedExitMembers.delete(entry.memberId);
+          }
           if (this.unconfirmedRuns.get(entry.memberId) === entry) {
             this.reclaimUnconfirmedEntry(entry, false);
           } else if (this.orphanedRuns.get(entry.runId) === entry) {
@@ -762,6 +794,10 @@ export class SwarmScheduler {
             if (!termConfirmed) {
               const warnMsg = `Force-reclaimed unconfirmed cancelled run "${entry.runId}" for member "${entry.memberId}" after ${Math.round((nowMs - sinceMs) / 1000)}s without confirmed exit.`;
               console.warn(`[SwarmScheduler] ${warnMsg}`);
+              this.unconfirmedExitMembers.set(entry.memberId, {
+                entry,
+                ...(pid !== undefined ? { pid } : {}),
+              });
               this.emitSchedulerError({
                 swarmId: entry.swarmId,
                 memberId: entry.memberId,
@@ -1520,21 +1556,24 @@ export class SwarmScheduler {
         } catch {
           // Isolate completion callback failures from scheduler state machine.
         }
-        // If this turn reached `maxTurns` and the swarm is still active (i.e. coordinator did
-        // not call `finish` during this turn), transition swarm to `stopped(limit)` + reflow!
-        if (
-          !this.store.isClosed() &&
-          turnBudget &&
-          turnBudget.turnCount >= turnBudget.maxTurns
-        ) {
+        // If live persisted `turn_count` has reached `maxTurns` and the swarm is still active
+        // (i.e. coordinator did not call `finish` during this turn, and no concurrent turn
+        // rollback lowered `turn_count` below `maxTurns`), transition swarm to `stopped(limit)` + reflow!
+        if (!this.store.isClosed() && turnBudget) {
           const afterTurnSwarm = this.store.getSwarm(postSwarm.id);
-          if (afterTurnSwarm?.status === 'active') {
+          const liveTurnCount = afterTurnSwarm?.turnCount ?? 0;
+          const liveMaxTurns =
+            afterTurnSwarm?.limits?.maxTurns ?? turnBudget.maxTurns;
+          if (
+            afterTurnSwarm?.status === 'active' &&
+            liveTurnCount >= liveMaxTurns
+          ) {
             entry.suppressImmediateFollowup = true;
             try {
               this.hooks.onTurnLimitReached?.({
                 swarmId: postSwarm.id,
-                turnCount: turnBudget.turnCount,
-                maxTurns: turnBudget.maxTurns,
+                turnCount: liveTurnCount,
+                maxTurns: liveMaxTurns,
               });
             } catch {
               // Isolate limit callback failures.

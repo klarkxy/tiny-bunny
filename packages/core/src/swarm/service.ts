@@ -2463,20 +2463,21 @@ export class SwarmService {
           );
         }
       }
-      // Always invoke `cleanupWorktree` even when `!existsOnDisk` (while source repo exists)
-      // so stale `git worktree list` registrations and managed `worker/*` branches are pruned.
-      if (sourceExistsOnDisk) {
-        this.deps.workerService.workspaceManager.cleanupWorktree({
-          kind: 'share',
-          path: rec.worktreePath,
-          sourcePath: rec.sourceWorkspacePath,
-          ...(rec.baseRevision ? { baseRevision: rec.baseRevision } : {}),
-          ...(rec.branch ? { branch: rec.branch } : {}),
-          lifecycle: 'retained',
-          hasActiveOwner: false,
-          ...(force ? { force: true } : {}),
-        });
-      }
+      // Always invoke `cleanupWorktree` whenever either the worktree directory or the source
+      // repo exists on disk:
+      // - If worktree directory is gone while source repo exists, prunes stale `git worktree list` & branch.
+      // - If source repo is missing while worktree directory still exists on disk, `cleanupWorktree`
+      //   fails loudly (400 WORKSPACE_NOT_GIT) rather than silently dropping the DB record with files left on disk!
+      this.deps.workerService.workspaceManager.cleanupWorktree({
+        kind: 'share',
+        path: rec.worktreePath,
+        sourcePath: rec.sourceWorkspacePath,
+        ...(rec.baseRevision ? { baseRevision: rec.baseRevision } : {}),
+        ...(rec.branch ? { branch: rec.branch } : {}),
+        lifecycle: 'retained',
+        hasActiveOwner: false,
+        ...(force ? { force: true } : {}),
+      });
     }
 
     this.store.deleteRetainedWorktree(rec.id);
@@ -2770,6 +2771,12 @@ export class SwarmService {
       ) {
         toCancelIds.push(member.id);
       }
+      const nextLifecycle =
+        member.workspaceKind === 'share'
+          ? this.deps.workerService.workspaceManager.markOwnerTerminated({
+              lifecycle: member.workspaceLifecycle,
+            }).lifecycle
+          : member.workspaceLifecycle;
       // Persist terminal `stopped` state for EVERY non-killed member (including the calling
       // Coordinator, while keeping it out of `toCancelIds` so its own in-flight turn finishes cleanly).
       const stopped = this.store.updateMember(member.id, {
@@ -2779,8 +2786,29 @@ export class SwarmService {
         activeRunId: null,
         queuePosition: null,
         blockedBy: null,
+        workspaceLifecycle: nextLifecycle,
       });
       if (stopped) {
+        if (
+          stopped.workspaceKind === 'share' &&
+          stopped.worktreePath &&
+          nextLifecycle === 'retained'
+        ) {
+          this.store.recordRetainedWorktree({
+            swarmId: updatedSwarm.id,
+            swarmTitle: updatedSwarm.title,
+            memberId: stopped.id,
+            memberName: stopped.name,
+            sourceWorkspacePath: updatedSwarm.rootWorkspacePath,
+            worktreePath: stopped.worktreePath,
+            ...(stopped.branch ? { branch: stopped.branch } : {}),
+            ...(stopped.baseRevision
+              ? { baseRevision: stopped.baseRevision }
+              : {}),
+            reason:
+              finalStatus === 'completed' ? 'swarm-completed' : 'swarm-failed',
+          });
+        }
         this.emitEvent({
           type: 'swarm.member.updated',
           member: toPublicSwarmMember(stopped),
