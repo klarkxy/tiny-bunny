@@ -4495,14 +4495,18 @@ async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
     findEnclosingGitRepoRoot(anyRepo),
     'findEnclosingGitRepoRoot must walk upward through nonexistent children to detect enclosing .git',
   );
+  const eDataDir = path.join(eRoot, 'isolated-data');
+  mkdirSync(eDataDir, { recursive: true });
   assert.throws(
     () =>
       resolveSafeWorktreeBaseRoot({
-        dataDir: eRoot,
+        dataDir: eDataDir,
         worktreeBaseRoot: path.join(anyRepo, 'worktrees'),
       }),
     (err: unknown) =>
-      err instanceof HttpError && err.code === 'FORBIDDEN_WORKTREE_ROOT',
+      err instanceof HttpError &&
+      err.code === 'FORBIDDEN_WORKTREE_ROOT' &&
+      /inside Git repository/u.test(err.message),
     'resolveSafeWorktreeBaseRoot must reject placing worktree root inside any Git repo',
   );
 
@@ -4511,17 +4515,19 @@ async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
   assert.throws(
     () =>
       resolveSafeWorktreeBaseRoot({
-        dataDir: eRoot,
+        dataDir: eDataDir,
         worktreeBaseRoot: path.join(nonGitExcluded, 'wt'),
         excludedRepoRoots: [nonGitExcluded],
       }),
     (err: unknown) =>
-      err instanceof HttpError && err.code === 'FORBIDDEN_WORKTREE_ROOT',
+      err instanceof HttpError &&
+      err.code === 'FORBIDDEN_WORKTREE_ROOT' &&
+      /excluded repository root/u.test(err.message),
     'resolveSafeWorktreeBaseRoot must reject excludedRepoRoots',
   );
 
   // Normal temp dir outside any git repo succeeds.
-  const okRoot = resolveSafeWorktreeBaseRoot({ dataDir: eRoot });
+  const okRoot = resolveSafeWorktreeBaseRoot({ dataDir: eDataDir });
   assert.ok(okRoot.endsWith('worktrees'));
 
   // 2. WP-E7: sanitizeSlug deterministic hash for distinct non-ASCII labels + bounded collision retry
