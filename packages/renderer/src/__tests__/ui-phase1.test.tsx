@@ -1019,6 +1019,32 @@ describe('UI Phase 0 + Phase 1: Tailwind v4, Streamdown pure-JS Shiki, Stick-to-
     expect(mainEl?.className).toContain('expanded');
     expect(appToasterLayer?.parentNode).toBe(mainEl);
 
+    // Entering a MiniApp transitions <main> into `desk` mode while keeping ToasterHost
+    // mounted at <main> level (outside <section className="chat">).
+    const miniAppsTabBtn = findElements(
+      appContainer,
+      (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '小程序',
+    )[0];
+    act(() => {
+      miniAppsTabBtn?.click();
+    });
+    const openToastAppBtn = findElements(
+      appContainer,
+      (el) => el.tagName === 'BUTTON' && el.textContent.includes('Toast App'),
+    )[0];
+    await act(async () => {
+      openToastAppBtn?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mainEl?.className).toContain('desk');
+    expect(appToasterLayer?.parentNode).toBe(mainEl);
+    expect(
+      chatSection && appToasterLayer
+        ? chatSection.contains(appToasterLayer)
+        : true,
+    ).toBe(false);
+
     act(() => {
       appRoot.unmount();
       root.unmount();

@@ -25,6 +25,7 @@ import {
   createConversationStore,
   normalizeConversationKey,
   toConversationKey,
+  toMiniAppDraftKey,
 } from '../stores/conversation-store';
 import {
   createNavigationStore,
@@ -367,6 +368,29 @@ describe('WP-UI-1: Route discriminated union & navigationStore', () => {
       preview: false,
     });
 
+    // Calling closePanel() while already on an active MiniApp desk view MUST NOT kick
+    // the user back to Bunny chat (e.g. CommandPalette turn-over / slash prefill).
+    nav.closePanel();
+    expect(nav.getState().route).toEqual({
+      kind: 'miniapp',
+      appId: 'app-alpha',
+      preview: false,
+    });
+
+    // Selecting a task when already on tasks route bumps panelVersion so in-flight
+    // slash command open-panel results are invalidated.
+    nav.openBoardTab('tasks');
+    const panelVersionOnTasks = nav.getState().panelVersion;
+    nav.selectTask('task-42');
+    expect(nav.getState().route).toEqual({
+      kind: 'tasks',
+      tab: 'tasks',
+      taskId: 'task-42',
+    });
+    expect(nav.getState().panelVersion).toBeGreaterThan(panelVersionOnTasks);
+
+    nav.openMiniApp('app-alpha');
+
     // Overlay opens & closes without altering active route.
     nav.setOverlay('palette');
     expect(nav.getState().overlay).toBe('palette');
@@ -378,7 +402,7 @@ describe('WP-UI-1: Route discriminated union & navigationStore', () => {
     nav.setOverlay(null);
     expect(nav.getState().overlay).toBeNull();
 
-    // Imperative command actions replace raw seq counter props.
+    // Imperative command actions replace raw seq counter props and scope to conversationKey.
     const focusReq = nav.requestComposerFocus('bunny');
     expect(nav.getState().pendingComposerFocus).toEqual(focusReq);
     nav.consumeComposerFocus(focusReq.id);
@@ -389,10 +413,10 @@ describe('WP-UI-1: Route discriminated union & navigationStore', () => {
     nav.consumeOpenHistory();
     expect(nav.getState().pendingOpenHistory).toBe(false);
 
-    const turnOverId = nav.requestTurnOver();
-    expect(nav.getState().pendingTurnOverId).toBe(turnOverId);
-    nav.consumeTurnOver(turnOverId);
-    expect(nav.getState().pendingTurnOverId).toBeNull();
+    const turnOverReq = nav.requestTurnOver('miniapp:app-alpha');
+    expect(nav.getState().pendingTurnOver).toEqual(turnOverReq);
+    nav.consumeTurnOver(turnOverReq.id);
+    expect(nav.getState().pendingTurnOver).toBeNull();
   });
 });
 
@@ -400,6 +424,8 @@ describe('WP-UI-1: conversationStore unified ConversationKey state', () => {
   it('stores all per-conversation local state under a single ConversationKey record with structural sharing', () => {
     expect(toConversationKey()).toBe('bunny');
     expect(toConversationKey('demo')).toBe('miniapp:demo');
+    expect(toMiniAppDraftKey('bunny')).toBe('miniapp:bunny');
+    expect(toMiniAppDraftKey('miniapp:demo')).toBe('miniapp:demo');
     expect(normalizeConversationKey('bunny')).toBe('bunny');
     expect(normalizeConversationKey('demo')).toBe('miniapp:demo');
     expect(normalizeConversationKey('miniapp:demo')).toBe('miniapp:demo');
@@ -509,6 +535,13 @@ describe('WP-UI-1: shellStore single reducer + WP-D3 resync-required lifecycle',
         text: ' appended',
       },
       {
+        type: 'composer.draft.appended',
+        cursor: 'ev-e1-11b',
+        at: '2026-01-01T00:00:01Z',
+        conversationId: 'bunny',
+        text: ' miniapp-named-bunny',
+      },
+      {
         type: 'worker.occupancy.changed',
         cursor: 'ev-e1-12',
         at: '2026-01-01T00:00:01Z',
@@ -534,6 +567,12 @@ describe('WP-UI-1: shellStore single reducer + WP-D3 resync-required lifecycle',
     expect(convStore.getConversation('miniapp:demo-app').draft).toBe(
       ' appended',
     );
+    // A MiniApp whose appId happens to be "bunny" must route its draft to `miniapp:bunny`,
+    // never colliding with the main Bunny conversation draft (`bunny`).
+    expect(convStore.getConversation('miniapp:bunny').draft).toBe(
+      ' miniapp-named-bunny',
+    );
+    expect(convStore.getConversation('bunny').draft).toBe('');
     expect(convStore.getConversation('bunny').turnOverError).toBeUndefined();
     expect(transitions).toHaveLength(1);
     expect(transitions[0]?.swarmEvents).toEqual([swarmEv]);

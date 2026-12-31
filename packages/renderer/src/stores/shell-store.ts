@@ -18,8 +18,8 @@ import {
 } from '../streaming-events';
 import {
   type ConversationKey,
-  normalizeConversationKey,
   toConversationKey,
+  toMiniAppDraftKey,
 } from './conversation-store';
 import { createExternalStore, type ExternalStore } from './create-store';
 
@@ -191,7 +191,7 @@ export function createShellStore(): ShellStore {
           libraryDelta += 1;
         } else if (event.type === 'composer.draft.appended') {
           appendedDrafts.push({
-            conversationKey: normalizeConversationKey(event.conversationId),
+            conversationKey: toMiniAppDraftKey(event.conversationId),
             text: event.text,
           });
         } else if (event.type === 'worker.occupancy.changed') {

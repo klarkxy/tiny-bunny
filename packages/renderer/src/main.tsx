@@ -2288,9 +2288,10 @@ function LiveApp() {
   );
 
   const handleTriggerTurnOverFromPalette = useCallback(() => {
+    const { key: targetKey } = getCurrentConversationMeta();
     stores.navigation.closePanel();
-    stores.navigation.requestTurnOver();
-  }, [stores]);
+    stores.navigation.requestTurnOver(targetKey);
+  }, [stores, getCurrentConversationMeta]);
 
   const handleOpenMiniAppFromSettings = useCallback(
     (pluginId: string) => {

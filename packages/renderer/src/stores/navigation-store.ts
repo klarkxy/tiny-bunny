@@ -42,6 +42,11 @@ export interface PendingComposerFocus {
   readonly conversationKey: ConversationKey;
 }
 
+export interface PendingTurnOverRequest {
+  readonly id: number;
+  readonly conversationKey: ConversationKey;
+}
+
 export interface NavigationStoreState {
   readonly route: Route;
   readonly overlay: NavigationOverlay;
@@ -50,7 +55,7 @@ export interface NavigationStoreState {
   readonly swarmNavVersion: number;
   readonly pendingComposerFocus: PendingComposerFocus | null;
   readonly pendingOpenHistory: boolean;
-  readonly pendingTurnOverId: number | null;
+  readonly pendingTurnOver: PendingTurnOverRequest | null;
 }
 
 /**
@@ -122,7 +127,7 @@ function createInitialNavigationState(): NavigationStoreState {
     swarmNavVersion: 0,
     pendingComposerFocus: null,
     pendingOpenHistory: false,
-    pendingTurnOverId: null,
+    pendingTurnOver: null,
   };
 }
 
@@ -149,7 +154,7 @@ export interface NavigationStore extends ExternalStore<NavigationStoreState> {
   requestComposerFocus(conversationKey: ConversationKey): PendingComposerFocus;
   consumeComposerFocus(id: number): void;
   consumeOpenHistory(): void;
-  requestTurnOver(): number;
+  requestTurnOver(conversationKey: ConversationKey): PendingTurnOverRequest;
   consumeTurnOver(id: number): void;
 }
 
@@ -213,7 +218,12 @@ export function createNavigationStore(): NavigationStore {
           const nextRoute: Route = taskId
             ? { kind: 'tasks', tab: 'tasks', taskId }
             : { kind: 'tasks', tab: 'tasks' };
-          return { ...prev, route: nextRoute };
+          return {
+            ...prev,
+            route: nextRoute,
+            routeVersion: prev.routeVersion + 1,
+            panelVersion: prev.panelVersion + 1,
+          };
         }
         if (taskId) {
           return {
@@ -280,6 +290,16 @@ export function createNavigationStore(): NavigationStore {
 
     closePanel() {
       const current = store.getState().route;
+      // Already in an active MiniApp desk view (no side panel open): preserve the MiniApp route.
+      if (current.kind === 'miniapp' && current.appId) {
+        if (current.preview) {
+          setRoute({ kind: 'miniapp', appId: current.appId, preview: false });
+        }
+        return;
+      }
+      if (current.kind === 'chat') {
+        return;
+      }
       if (
         (current.kind === 'tasks' || current.kind === 'drawer') &&
         current.returnAppId
@@ -326,19 +346,22 @@ export function createNavigationStore(): NavigationStore {
       );
     },
 
-    requestTurnOver() {
-      const id = ++nextTurnOverId;
+    requestTurnOver(conversationKey) {
+      const req: PendingTurnOverRequest = {
+        id: ++nextTurnOverId,
+        conversationKey,
+      };
       store.setState((prev) => ({
         ...prev,
-        pendingTurnOverId: id,
+        pendingTurnOver: req,
       }));
-      return id;
+      return req;
     },
 
     consumeTurnOver(id) {
       store.setState((prev) =>
-        prev.pendingTurnOverId === id
-          ? { ...prev, pendingTurnOverId: null }
+        prev.pendingTurnOver?.id === id
+          ? { ...prev, pendingTurnOver: null }
           : prev,
       );
     },

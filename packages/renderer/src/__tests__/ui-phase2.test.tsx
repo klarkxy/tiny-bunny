@@ -1109,7 +1109,7 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
     }
   });
 
-  it('mounts WebContentsView-safe desk-rail portal layer, Radix plugin Popover, and Radix stop DropdownMenu without legacy details or document mousedown hacks', async () => {
+  it('mounts WebContentsView-safe desk-rail portal layer, Radix plugin Popover, and portaled Radix stop DropdownMenu', async () => {
     const sampleApp: MiniApp = {
       id: 'portal-app',
       name: 'Portal App',
@@ -1221,8 +1221,8 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
     );
     expect(pluginsBtn.getAttribute('aria-haspopup')).toBe('dialog');
 
-    // Verify Composer uses Radix DropdownMenu for multi-stop actions without registering document mousedown listeners.
-    const docAddListenerSpy = vi.spyOn(doc, 'addEventListener');
+    // Verify Composer renders its multi-stop menu via Radix DropdownMenu portaled into
+    // `.tb-portal-layer` (rather than an inline footer menu).
     const composerHost = doc.createElement('div');
     doc.body.appendChild(composerHost);
     const composerRoot = createRoot(composerHost as unknown as Element);
@@ -1259,21 +1259,39 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
       );
     });
 
-    const mousedownListeners = docAddListenerSpy.mock.calls.filter(
-      (call) => call[0] === 'mousedown',
+    const stopTrigger = must(
+      findElements(
+        composerHost,
+        (el) =>
+          el.tagName === 'BUTTON' &&
+          el.getAttribute('aria-haspopup') === 'menu',
+      )[0],
+      'stopTrigger',
     );
-    expect(mousedownListeners).toHaveLength(0);
-    const stopTrigger = findElements(
-      composerHost,
-      (el) =>
-        el.tagName === 'BUTTON' && el.getAttribute('aria-haspopup') === 'menu',
+    await act(async () => {
+      stopTrigger.dispatchEvent({
+        type: 'pointerdown',
+        bubbles: true,
+        button: 0,
+        ctrlKey: false,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const stopMenu = findElements(
+      portalLayer,
+      (el) => el.getAttribute('role') === 'menu',
     )[0];
-    expect(stopTrigger).toBeDefined();
+    expect(stopMenu).toBeDefined();
+    expect(portalLayer.contains(stopMenu ?? null)).toBe(true);
+    expect(stopMenu?.textContent).toContain('停当前');
+    expect(stopMenu?.textContent).toContain('全部停');
+    expect(composerHost.textContent).not.toContain('全部停');
 
-    docAddListenerSpy.mockRestore();
-    act(() => {
+    await act(async () => {
       composerRoot.unmount();
       root.unmount();
+      await Promise.resolve();
     });
   });
 

@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -20,9 +22,39 @@ interface SnapshotManifestEntry {
   readonly file: string;
   readonly width: number;
   readonly height: number;
+  readonly sha256: string;
+  readonly captureMethod: 'capturePage' | 'cdp';
   readonly mainClass: string;
   readonly dataTheme: string | null;
   readonly asideHeading: string | null;
+}
+
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+function readPngDimensions(png: Buffer): {
+  readonly width: number;
+  readonly height: number;
+} {
+  if (png.length < 24 || !png.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    throw new Error('Captured buffer is not a valid PNG image.');
+  }
+  return {
+    width: png.readUInt32BE(16),
+    height: png.readUInt32BE(20),
+  };
+}
+
+function resolveGitShortSha(): string {
+  try {
+    return (
+      execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim() || 'unknown'
+    );
+  } catch {
+    return 'unknown';
+  }
 }
 
 async function withTimeout<T>(
@@ -50,17 +82,13 @@ async function waitForUiPaint(
   win: BrowserWindow,
   delayMs = 420,
 ): Promise<void> {
-  try {
-    await withTimeout(
-      win.webContents.executeJavaScript(
-        'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 40))))',
-      ),
-      2_000,
-      'waitForUiPaint(rAF)',
-    );
-  } catch {
-    // Fall back to plain timer if rAF is throttled in headless/inactive state.
-  }
+  await withTimeout(
+    win.webContents.executeJavaScript(
+      'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 40))))',
+    ),
+    3_000,
+    'waitForUiPaint(rAF)',
+  );
   await new Promise((resolve) => setTimeout(resolve, delayMs));
 }
 
@@ -110,7 +138,7 @@ async function setTheme(
     const main = document.querySelector('main');
     if (main) main.setAttribute('data-theme', ${JSON.stringify(theme)});
   })()`);
-  await waitForUiPaint(win, 180);
+  await waitForUiPaint(win, 220);
 }
 
 async function capturePngBuffer(
@@ -120,8 +148,8 @@ async function capturePngBuffer(
   readonly png: Buffer;
   readonly width: number;
   readonly height: number;
+  readonly captureMethod: 'capturePage' | 'cdp';
 }> {
-  const [width, height] = win.getContentSize();
   try {
     const image = await withTimeout(
       win.webContents.capturePage(),
@@ -129,12 +157,14 @@ async function capturePngBuffer(
       `capturePage(${label})`,
     );
     if (!image.isEmpty()) {
-      const size = image.getSize();
-      return { png: image.toPNG(), width: size.width, height: size.height };
+      const png = image.toPNG();
+      const { width, height } = readPngDimensions(png);
+      return { png, width, height, captureMethod: 'capturePage' };
     }
-  } catch {
-    // Fall back to CDP Page.captureScreenshot when Viz surface capture fails
-    // (e.g., locked GPU cache or occluded window on Windows/headless environments).
+  } catch (err) {
+    console.warn(
+      `[ui-snapshots] capturePage failed for ${label} (${err instanceof Error ? err.message : String(err)}); falling back to CDP Page.captureScreenshot`,
+    );
   }
 
   const dbg = win.webContents.debugger;
@@ -156,10 +186,13 @@ async function capturePngBuffer(
         `CDP Page.captureScreenshot returned empty data for ${label}.`,
       );
     }
+    const png = Buffer.from(result.data, 'base64');
+    const { width, height } = readPngDimensions(png);
     return {
-      png: Buffer.from(result.data, 'base64'),
-      width: width ?? 0,
-      height: height ?? 0,
+      png,
+      width,
+      height,
+      captureMethod: 'cdp',
     };
   } finally {
     if (attachedHere && dbg.isAttached()) {
@@ -174,9 +207,25 @@ async function captureView(
   index: number,
   id: string,
   theme: 'light' | 'dark',
+  previousSha256: string | null,
 ): Promise<SnapshotManifestEntry> {
   await waitForUiPaint(win, 420);
-  const captured = await capturePngBuffer(win, `${id}-${theme}`);
+  let captured = await capturePngBuffer(win, `${id}-${theme}`);
+  let sha256 = createHash('sha256').update(captured.png).digest('hex');
+
+  if (previousSha256 !== null && sha256 === previousSha256) {
+    // Force layout flush + extra paint cycle if compositor returned an identical frame.
+    await win.webContents.executeJavaScript('void document.body.offsetHeight;');
+    await waitForUiPaint(win, 500);
+    captured = await capturePngBuffer(win, `${id}-${theme}-retry`);
+    sha256 = createHash('sha256').update(captured.png).digest('hex');
+    if (sha256 === previousSha256) {
+      throw new Error(
+        `Stale frame detected for ${id} (${theme}): PNG hash matched the previous distinct view (${sha256}).`,
+      );
+    }
+  }
+
   const prefix = String(index).padStart(2, '0');
   const fileName = `${prefix}-${id}-${theme}.png`;
   writeFileSync(path.join(outDir, fileName), captured.png);
@@ -201,6 +250,8 @@ async function captureView(
     file: fileName,
     width: captured.width,
     height: captured.height,
+    sha256,
+    captureMethod: captured.captureMethod,
     mainClass: domMeta.mainClass,
     dataTheme: domMeta.dataTheme,
     asideHeading: domMeta.asideHeading,
@@ -325,12 +376,14 @@ async function navigateToView(
 async function runUiSnapshots(
   controller: ElectronShellController,
 ): Promise<void> {
+  const gitSha = resolveGitShortSha();
   const outDir =
     process.env.TINY_BUNNY_UI_SNAPSHOT_DIR?.trim() ||
-    path.join(tmpdir(), 'tiny-bunny-ui-snapshots', 'local');
+    path.join(tmpdir(), 'tiny-bunny-ui-snapshots', gitSha);
   mkdirSync(outDir, { recursive: true });
 
   const win = controller.createShellWindow({ showOnReady: false });
+  win.webContents.setBackgroundThrottling(false);
   win.showInactive();
   await waitForWindowLoad(win);
   await waitForAppReady(win);
@@ -346,12 +399,21 @@ async function runUiSnapshots(
 
   const manifest: SnapshotManifestEntry[] = [];
   let seq = 1;
+  let lastHash: string | null = null;
 
   for (const theme of ['light', 'dark'] as const) {
     await setTheme(win, theme);
     for (const viewId of views) {
       await navigateToView(win, controller, viewId);
-      const entry = await captureView(win, outDir, seq++, viewId, theme);
+      const entry = await captureView(
+        win,
+        outDir,
+        seq++,
+        viewId,
+        theme,
+        lastHash,
+      );
+      lastHash = entry.sha256;
       manifest.push(entry);
     }
     // Reset back to narrow empty before switching theme.
@@ -360,7 +422,7 @@ async function runUiSnapshots(
 
   writeFileSync(
     path.join(outDir, 'manifest.json'),
-    `${JSON.stringify({ outDir, count: manifest.length, captures: manifest }, null, 2)}\n`,
+    `${JSON.stringify({ gitSha, outDir, count: manifest.length, captures: manifest }, null, 2)}\n`,
   );
 
   await waitForWindowClosed(win);
@@ -368,6 +430,7 @@ async function runUiSnapshots(
     JSON.stringify(
       {
         ok: true,
+        gitSha,
         outDir,
         count: manifest.length,
         files: manifest.map((m) => m.file),

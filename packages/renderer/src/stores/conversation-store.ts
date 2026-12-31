@@ -15,6 +15,14 @@ export function toConversationKey(targetAppId?: string): ConversationKey {
   return targetAppId ? `miniapp:${targetAppId}` : 'bunny';
 }
 
+export function toMiniAppDraftKey(
+  rawAppOrConversationId: string,
+): ConversationKey {
+  return rawAppOrConversationId.startsWith('miniapp:')
+    ? (rawAppOrConversationId as ConversationKey)
+    : toConversationKey(rawAppOrConversationId);
+}
+
 export function normalizeConversationKey(rawId?: string): ConversationKey {
   if (!rawId || rawId === 'bunny') return 'bunny';
   if (rawId.startsWith('miniapp:')) return rawId as ConversationKey;

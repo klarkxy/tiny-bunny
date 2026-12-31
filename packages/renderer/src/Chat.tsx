@@ -400,9 +400,6 @@ export interface ComposerProps {
     args: string,
   ) => Promise<void> | void;
   readonly conversationKey?: ConversationKey;
-  readonly inputFocusSeq?: number;
-  readonly onConsumeInputFocus?: (seq: number) => void;
-  readonly turnOverTriggerSeq?: number;
   readonly lifecycleBusyExternal?: boolean;
 }
 
@@ -444,9 +441,6 @@ export const Composer = memo(function Composer({
   onExecuteSlashCommand,
   onUnmatchedSlashCommand,
   conversationKey,
-  inputFocusSeq = 0,
-  onConsumeInputFocus,
-  turnOverTriggerSeq = 0,
   lifecycleBusyExternal = false,
 }: ComposerProps) {
   const appStores = useOptionalAppStores();
@@ -467,18 +461,7 @@ export const Composer = memo(function Composer({
   const footerRef = useRef<HTMLElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const compactInputRef = useRef<HTMLInputElement>(null);
-  const lastFocusSeqRef = useRef(0);
-  const onConsumeInputFocusRef = useRef(onConsumeInputFocus);
-  onConsumeInputFocusRef.current = onConsumeInputFocus;
-  const lastTurnOverTriggerSeqRef = useRef(turnOverTriggerSeq);
 
-  useEffect(() => {
-    if (inputFocusSeq > 0 && inputFocusSeq > lastFocusSeqRef.current) {
-      lastFocusSeqRef.current = inputFocusSeq;
-      textareaRef.current?.focus();
-      onConsumeInputFocusRef.current?.(inputFocusSeq);
-    }
-  }, [inputFocusSeq]);
   useEffect(() => {
     if (inlinePanel === 'compact') {
       compactInputRef.current?.focus();
@@ -681,13 +664,6 @@ export const Composer = memo(function Composer({
   openTurnOverRef.current = openTurnOverConfirm;
 
   useEffect(() => {
-    if (turnOverTriggerSeq > lastTurnOverTriggerSeqRef.current) {
-      lastTurnOverTriggerSeqRef.current = turnOverTriggerSeq;
-      void openTurnOverRef.current();
-    }
-  }, [turnOverTriggerSeq]);
-
-  useEffect(() => {
     const navStore = appStores?.navigation;
     if (!navStore) return;
     const processCommands = () => {
@@ -700,9 +676,12 @@ export const Composer = memo(function Composer({
         textareaRef.current?.focus();
         navStore.consumeComposerFocus(focusReq.id);
       }
-      if (navState.pendingTurnOverId !== null) {
-        const id = navState.pendingTurnOverId;
-        navStore.consumeTurnOver(id);
+      const turnOverReq = navState.pendingTurnOver;
+      if (
+        turnOverReq &&
+        (!conversationKey || turnOverReq.conversationKey === conversationKey)
+      ) {
+        navStore.consumeTurnOver(turnOverReq.id);
         void openTurnOverRef.current();
       }
     };

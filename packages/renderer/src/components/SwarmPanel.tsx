@@ -70,7 +70,6 @@ export interface SwarmPanelProps {
   readonly swarms: readonly SwarmSummary[];
   readonly initialSwarmId?: string | null;
   readonly initialTab?: SwarmPanelTab;
-  readonly navSeq?: number;
   readonly subscribeSwarmEvents?: (
     listener: (event: SwarmCoreEvent) => void,
   ) => () => void;
@@ -230,7 +229,6 @@ export const SwarmPanel = memo(function SwarmPanel({
   swarms,
   initialSwarmId,
   initialTab,
-  navSeq,
   subscribeSwarmEvents: subscribeSwarmEventsProp,
   liveOccupancy,
   providers,
@@ -315,24 +313,22 @@ export const SwarmPanel = memo(function SwarmPanel({
   }, []);
 
   useEffect(() => {
-    void navSeq;
     if (initialSwarmId) {
       setSelectedSwarmId(initialSwarmId);
     }
-  }, [initialSwarmId, navSeq]);
+  }, [initialSwarmId]);
 
   useEffect(() => {
-    void navSeq;
     if (initialTab) {
       setActiveTab(initialTab);
     }
-  }, [initialTab, navSeq]);
+  }, [initialTab]);
 
   // Subscribe directly to navigationStore swarm route updates so main.tsx does
   // not have to drill imperative `navSeq` counter props.
   useEffect(() => {
     const navStore = appStores?.navigation;
-    if (!navStore || navSeq !== undefined) return;
+    if (!navStore) return;
     let lastSwarmNavVersion = navStore.getState().swarmNavVersion;
     return navStore.subscribe((nextState) => {
       if (nextState.swarmNavVersion === lastSwarmNavVersion) return;
@@ -346,7 +342,7 @@ export const SwarmPanel = memo(function SwarmPanel({
         }
       }
     });
-  }, [appStores, navSeq]);
+  }, [appStores]);
 
   // Keep a valid selectedSwarmId when the list updates, without wiping a freshly
   // launched Swarm whose snapshot is already active locally before the parent list catches up.
