@@ -44,7 +44,8 @@ import { ConfirmAlertDialog } from './components/ConfirmAlertDialog';
 import { MotionSwitchPill } from './lib/motion';
 
 export type ExtensionsTab = 'mcp' | 'plugins' | 'skills';
-export type ExtensionsPanelMode = 'all' | 'installed' | 'discover' | 'advanced';
+export type ExtensionsPanelMode =
+  'all' | 'apps' | 'skills' | 'installed' | 'discover' | 'advanced';
 type PluginSubTab = 'installed' | 'marketplace' | 'local';
 
 const MCP_ORIGIN_LABELS: Record<CliMcpOrigin, string> = {
@@ -129,13 +130,15 @@ export function CliExtensionsPanel({
   onInstalledPluginIdsChange,
 }: CliExtensionsPanelProps) {
   const defaultTab: ExtensionsTab =
-    mode === 'installed' || mode === 'discover'
+    mode === 'installed' || mode === 'discover' || mode === 'apps'
       ? 'plugins'
-      : mode === 'advanced'
-        ? initialTab === 'skills'
-          ? 'skills'
-          : 'mcp'
-        : (initialTab ?? 'mcp');
+      : mode === 'skills'
+        ? 'skills'
+        : mode === 'advanced'
+          ? initialTab === 'skills'
+            ? 'skills'
+            : 'mcp'
+          : (initialTab ?? 'mcp');
   const [tab, setTab] = useState<ExtensionsTab>(defaultTab);
   const extTabsPillId = useId();
   const mcpScopePillId = useId();
@@ -243,8 +246,10 @@ export function CliExtensionsPanel({
   useEffect(() => {
     if (focusSeq > lastFocusSeqRef.current) {
       lastFocusSeqRef.current = focusSeq;
-      if (mode === 'installed' || mode === 'discover') {
+      if (mode === 'installed' || mode === 'discover' || mode === 'apps') {
         setTab('plugins');
+      } else if (mode === 'skills') {
+        setTab('skills');
       } else if (mode === 'advanced') {
         setTab(initialTab === 'skills' ? 'skills' : 'mcp');
       } else if (initialTab) {
@@ -1328,47 +1333,111 @@ export function CliExtensionsPanel({
           <h3>扩展中心</h3>
         </div>
       )}
-      {mode !== 'installed' && mode !== 'discover' && (
+      {mode === 'apps' && (
         <div className="account-actions">
-          <div className="delivery-switch" role="tablist" aria-label="扩展分类">
+          <div
+            className="delivery-switch"
+            role="tablist"
+            aria-label="小程序与插件分类"
+            data-testid="extensions-apps-tabs"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'plugins' && pluginSubTab === 'installed'}
+              data-testid="extensions-tab-installed"
+              onClick={() => {
+                setTab('plugins');
+                setPluginSubTab('installed');
+              }}
+            >
+              {tab === 'plugins' && pluginSubTab === 'installed' && (
+                <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
+              )}
+              <span className="motion-switch-label">
+                已安装（{installedPlugins.length}）
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'plugins' && pluginSubTab !== 'installed'}
+              data-testid="extensions-tab-discover"
+              onClick={() => {
+                setTab('plugins');
+                if (pluginSubTab === 'installed') {
+                  setPluginSubTab('marketplace');
+                }
+              }}
+            >
+              {tab === 'plugins' && pluginSubTab !== 'installed' && (
+                <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
+              )}
+              <span className="motion-switch-label">发现</span>
+            </button>
             <button
               type="button"
               role="tab"
               aria-selected={tab === 'mcp'}
+              data-testid="extensions-tab-mcp"
               onClick={() => setTab('mcp')}
             >
               {tab === 'mcp' && (
                 <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
               )}
-              <span className="motion-switch-label">外部工具（MCP）</span>
-            </button>
-            {mode === 'all' && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'plugins'}
-                onClick={() => setTab('plugins')}
-              >
-                {tab === 'plugins' && (
-                  <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
-                )}
-                <span className="motion-switch-label">插件与小程序</span>
-              </button>
-            )}
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'skills'}
-              onClick={() => setTab('skills')}
-            >
-              {tab === 'skills' && (
-                <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
-              )}
-              <span className="motion-switch-label">技能与技能库</span>
+              <span className="motion-switch-label">外部工具·MCP</span>
             </button>
           </div>
         </div>
       )}
+      {mode !== 'installed' &&
+        mode !== 'discover' &&
+        mode !== 'apps' &&
+        mode !== 'skills' && (
+          <div className="account-actions">
+            <div
+              className="delivery-switch"
+              role="tablist"
+              aria-label="扩展分类"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'mcp'}
+                onClick={() => setTab('mcp')}
+              >
+                {tab === 'mcp' && (
+                  <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
+                )}
+                <span className="motion-switch-label">外部工具（MCP）</span>
+              </button>
+              {mode === 'all' && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'plugins'}
+                  onClick={() => setTab('plugins')}
+                >
+                  {tab === 'plugins' && (
+                    <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
+                  )}
+                  <span className="motion-switch-label">插件与小程序</span>
+                </button>
+              )}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'skills'}
+                onClick={() => setTab('skills')}
+              >
+                {tab === 'skills' && (
+                  <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
+                )}
+                <span className="motion-switch-label">技能与技能库</span>
+              </button>
+            </div>
+          </div>
+        )}
 
       {banner && (
         <div
@@ -1637,7 +1706,8 @@ export function CliExtensionsPanel({
           <div className="account-card-head">
             <strong>
               <Blocks size={14} />{' '}
-              {mode === 'discover'
+              {mode === 'discover' ||
+              (mode === 'apps' && pluginSubTab !== 'installed')
                 ? '插件市场与本地导入'
                 : '已安装的小程序与插件'}
             </strong>
@@ -1659,85 +1729,101 @@ export function CliExtensionsPanel({
               <RefreshCw size={12} />{' '}
               {pluginsLoading || discoveryLoading ? '刷新中…' : '刷新'}
             </button>
-            {mode !== 'installed' && (
-              <button
-                type="button"
-                className="mini-btn primary-soft"
-                disabled={Boolean(pluginBusyId)}
-                onClick={() => void handleImportLocalPlugin()}
-              >
-                <FolderInput size={12} /> 导入本地插件
-              </button>
-            )}
+            {mode !== 'installed' &&
+              !(mode === 'apps' && pluginSubTab === 'installed') && (
+                <button
+                  type="button"
+                  className="mini-btn primary-soft"
+                  disabled={Boolean(pluginBusyId)}
+                  onClick={() => void handleImportLocalPlugin()}
+                >
+                  <FolderInput size={12} /> 导入本地插件
+                </button>
+              )}
           </div>
 
-          {mode !== 'installed' && (
-            <div className="account-actions">
-              <fieldset className="delivery-switch" aria-label="插件分类">
-                {mode === 'all' && (
+          {mode !== 'installed' &&
+            !(mode === 'apps' && pluginSubTab === 'installed') && (
+              <div className="account-actions">
+                <fieldset className="delivery-switch" aria-label="插件分类">
+                  {mode === 'all' && (
+                    <button
+                      type="button"
+                      aria-pressed={pluginSubTab === 'installed'}
+                      onClick={() => setPluginSubTab('installed')}
+                    >
+                      {pluginSubTab === 'installed' && (
+                        <MotionSwitchPill
+                          layoutId={`${pluginSubTabPillId}-pill`}
+                        />
+                      )}
+                      <span className="motion-switch-label">
+                        已安装（{installedPlugins.length}）
+                      </span>
+                    </button>
+                  )}
                   <button
                     type="button"
-                    aria-pressed={pluginSubTab === 'installed'}
-                    onClick={() => setPluginSubTab('installed')}
+                    aria-pressed={pluginSubTab === 'marketplace'}
+                    onClick={() => setPluginSubTab('marketplace')}
                   >
-                    {pluginSubTab === 'installed' && (
+                    {pluginSubTab === 'marketplace' && (
                       <MotionSwitchPill
                         layoutId={`${pluginSubTabPillId}-pill`}
                       />
                     )}
                     <span className="motion-switch-label">
-                      已安装（{installedPlugins.length}）
+                      插件市场
+                      {marketplaceLoaded
+                        ? `（${marketplacePlugins.length}）`
+                        : ''}
                     </span>
                   </button>
-                )}
-                <button
-                  type="button"
-                  aria-pressed={pluginSubTab === 'marketplace'}
-                  onClick={() => setPluginSubTab('marketplace')}
-                >
-                  {pluginSubTab === 'marketplace' && (
-                    <MotionSwitchPill layoutId={`${pluginSubTabPillId}-pill`} />
-                  )}
-                  <span className="motion-switch-label">
-                    插件市场
-                    {marketplaceLoaded
-                      ? `（${marketplacePlugins.length}）`
-                      : ''}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={pluginSubTab === 'local'}
-                  onClick={() => setPluginSubTab('local')}
-                >
-                  {pluginSubTab === 'local' && (
-                    <MotionSwitchPill layoutId={`${pluginSubTabPillId}-pill`} />
-                  )}
-                  <span className="motion-switch-label">
-                    本地发现
-                    {localPluginsLoaded ? `（${localPlugins.length}）` : ''}
-                  </span>
-                </button>
-              </fieldset>
-            </div>
-          )}
+                  <button
+                    type="button"
+                    aria-pressed={pluginSubTab === 'local'}
+                    onClick={() => setPluginSubTab('local')}
+                  >
+                    {pluginSubTab === 'local' && (
+                      <MotionSwitchPill
+                        layoutId={`${pluginSubTabPillId}-pill`}
+                      />
+                    )}
+                    <span className="motion-switch-label">
+                      本地发现
+                      {localPluginsLoaded ? `（${localPlugins.length}）` : ''}
+                    </span>
+                  </button>
+                </fieldset>
+              </div>
+            )}
 
           {(mode === 'installed' ||
-            (mode === 'all' && pluginSubTab === 'installed')) &&
+            ((mode === 'all' || mode === 'apps') &&
+              pluginSubTab === 'installed')) &&
             (installedPlugins.length === 0 ? (
               <div className="space-y-2">
                 <p className="account-hint">
-                  尚未安装任何小程序或插件。可展开下方「高级 →
-                  插件市场与导入」安装官方市场或本地目录插件。
+                  尚未安装任何小程序或插件。可切换到「发现」安装官方市场或本地目录插件。
                 </p>
-                {onOpenPluginDiscover && (
+                {mode === 'apps' ? (
                   <button
                     type="button"
                     className="mini-btn primary-soft"
-                    onClick={onOpenPluginDiscover}
+                    onClick={() => setPluginSubTab('marketplace')}
                   >
-                    <Download size={12} /> 去安装插件或小程序
+                    <Download size={12} /> 去发现与安装
                   </button>
+                ) : (
+                  onOpenPluginDiscover && (
+                    <button
+                      type="button"
+                      className="mini-btn primary-soft"
+                      onClick={onOpenPluginDiscover}
+                    >
+                      <Download size={12} /> 去安装插件或小程序
+                    </button>
+                  )
                 )}
               </div>
             ) : (

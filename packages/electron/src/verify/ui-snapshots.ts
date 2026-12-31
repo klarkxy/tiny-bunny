@@ -258,6 +258,55 @@ async function captureView(
   };
 }
 
+async function openTopbarMoreMenuItem(
+  win: BrowserWindow,
+  testId: string,
+): Promise<void> {
+  await win.webContents.executeJavaScript(`(() => {
+    const moreBtn = document.querySelector('[data-testid="nav-more"]');
+    if (moreBtn instanceof HTMLButtonElement) {
+      moreBtn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+    }
+  })()`);
+  await waitForCondition(
+    win,
+    `Boolean(document.querySelector('[data-testid="${testId}"]'))`,
+    `menu-item-${testId}`,
+  );
+  await win.webContents.executeJavaScript(`(() => {
+    const item = document.querySelector('[data-testid="${testId}"]');
+    if (item instanceof HTMLElement) item.click();
+  })()`);
+}
+
+async function openSettingsSection(
+  win: BrowserWindow,
+  controller: ElectronShellController,
+  section: 'account' | 'apps' | 'folders' | 'look' | 'advanced',
+): Promise<void> {
+  const alreadyInSettings = (await win.webContents.executeJavaScript(
+    'Boolean(document.querySelector("[data-testid=\\"settings-screen\\"]"))',
+  )) as boolean;
+  if (!alreadyInSettings) {
+    await openTopbarMoreMenuItem(win, 'menu-settings');
+    await waitForCondition(
+      win,
+      'Boolean(document.querySelector("[data-testid=\\"settings-screen\\"]"))',
+      'settings-screen-open',
+    );
+  }
+  await win.webContents.executeJavaScript(`(() => {
+    const navBtn = document.querySelector('[data-testid="settings-nav-${section}"]');
+    if (navBtn instanceof HTMLButtonElement) navBtn.click();
+  })()`);
+  controller.animateWindowWidth(win, 'expanded');
+  await waitForCondition(
+    win,
+    `Boolean(document.querySelector('[data-testid="settings-section-${section}"]'))`,
+    `settings-section-${section}`,
+  );
+}
+
 async function navigateToView(
   win: BrowserWindow,
   controller: ElectronShellController,
@@ -266,9 +315,9 @@ async function navigateToView(
   if (viewId === 'narrow-empty') {
     await win.webContents.executeJavaScript(`(() => {
       const closeBtn =
-        document.querySelector('button[aria-label="收起看板"]') ||
-        document.querySelector('button[aria-label="关闭设置"]') ||
-        document.querySelector('button[aria-label="关闭蜂群协同面板"]') ||
+        document.querySelector('[data-testid="side-panel-close"]') ||
+        document.querySelector('[data-testid="settings-close-btn"]') ||
+        document.querySelector('button[aria-label="关闭蜂群面板"]') ||
         document.querySelector('aside header button:last-of-type');
       if (closeBtn instanceof HTMLButtonElement) closeBtn.click();
     })()`);
@@ -281,95 +330,106 @@ async function navigateToView(
     return;
   }
 
-  if (viewId === 'board-tasks') {
+  if (viewId === 'tasks') {
     await win.webContents.executeJavaScript(`(() => {
-      const openBoard = document.querySelector('button[aria-label="展开看板"]');
-      if (openBoard instanceof HTMLButtonElement) openBoard.click();
-    })()`);
-    await waitForCondition(
-      win,
-      'Boolean(document.querySelector("aside"))',
-      'board-tasks-open',
-    );
-    await win.webContents.executeJavaScript(`(() => {
-      const tasksTab = [...document.querySelectorAll('button[role="tab"], aside button')]
-        .find((el) => el.textContent?.trim() === '任务');
-      if (tasksTab instanceof HTMLButtonElement) tasksTab.click();
-    })()`);
-    controller.animateWindowWidth(win, 'expanded');
-    await waitForCondition(
-      win,
-      'Boolean(document.querySelector("aside") && [...document.querySelectorAll("button[role=tab]")].some((b) => b.textContent?.trim() === "任务" && b.getAttribute("aria-selected") === "true"))',
-      'board-tasks-active',
-    );
-    return;
-  }
-
-  if (viewId === 'board-library') {
-    await win.webContents.executeJavaScript(`(() => {
-      const openBoard = document.querySelector('button[aria-label="展开看板"]');
-      if (openBoard instanceof HTMLButtonElement) openBoard.click();
-    })()`);
-    await waitForCondition(
-      win,
-      'Boolean(document.querySelector("aside"))',
-      'board-library-open',
-    );
-    await win.webContents.executeJavaScript(`(() => {
-      const libTab = [...document.querySelectorAll('button')]
-        .find((el) => el.textContent?.trim() === '交付库' || el.textContent?.trim() === '抽屉');
-      if (libTab instanceof HTMLButtonElement) libTab.click();
-    })()`);
-    controller.animateWindowWidth(win, 'expanded');
-    await waitForCondition(
-      win,
-      'Boolean([...document.querySelectorAll("button[role=tab]")].some((b) => (b.textContent?.trim() === "抽屉" || b.textContent?.trim() === "交付库") && b.getAttribute("aria-selected") === "true"))',
-      'board-library-active',
-    );
-    return;
-  }
-
-  if (viewId === 'board-miniapps') {
-    await win.webContents.executeJavaScript(`(() => {
-      const miniAppsBtn = document.querySelector('button[aria-label="小程序"], button[title="小程序"]');
-      if (miniAppsBtn instanceof HTMLButtonElement) miniAppsBtn.click();
-    })()`);
-    controller.animateWindowWidth(win, 'expanded');
-    await waitForCondition(
-      win,
-      'Boolean([...document.querySelectorAll("button[role=tab]")].some((b) => b.textContent?.trim() === "小程序" && b.getAttribute("aria-selected") === "true"))',
-      'board-miniapps-active',
-    );
-    return;
-  }
-
-  if (viewId === 'swarm') {
-    await win.webContents.executeJavaScript(`(() => {
-      const swarmBtn = document.querySelector('button[aria-label="蜂群协同"]');
-      if (swarmBtn instanceof HTMLButtonElement) {
-        if (swarmBtn.getAttribute('aria-pressed') !== 'true') swarmBtn.click();
+      const tasksBtn = document.querySelector('[data-testid="nav-tasks"]');
+      if (tasksBtn instanceof HTMLButtonElement) {
+        if (tasksBtn.getAttribute('aria-pressed') !== 'true') tasksBtn.click();
       }
     })()`);
     controller.animateWindowWidth(win, 'expanded');
     await waitForCondition(
       win,
-      'Boolean(document.querySelector("aside")?.textContent?.includes("蜂群协同"))',
+      'Boolean(document.querySelector("[data-testid=\\"tasks-list-view\\"]"))',
+      'tasks-active',
+    );
+    return;
+  }
+
+  if (viewId === 'swarm') {
+    const inTasksList = (await win.webContents.executeJavaScript(
+      'Boolean(document.querySelector("[data-testid=\\"tasks-list-view\\"]"))',
+    )) as boolean;
+    if (!inTasksList) {
+      await win.webContents.executeJavaScript(`(() => {
+        const tasksBtn = document.querySelector('[data-testid="nav-tasks"]');
+        if (tasksBtn instanceof HTMLButtonElement) tasksBtn.click();
+      })()`);
+      await waitForCondition(
+        win,
+        'Boolean(document.querySelector("[data-testid=\\"tasks-list-view\\"]"))',
+        'tasks-before-swarm',
+      );
+    }
+    await win.webContents.executeJavaScript(`(() => {
+      const openSwarmBtn = document.querySelector('[data-testid="tasks-open-swarm-btn"]');
+      if (openSwarmBtn instanceof HTMLButtonElement) openSwarmBtn.click();
+    })()`);
+    controller.animateWindowWidth(win, 'expanded');
+    await waitForCondition(
+      win,
+      'Boolean(document.querySelector("[data-slot=\\"swarm-panel\\"]"))',
       'swarm-active',
     );
     return;
   }
 
-  if (viewId === 'settings') {
+  if (viewId === 'drawer-library') {
+    await openTopbarMoreMenuItem(win, 'menu-drawer');
+    controller.animateWindowWidth(win, 'expanded');
+    await waitForCondition(
+      win,
+      'Boolean(document.querySelector("[data-testid=\\"drawer-library-view\\"]"))',
+      'drawer-library-active',
+    );
+    return;
+  }
+
+  if (viewId === 'drawer-history') {
+    await openTopbarMoreMenuItem(win, 'menu-history');
+    controller.animateWindowWidth(win, 'expanded');
+    await waitForCondition(
+      win,
+      'Boolean(document.querySelector("[data-testid=\\"drawer-history-view\\"]"))',
+      'drawer-history-active',
+    );
+    return;
+  }
+
+  if (viewId === 'miniapps') {
     await win.webContents.executeJavaScript(`(() => {
-      const settingsBtn = document.querySelector('button[aria-label="设置"]');
-      if (settingsBtn instanceof HTMLButtonElement) settingsBtn.click();
+      const miniAppsBtn = document.querySelector('[data-testid="nav-miniapp"]');
+      if (miniAppsBtn instanceof HTMLButtonElement) {
+        if (miniAppsBtn.getAttribute('aria-pressed') !== 'true') miniAppsBtn.click();
+      }
     })()`);
     controller.animateWindowWidth(win, 'expanded');
     await waitForCondition(
       win,
-      'Boolean(document.querySelector("button[aria-label=设置]")?.getAttribute("aria-pressed") === "true" && document.querySelector("aside"))',
-      'settings-active',
+      'Boolean(document.querySelector("[data-testid=\\"miniapp-list-view\\"]"))',
+      'miniapps-active',
     );
+    return;
+  }
+
+  if (viewId === 'settings-account') {
+    await openSettingsSection(win, controller, 'account');
+    return;
+  }
+  if (viewId === 'settings-apps') {
+    await openSettingsSection(win, controller, 'apps');
+    return;
+  }
+  if (viewId === 'settings-folders') {
+    await openSettingsSection(win, controller, 'folders');
+    return;
+  }
+  if (viewId === 'settings-look') {
+    await openSettingsSection(win, controller, 'look');
+    return;
+  }
+  if (viewId === 'settings-advanced') {
+    await openSettingsSection(win, controller, 'advanced');
   }
 }
 
@@ -390,11 +450,16 @@ async function runUiSnapshots(
 
   const views = [
     'narrow-empty',
-    'board-tasks',
-    'board-library',
-    'board-miniapps',
+    'tasks',
     'swarm',
-    'settings',
+    'drawer-library',
+    'drawer-history',
+    'miniapps',
+    'settings-account',
+    'settings-apps',
+    'settings-folders',
+    'settings-look',
+    'settings-advanced',
   ] as const;
 
   const manifest: SnapshotManifestEntry[] = [];

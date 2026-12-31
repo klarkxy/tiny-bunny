@@ -14,7 +14,7 @@ import {
   resolveTransition,
 } from '@/lib/motion';
 
-export type SwarmStripTargetTab = 'members' | 'board' | 'decisions' | 'workers';
+export type SwarmStripTargetTab = 'members' | 'board' | 'decisions';
 
 export interface SwarmStripProps {
   readonly swarms: readonly SwarmSummary[];

@@ -64,7 +64,6 @@ import type {
   DeleteQueuedMessageInput,
   DeliveryMode,
   DetailState,
-  DetailTurnOver,
   FolderGrant,
   FolderRef,
   HistoryEntryKind,
@@ -2132,13 +2131,6 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
       },
     ],
     [
-      IPC_CHANNELS.turnOver,
-      (event) => {
-        assertTrustedSender(event);
-        return coreManager.turnOver();
-      },
-    ],
-    [
       IPC_CHANNELS.stopAll,
       (event) => {
         assertTrustedSender(event);
@@ -2379,16 +2371,6 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
         const validAppId = assertNonEmptyString(appId, 'appId');
         await miniAppViewManager?.closeMiniApp(validAppId);
         await coreManager.stopMiniApp(validAppId);
-      },
-    ],
-    [
-      IPC_CHANNELS.turnOverMiniApp,
-      (event, appId, input) => {
-        assertTrustedSender(event);
-        return coreManager.turnOverMiniApp(
-          assertNonEmptyString(appId, 'appId'),
-          input as DetailTurnOver | undefined,
-        );
       },
     ],
     [

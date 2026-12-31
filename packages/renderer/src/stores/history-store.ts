@@ -5,8 +5,8 @@ import type {
   HistorySearchPage,
   ShellState,
 } from '@tiny-bunny/shared-contract';
+import type { HistoryLocateResult } from '../features/drawer/history-types';
 import { createLatestRequestGuard } from '../hooks/useLatestRequest';
-import type { HistoryLocateResult } from '../Panels';
 import { createExternalStore, type ExternalStore } from './create-store';
 import type { ShellStore } from './shell-store';
 
@@ -78,6 +78,11 @@ export interface HistoryStore extends ExternalStore<HistoryStoreState> {
   ): Promise<void>;
   loadMore(bridge: BunnyBridge, shellStore: ShellStore): Promise<void>;
   locate(bridge: BunnyBridge, entryId: string): Promise<HistoryLocateResult>;
+  hideEntry(
+    bridge: BunnyBridge,
+    shellStore: ShellStore,
+    entryId: string,
+  ): Promise<{ readonly deleted: number }>;
   dispose(): void;
 }
 
@@ -266,6 +271,20 @@ export function createHistoryStore(): HistoryStore {
             err instanceof Error ? err.message : '加载历史前后文失败，请重试',
         };
       }
+    },
+
+    async hideEntry(bridge, shellStore, entryId) {
+      if (!bridge.deleteHistoryEntry) {
+        throw new Error('当前核心服务不支持从纯净历史中隐藏条目');
+      }
+      const res = await bridge.deleteHistoryEntry(entryId);
+      await refresh(
+        bridge,
+        shellStore,
+        latestRequest.query,
+        latestRequest.options,
+      );
+      return res;
     },
 
     dispose() {

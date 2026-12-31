@@ -252,7 +252,15 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
       'REGRESSION (#51): MiniApp unified send did not land in MiniApp detail state.',
     );
   }
-  await manager.turnOver();
+  const turnOverReceipt = await manager.prepareTurnOver('bunny');
+  const turnOverOutcome = await manager.confirmTurnOver('bunny', {
+    confirmationId: turnOverReceipt.confirmationId,
+  });
+  if (turnOverOutcome.status !== 'turned-over') {
+    throw new Error(
+      `H5 two-step Bunny turn-over failed: ${JSON.stringify(turnOverOutcome)}`,
+    );
+  }
   const afterCloseSnapshot = await manager.getSnapshot();
 
   // 4. Reopen a brand-new Shell window and verify lossless SSE cursor replay + snapshot sync.

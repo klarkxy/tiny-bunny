@@ -49,6 +49,7 @@ import {
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { useWorkersBridge } from '@/context/BridgeContext';
+import { RetainedWorktreesSection } from '@/features/settings/RetainedWorktreesSection';
 import { cn } from '@/lib/utils';
 
 export type WorkersBridgeSlice = Pick<
@@ -59,6 +60,8 @@ export type WorkersBridgeSlice = Pick<
   | 'getWorkerConcurrency'
   | 'updateWorkerConcurrency'
   | 'listWorkerAdapters'
+  | 'listRetainedWorktrees'
+  | 'cleanupRetainedWorktree'
 >;
 
 export type WorkerProviderOption = Settings['models']['providers'][number];
@@ -1848,6 +1851,13 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
           </div>
         )}
       </section>
+
+      {/* 4. Retained / Orphan Worktrees (WP-C11) */}
+      <RetainedWorktreesSection
+        bridge={bridge}
+        visible={visible}
+        onNotify={onNotify}
+      />
 
       <ConfirmAlertDialog
         open={Boolean(deleteTargetProfile)}

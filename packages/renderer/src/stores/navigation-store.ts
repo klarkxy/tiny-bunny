@@ -1,14 +1,15 @@
 import type { BoardTab } from '@tiny-bunny/shared-contract';
-import type { SwarmPanelTab } from '../components/SwarmPanel';
+import type { AdvancedSubTab } from '../features/settings/SettingsAdvancedSection';
+import type { SwarmPanelTab } from '../features/swarm/swarm-helpers';
 import type { ConversationKey } from './conversation-store';
 import { createExternalStore, type ExternalStore } from './create-store';
 
 export type LayoutMode = 'narrow' | 'expanded' | 'desk';
 
 export type TasksRouteTab = 'tasks' | 'swarm';
-export type DrawerView = 'library' | 'history' | 'usage';
+export type DrawerView = 'library' | 'history';
 export type SettingsSection =
-  'account' | 'extensions' | 'folders' | 'appearance' | 'advanced';
+  'account' | 'apps' | 'folders' | 'look' | 'advanced';
 
 export type Route =
   | { readonly kind: 'chat' }
@@ -33,6 +34,8 @@ export type Route =
   | {
       readonly kind: 'settings';
       readonly section?: SettingsSection;
+      readonly advancedTab?: AdvancedSubTab;
+      readonly returnAppId?: string;
     };
 
 export type NavigationOverlay = 'palette' | null;
@@ -82,7 +85,11 @@ export function deriveLayoutMode(
 
 export function getActiveAppId(route: Route): string | undefined {
   if (route.kind === 'miniapp') return route.appId;
-  if (route.kind === 'tasks' || route.kind === 'drawer') {
+  if (
+    route.kind === 'tasks' ||
+    route.kind === 'drawer' ||
+    route.kind === 'settings'
+  ) {
     return route.returnAppId;
   }
   return undefined;
@@ -92,18 +99,9 @@ export function isSwarmRoute(route: Route): boolean {
   return route.kind === 'tasks' && route.tab === 'swarm';
 }
 
-export function isUsageDrawerRoute(route: Route): boolean {
-  return route.kind === 'drawer' && route.view === 'usage';
-}
-
 export function isBoardRoute(route: Route): boolean {
   if (route.kind === 'tasks' && route.tab !== 'swarm') return true;
-  if (
-    route.kind === 'drawer' &&
-    (route.view === 'library' || route.view === 'history' || !route.view)
-  ) {
-    return true;
-  }
+  if (route.kind === 'drawer') return true;
   if (route.kind === 'miniapp' && !route.appId) return true;
   return false;
 }
@@ -112,7 +110,7 @@ export function getBoardTabFromRoute(route: Route): BoardTab | undefined {
   if (route.kind === 'tasks' && route.tab !== 'swarm') return 'tasks';
   if (route.kind === 'drawer') {
     if (route.view === 'history') return 'tasks';
-    if (route.view === 'library' || !route.view) return 'library';
+    return 'library';
   }
   if (route.kind === 'miniapp' && !route.appId) return 'miniapps';
   return undefined;
@@ -137,6 +135,8 @@ export interface NavigationStore extends ExternalStore<NavigationStoreState> {
     options?: { readonly bumpPanelVersion?: boolean },
   ): void;
   navigateChat(): void;
+  openTasks(): void;
+  openDrawer(view?: DrawerView): void;
   openBoardTab(tab: BoardTab): void;
   selectTask(taskId: string | null): void;
   openSwarm(options?: {
@@ -147,7 +147,10 @@ export interface NavigationStore extends ExternalStore<NavigationStoreState> {
   openMiniAppList(): void;
   openMiniApp(appId: string): void;
   setMiniAppPreview(preview: boolean): void;
-  openSettings(section?: SettingsSection): void;
+  openSettings(
+    section?: SettingsSection,
+    options?: { readonly advancedTab?: AdvancedSubTab },
+  ): void;
   openHistory(): void;
   closePanel(): void;
   setOverlay(overlay: NavigationOverlay): void;
@@ -202,6 +205,14 @@ export function createNavigationStore(): NavigationStore {
       setRoute({ kind: 'chat' });
     },
 
+    openTasks() {
+      setRoute({ kind: 'tasks', tab: 'tasks' });
+    },
+
+    openDrawer(view) {
+      setRoute({ kind: 'drawer', view: view ?? 'library' });
+    },
+
     openBoardTab(tab) {
       if (tab === 'tasks') {
         setRoute({ kind: 'tasks', tab: 'tasks' });
@@ -252,8 +263,8 @@ export function createNavigationStore(): NavigationStore {
     openUsageDrawer() {
       const currentAppId = getActiveAppId(store.getState().route);
       setRoute({
-        kind: 'drawer',
-        view: 'usage',
+        kind: 'settings',
+        section: 'look',
         ...(currentAppId ? { returnAppId: currentAppId } : {}),
       });
     },
@@ -277,21 +288,28 @@ export function createNavigationStore(): NavigationStore {
       });
     },
 
-    openSettings(section) {
-      setRoute(section ? { kind: 'settings', section } : { kind: 'settings' });
+    openSettings(section, options) {
+      setRoute({
+        kind: 'settings',
+        section: section ?? 'account',
+        ...(options?.advancedTab ? { advancedTab: options.advancedTab } : {}),
+      });
     },
 
     openHistory() {
+      const currentAppId = getActiveAppId(store.getState().route);
       setRoute(
-        { kind: 'drawer', view: 'history' },
+        {
+          kind: 'drawer',
+          view: 'history',
+          ...(currentAppId ? { returnAppId: currentAppId } : {}),
+        },
         { bumpPanelVersion: true, pendingOpenHistory: true },
       );
     },
 
     closePanel() {
       const current = store.getState().route;
-      // Already in an active MiniApp desk view (no side panel open): preserve the MiniApp route
-      // while bumping panelVersion so in-flight `open-panel` slash commands are invalidated.
       if (current.kind === 'miniapp' && current.appId) {
         if (current.preview) {
           setRoute({ kind: 'miniapp', appId: current.appId, preview: false });
@@ -311,7 +329,9 @@ export function createNavigationStore(): NavigationStore {
         return;
       }
       if (
-        (current.kind === 'tasks' || current.kind === 'drawer') &&
+        (current.kind === 'tasks' ||
+          current.kind === 'drawer' ||
+          current.kind === 'settings') &&
         current.returnAppId
       ) {
         setRoute({

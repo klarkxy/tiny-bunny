@@ -261,8 +261,8 @@ describe('WP-E Electron hygiene (dataDir, two-step turn-over compat, IPC gating,
     );
   });
 
-  it('WP-E2: CoreManager.turnOver and turnOverMiniApp route through two-step prepare+confirm instead of legacy routes', async () => {
-    const dataDir = makeTempDir('tb-turnover-compat-');
+  it('WP-E2: two-step prepareTurnOver + confirmTurnOver replaces removed legacy turnOver/turnOverMiniApp wrappers', async () => {
+    const dataDir = makeTempDir('tb-turnover-twostep-');
     let lastConfirmId = '';
     const mock = await startMockServer({
       ownerToken: 'tok-e2',
@@ -350,7 +350,17 @@ describe('WP-E Electron hygiene (dataDir, two-step turn-over compat, IPC gating,
     await cm.ensureRunning();
     mock.requests.length = 0;
 
-    await cm.turnOver();
+    // Legacy single-step compat wrappers and channels must be removed after WP-UI-2 migration.
+    assert.equal('turnOver' in cm, false);
+    assert.equal('turnOverMiniApp' in cm, false);
+    assert.equal('turnOver' in IPC_CHANNELS, false);
+    assert.equal('turnOverMiniApp' in IPC_CHANNELS, false);
+
+    const bunnyReceipt = await cm.prepareTurnOver('bunny');
+    const bunnyResult = await cm.confirmTurnOver('bunny', {
+      confirmationId: bunnyReceipt.confirmationId,
+    });
+    assert.equal(bunnyResult.status, 'turned-over');
     assert.deepEqual(
       mock.requests.map((r) => `${r.method} ${r.path}`),
       [
@@ -360,7 +370,12 @@ describe('WP-E Electron hygiene (dataDir, two-step turn-over compat, IPC gating,
     );
 
     mock.requests.length = 0;
-    await cm.turnOverMiniApp('notes', { pluginIds: ['calendar'] });
+    await cm.updateMiniAppPlugins('notes', ['calendar']);
+    const miniAppReceipt = await cm.prepareTurnOver('miniapp:notes');
+    const miniAppResult = await cm.confirmTurnOver('miniapp:notes', {
+      confirmationId: miniAppReceipt.confirmationId,
+    });
+    assert.equal(miniAppResult.status, 'turned-over');
     assert.deepEqual(
       mock.requests.map((r) => `${r.method} ${r.path}`),
       [

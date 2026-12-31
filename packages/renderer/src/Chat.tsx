@@ -19,6 +19,7 @@ import {
   BookOpen,
   Check,
   ChevronRight,
+  Ellipsis,
   FileText,
   Film,
   Folder,
@@ -50,6 +51,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from './components/ui/dropdown-menu';
+import { SwarmReportNotice } from './features/chat/SwarmReportNotice';
 import { useLatestRequest } from './hooks/useLatestRequest';
 import { shouldPrefillSlashCommand } from './lib/btw';
 import {
@@ -271,7 +273,14 @@ export const FeedRow = memo(function FeedRow({
       ) : null;
     }
     case 'notice':
-      return <p>{m.text}</p>;
+      if (m.reportKind === 'swarm') {
+        return <SwarmReportNotice message={m} highlighted={highlighted} />;
+      }
+      return (
+        <p data-message-id={m.id} data-highlighted={highlightedAttr}>
+          {m.text}
+        </p>
+      );
     case 'turn-over':
       return null;
   }
@@ -352,7 +361,7 @@ export interface ComposerProps {
   value: string;
   change: (value: string) => void;
   send: (mode?: DeliveryMode) => void;
-  flip: () => void;
+  flip?: () => void;
   detail: boolean;
   onDropFiles?: (files: readonly File[]) => void;
   allowAttachmentOnlySend?: boolean;
@@ -620,7 +629,7 @@ export const Composer = memo(function Composer({
 
   async function openTurnOverConfirm() {
     if (!onConfirmTurnOver || !onPrepareTurnOver) {
-      flip();
+      flip?.();
       return;
     }
     if (lifecycleBusy) return;
@@ -1007,37 +1016,45 @@ export const Composer = memo(function Composer({
             <span className="bar-label">附件</span>
           </button>
 
-          {onCompact && (
-            <button
-              type="button"
-              className="bar-btn"
-              title="压缩上下文（保留工具脉络）"
-              aria-expanded={inlinePanel === 'compact'}
-              aria-pressed={inlinePanel === 'compact'}
-              disabled={lifecycleBusy}
-              onClick={toggleCompactPanel}
-            >
-              <Minimize2 size={15} />
-              <span className="bar-label">压缩</span>
-            </button>
+          {(onCompact || onPrepareTurnOver || flip) && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  className="bar-btn"
+                  title="更多对话操作（压缩上下文 / 翻篇）"
+                  aria-label="更多对话操作"
+                  data-testid="composer-more-btn"
+                  disabled={lifecycleBusy}
+                >
+                  <Ellipsis size={15} aria-hidden="true" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent side="top" align="start" className="w-56">
+                <DropdownMenuLabel>对话太长时</DropdownMenuLabel>
+                {onCompact && (
+                  <DropdownMenuItem
+                    data-testid="composer-action-compact"
+                    disabled={lifecycleBusy}
+                    onSelect={toggleCompactPanel}
+                  >
+                    <Minimize2 size={14} aria-hidden="true" />
+                    <span>压缩上下文</span>
+                  </DropdownMenuItem>
+                )}
+                {(onPrepareTurnOver || flip) && (
+                  <DropdownMenuItem
+                    data-testid="composer-action-turnover"
+                    disabled={lifecycleBusy}
+                    onSelect={() => void openTurnOverConfirm()}
+                  >
+                    <BookOpen size={14} aria-hidden="true" />
+                    <span>翻篇，开始新一段</span>
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
           )}
-
-          <button
-            type="button"
-            className="bar-btn"
-            title="翻篇归档（仅保留原话和最终答复）"
-            aria-expanded={
-              inlinePanel === 'turnover' && Boolean(validTurnOverConfirmation)
-            }
-            aria-pressed={
-              inlinePanel === 'turnover' && Boolean(validTurnOverConfirmation)
-            }
-            disabled={lifecycleBusy}
-            onClick={() => void openTurnOverConfirm()}
-          >
-            <BookOpen size={15} />
-            <span className="bar-label">翻篇</span>
-          </button>
 
           <div className="composer-bar-right">
             {canStop && (
