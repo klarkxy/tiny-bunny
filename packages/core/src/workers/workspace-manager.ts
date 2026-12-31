@@ -9,6 +9,7 @@ import {
   rmSync,
   statSync,
 } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   assertSafeIsolatedDataDir,
@@ -57,9 +58,12 @@ export interface PruneWorktreesResult {
 }
 
 export interface WorkspaceManagerOptions {
-  /** Isolated Core dataDir; worktrees default to `<dataDir>/worktrees`. */
+  /**
+   * Isolated Core dataDir; worktrees default to a sibling outside dataDir
+   * (`<parent of dataDir>/<basename(dataDir)>-worktrees`) so worker cwds never share a tree with `ipc.json`.
+   */
   readonly dataDir: string;
-  /** Optional explicit override for worktree base directory (still checked against forbidden paths). */
+  /** Optional explicit override for worktree base directory (still checked against forbidden paths and dataDir). */
   readonly worktreeBaseRoot?: string;
 }
 
@@ -388,14 +392,35 @@ function sanitizeSlug(raw: string, maxLen: number): string {
   return slug;
 }
 
+/**
+ * Computes the default managed worktree base root strictly OUTSIDE `safeDataDir`
+ * (`<parent of dataDir>/<basename(dataDir)>-worktrees`) so external agent cwds do not
+ * share a directory tree with `<dataDir>/ipc.json`.
+ */
+export function resolveDefaultWorktreeBaseRoot(safeDataDir: string): string {
+  const parent = path.dirname(safeDataDir);
+  const base = path.basename(safeDataDir);
+  if (!base || parent === safeDataDir) {
+    const digest = createHash('sha256')
+      .update(normalizeAlreadyResolved(safeDataDir))
+      .digest('hex')
+      .slice(0, 12);
+    return path.join(os.tmpdir(), `tiny-bunny-worktrees-${digest}`);
+  }
+  return path.join(parent, `${base}-worktrees`);
+}
+
+function hasPathTraversalSegments(rawPath: string): boolean {
+  return rawPath.split(/[\\/]+/u).some((segment) => segment === '..');
+}
+
 export function resolveSafeWorktreeBaseRoot(
   options: WorkspaceManagerOptions,
 ): string {
   const safeDataDir = assertSafeIsolatedDataDir(options.dataDir);
   const explicitOverride = options.worktreeBaseRoot?.trim();
-  const candidate = explicitOverride
-    ? explicitOverride
-    : path.join(safeDataDir, 'worktrees');
+  const defaultCandidate = resolveDefaultWorktreeBaseRoot(safeDataDir);
+  const candidate = explicitOverride ? explicitOverride : defaultCandidate;
   if (candidate.includes('\0')) {
     throw new HttpError(
       400,
@@ -403,16 +428,40 @@ export function resolveSafeWorktreeBaseRoot(
       'Worktree root path must not contain null bytes.',
     );
   }
+  if (
+    explicitOverride &&
+    (!path.isAbsolute(explicitOverride) ||
+      hasPathTraversalSegments(explicitOverride))
+  ) {
+    throw new HttpError(
+      400,
+      'FORBIDDEN_WORKTREE_ROOT',
+      `Explicit worktree root "${explicitOverride}" must be an absolute path without ".." segments.`,
+    );
+  }
   const resolved = canonicalizePathWithExistingAncestor(candidate);
   // Enforce full protected-directory isolation on the resolved worktree root itself
   // (protects `~/.minimax` and protected repo roots even through symlinks or explicit overrides).
   assertSafeIsolatedDataDir(resolved);
-  if (!explicitOverride && !isSameOrSubpath(resolved, safeDataDir)) {
+  // Keep worker worktree roots strictly outside `dataDir` so agent cwds never share a directory tree with `ipc.json`.
+  if (isSameOrSubpath(resolved, safeDataDir)) {
     throw new HttpError(
       400,
       'FORBIDDEN_WORKTREE_ROOT',
-      `Default worktree root "${candidate}" resolved outside isolated dataDir "${safeDataDir}" (${resolved}).`,
+      `Worktree root "${candidate}" must not reside inside isolated dataDir "${safeDataDir}" (${resolved}).`,
     );
+  }
+  if (!explicitOverride) {
+    const expectedParent = canonicalizePathWithExistingAncestor(
+      path.dirname(defaultCandidate),
+    );
+    if (!isResolvedPathStrictlyInside(resolved, expectedParent)) {
+      throw new HttpError(
+        400,
+        'FORBIDDEN_WORKTREE_ROOT',
+        `Default worktree root "${candidate}" resolved outside expected parent "${expectedParent}" (${resolved}).`,
+      );
+    }
   }
   if (
     process.platform === 'win32' &&
@@ -458,25 +507,25 @@ export function inspectGitWorkspace(dirPath: string): GitWorkspaceInfo {
 
 /**
  * Unified WorkspaceManager for isolated worker & swarm Git worktrees:
- * - Creates external Git worktrees strictly under `<dataDir>/worktrees` (outside the source repo).
+ * - Creates external Git worktrees strictly under `<parent>/<dataDirName>-worktrees` (outside both the source repo and `dataDir`).
+ * - Preserves backward-compatible read/inspect/cleanup of legacy worktrees & `.worktree-meta` from `<dataDir>/worktrees`.
  * - Decouples member/worker termination (`kill` -> `'retained'`) from directory deletion.
  * - Retains dirty/unmerged worktrees safely unless explicit `force: true` is passed.
  * - Enforces path-traversal and containment guards on every create/inspect/cleanup call.
  */
 export class WorkspaceManager {
   private readonly options: WorkspaceManagerOptions;
+  private readonly safeDataDir: string;
   private readonly baseRoot: string;
   private readonly metaDir: string;
-  private readonly legacyRegistryPath: string;
+  private readonly legacyDataDirWorktreeRoot: string;
 
   constructor(options: WorkspaceManagerOptions) {
     this.options = options;
+    this.safeDataDir = assertSafeIsolatedDataDir(options.dataDir);
     this.baseRoot = resolveSafeWorktreeBaseRoot(options);
     this.metaDir = path.join(this.baseRoot, WORKTREE_META_DIRNAME);
-    this.legacyRegistryPath = path.join(
-      this.baseRoot,
-      LEGACY_WORKTREE_REGISTRY_FILENAME,
-    );
+    this.legacyDataDirWorktreeRoot = path.join(this.safeDataDir, 'worktrees');
   }
 
   /**
@@ -499,21 +548,27 @@ export class WorkspaceManager {
   }
 
   /**
-   * Rejects any symlink, NTFS junction, non-directory replacement, or escape on `.worktree-meta`
-   * before reading, writing, or removing worktree metadata.
+   * Verifies the legacy `<dataDir>/worktrees` directory (if present on disk) is a real,
+   * non-symlink directory strictly inside `this.safeDataDir`. Returns `undefined` when absent.
    */
-  private assertSafeMetaDir(): void {
-    this.assertBaseRootUnchanged();
+  private resolveSafeLegacyWorktreeRootIfPresent(): string | undefined {
+    const candidate = this.legacyDataDirWorktreeRoot;
+    if (
+      normalizeAlreadyResolved(candidate) ===
+      normalizeAlreadyResolved(this.baseRoot)
+    ) {
+      return undefined;
+    }
     let stat: ReturnType<typeof lstatSync>;
     try {
-      stat = lstatSync(this.metaDir);
+      stat = lstatSync(candidate);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
-      if (code === 'ENOENT') return;
+      if (code === 'ENOENT') return undefined;
       throw new HttpError(
         400,
         'FORBIDDEN_WORKTREE_METADATA',
-        `Unable to verify worktree metadata directory "${this.metaDir}": ${
+        `Unable to verify legacy worktree root "${candidate}": ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
@@ -522,30 +577,77 @@ export class WorkspaceManager {
       throw new HttpError(
         400,
         'FORBIDDEN_WORKTREE_METADATA',
-        `Refusing metadata access: "${this.metaDir}" must be a real directory, not a symlink or junction.`,
+        `Refusing legacy worktree access: "${candidate}" must be a real directory, not a symlink or junction.`,
       );
     }
-    const canonicalMetaDir = canonicalizePathWithExistingAncestor(this.metaDir);
+    const canonical = canonicalizePathWithExistingAncestor(candidate);
     if (
-      normalizeAlreadyResolved(canonicalMetaDir) !==
-        normalizeAlreadyResolved(this.metaDir) ||
-      !isResolvedPathStrictlyInside(canonicalMetaDir, this.baseRoot)
+      normalizeAlreadyResolved(canonical) !==
+        normalizeAlreadyResolved(candidate) ||
+      !isResolvedPathStrictlyInside(canonical, this.safeDataDir)
     ) {
       throw new HttpError(
         400,
         'FORBIDDEN_WORKTREE_METADATA',
-        `Refusing metadata access: "${this.metaDir}" resolved outside managed root "${this.baseRoot}" (${canonicalMetaDir}).`,
+        `Refusing legacy worktree access: "${candidate}" resolved outside dataDir "${this.safeDataDir}" (${canonical}).`,
+      );
+    }
+    return canonical;
+  }
+
+  /**
+   * Rejects any symlink, NTFS junction, non-directory replacement, or escape on `.worktree-meta`
+   * beneath `rootDir` before reading, writing, or removing worktree metadata.
+   */
+  private assertSafeMetaDirAt(metaDir: string, rootDir: string): void {
+    let stat: ReturnType<typeof lstatSync>;
+    try {
+      stat = lstatSync(metaDir);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') return;
+      throw new HttpError(
+        400,
+        'FORBIDDEN_WORKTREE_METADATA',
+        `Unable to verify worktree metadata directory "${metaDir}": ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new HttpError(
+        400,
+        'FORBIDDEN_WORKTREE_METADATA',
+        `Refusing metadata access: "${metaDir}" must be a real directory, not a symlink or junction.`,
+      );
+    }
+    const canonicalMetaDir = canonicalizePathWithExistingAncestor(metaDir);
+    if (
+      normalizeAlreadyResolved(canonicalMetaDir) !==
+        normalizeAlreadyResolved(metaDir) ||
+      !isResolvedPathStrictlyInside(canonicalMetaDir, rootDir)
+    ) {
+      throw new HttpError(
+        400,
+        'FORBIDDEN_WORKTREE_METADATA',
+        `Refusing metadata access: "${metaDir}" resolved outside managed root "${rootDir}" (${canonicalMetaDir}).`,
       );
     }
   }
 
+  private assertSafeMetaDir(): void {
+    this.assertBaseRootUnchanged();
+    this.assertSafeMetaDirAt(this.metaDir, this.baseRoot);
+  }
+
   /**
    * Verifies that a metadata/registry file (when present) is a regular non-symlink file
-   * strictly contained inside `expectedParentDir` and `this.baseRoot`.
+   * strictly contained inside `expectedParentDir` and `rootDir`.
    */
-  private assertSafeContainedFile(
+  private assertSafeContainedFileAt(
     filePath: string,
     expectedParentDir: string,
+    rootDir: string,
   ): 'exists' | 'missing' {
     let stat: ReturnType<typeof lstatSync>;
     try {
@@ -573,7 +675,7 @@ export class WorkspaceManager {
       normalizeAlreadyResolved(canonicalFile) !==
         normalizeAlreadyResolved(filePath) ||
       !isResolvedPathStrictlyInside(canonicalFile, expectedParentDir) ||
-      !isResolvedPathStrictlyInside(canonicalFile, this.baseRoot)
+      !isResolvedPathStrictlyInside(canonicalFile, rootDir)
     ) {
       throw new HttpError(
         400,
@@ -584,6 +686,17 @@ export class WorkspaceManager {
     return 'exists';
   }
 
+  private assertSafeContainedFile(
+    filePath: string,
+    expectedParentDir: string,
+  ): 'exists' | 'missing' {
+    return this.assertSafeContainedFileAt(
+      filePath,
+      expectedParentDir,
+      this.baseRoot,
+    );
+  }
+
   private getMetaPath(resolvedWorktreePath: string): string {
     return path.join(
       this.metaDir,
@@ -591,13 +704,26 @@ export class WorkspaceManager {
     );
   }
 
-  private lookupTrackedRecord(
+  private lookupTrackedRecordInRoot(
+    rootDir: string,
     worktreePath: string,
-    options?: { readonly migrateLegacy?: boolean },
+    options?: {
+      readonly migrateLegacyRegistry?: boolean;
+    },
   ): TrackedRecordLookup {
-    this.assertSafeMetaDir();
-    const metaPath = this.getMetaPath(worktreePath);
-    if (this.assertSafeContainedFile(metaPath, this.metaDir) === 'exists') {
+    const metaDir = path.join(rootDir, WORKTREE_META_DIRNAME);
+    const legacyRegistryPath = path.join(
+      rootDir,
+      LEGACY_WORKTREE_REGISTRY_FILENAME,
+    );
+    this.assertSafeMetaDirAt(metaDir, rootDir);
+    const metaPath = path.join(
+      metaDir,
+      worktreeMetaFilenameForPath(worktreePath),
+    );
+    if (
+      this.assertSafeContainedFileAt(metaPath, metaDir, rootDir) === 'exists'
+    ) {
       try {
         const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as unknown;
         const record = parseValidatedTrackedRecord(parsed, worktreePath);
@@ -618,7 +744,7 @@ export class WorkspaceManager {
 
     // Backwards-compatibility fallback for worktrees registered in legacy `.worktrees-registry.json`.
     if (
-      this.assertSafeContainedFile(this.legacyRegistryPath, this.baseRoot) ===
+      this.assertSafeContainedFileAt(legacyRegistryPath, rootDir, rootDir) ===
       'missing'
     ) {
       return {};
@@ -626,7 +752,7 @@ export class WorkspaceManager {
 
     try {
       const parsed = JSON.parse(
-        readFileSync(this.legacyRegistryPath, 'utf8'),
+        readFileSync(legacyRegistryPath, 'utf8'),
       ) as LegacyWorktreeRegistryFile;
       if (
         !parsed ||
@@ -662,7 +788,7 @@ export class WorkspaceManager {
             metadataError: `legacy .worktrees-registry.json entry for "${worktreePath}" is malformed`,
           };
         }
-        if (options?.migrateLegacy) {
+        if (options?.migrateLegacyRegistry) {
           try {
             this.writeTrackedRecord(record);
           } catch (migrationError) {
@@ -700,6 +826,29 @@ export class WorkspaceManager {
     }
   }
 
+  private lookupTrackedRecord(
+    worktreePath: string,
+    options?: { readonly migrateLegacy?: boolean },
+  ): TrackedRecordLookup {
+    this.assertBaseRootUnchanged();
+    if (isResolvedPathStrictlyInside(worktreePath, this.baseRoot)) {
+      return this.lookupTrackedRecordInRoot(this.baseRoot, worktreePath, {
+        migrateLegacyRegistry: options?.migrateLegacy,
+      });
+    }
+
+    // Backwards-compatibility fallback for pre-WP-A1 worktrees & `.worktree-meta` /
+    // `.worktrees-registry.json` stored under legacy `<dataDir>/worktrees`.
+    const legacyRoot = this.resolveSafeLegacyWorktreeRootIfPresent();
+    if (
+      !legacyRoot ||
+      !isResolvedPathStrictlyInside(worktreePath, legacyRoot)
+    ) {
+      return {};
+    }
+    return this.lookupTrackedRecordInRoot(legacyRoot, worktreePath);
+  }
+
   private writeTrackedRecord(record: TrackedWorktreeRecord): void {
     this.assertSafeMetaDir();
     mkdirSync(this.metaDir, { recursive: true });
@@ -709,10 +858,23 @@ export class WorkspaceManager {
     writeJsonAtomic(metaPath, record);
   }
 
-  private removeTrackedRecord(worktreePath: string): void {
-    this.assertSafeMetaDir();
-    const metaPath = this.getMetaPath(worktreePath);
-    if (this.assertSafeContainedFile(metaPath, this.metaDir) === 'exists') {
+  private removeTrackedRecordInRoot(
+    rootDir: string,
+    worktreePath: string,
+  ): void {
+    const metaDir = path.join(rootDir, WORKTREE_META_DIRNAME);
+    const legacyRegistryPath = path.join(
+      rootDir,
+      LEGACY_WORKTREE_REGISTRY_FILENAME,
+    );
+    this.assertSafeMetaDirAt(metaDir, rootDir);
+    const metaPath = path.join(
+      metaDir,
+      worktreeMetaFilenameForPath(worktreePath),
+    );
+    if (
+      this.assertSafeContainedFileAt(metaPath, metaDir, rootDir) === 'exists'
+    ) {
       try {
         rmSync(metaPath, { force: true });
       } catch {
@@ -722,11 +884,11 @@ export class WorkspaceManager {
 
     try {
       if (
-        this.assertSafeContainedFile(this.legacyRegistryPath, this.baseRoot) ===
+        this.assertSafeContainedFileAt(legacyRegistryPath, rootDir, rootDir) ===
         'exists'
       ) {
         const parsed = JSON.parse(
-          readFileSync(this.legacyRegistryPath, 'utf8'),
+          readFileSync(legacyRegistryPath, 'utf8'),
         ) as LegacyWorktreeRegistryFile;
         if (
           parsed &&
@@ -744,9 +906,9 @@ export class WorkspaceManager {
           );
           if (remaining.length !== parsed.worktrees.length) {
             if (remaining.length === 0) {
-              rmSync(this.legacyRegistryPath, { force: true });
+              rmSync(legacyRegistryPath, { force: true });
             } else {
-              writeJsonAtomic(this.legacyRegistryPath, {
+              writeJsonAtomic(legacyRegistryPath, {
                 schemaVersion: 1,
                 worktrees: remaining,
               });
@@ -756,6 +918,18 @@ export class WorkspaceManager {
       }
     } catch {
       // Best-effort legacy registry cleanup after verified Git removal.
+    }
+  }
+
+  private removeTrackedRecord(worktreePath: string): void {
+    this.assertBaseRootUnchanged();
+    if (isResolvedPathStrictlyInside(worktreePath, this.baseRoot)) {
+      this.removeTrackedRecordInRoot(this.baseRoot, worktreePath);
+      return;
+    }
+    const legacyRoot = this.resolveSafeLegacyWorktreeRootIfPresent();
+    if (legacyRoot && isResolvedPathStrictlyInside(worktreePath, legacyRoot)) {
+      this.removeTrackedRecordInRoot(legacyRoot, worktreePath);
     }
   }
 
@@ -913,6 +1087,13 @@ export class WorkspaceManager {
    * and not escaping via `..` or symlinks).
    */
   assertPathInsideWorktreeRoot(candidatePath: string): string {
+    return this.assertPathInsideManagedRoot(candidatePath, false);
+  }
+
+  private assertPathInsideManagedRoot(
+    candidatePath: string,
+    allowLegacyRoot: boolean,
+  ): string {
     if (!candidatePath.trim() || candidatePath.includes('\0')) {
       throw new HttpError(
         400,
@@ -921,23 +1102,20 @@ export class WorkspaceManager {
       );
     }
     const resolved = canonicalizePathWithExistingAncestor(candidatePath);
-    const normResolved =
-      process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-    const normBase =
-      process.platform === 'win32'
-        ? this.baseRoot.toLowerCase()
-        : this.baseRoot;
-    if (
-      normResolved === normBase ||
-      !isSameOrSubpath(resolved, this.baseRoot)
-    ) {
-      throw new HttpError(
-        400,
-        'PATH_TRAVERSAL_REJECTED',
-        `Refusing operation outside managed worktree root "${this.baseRoot}": "${candidatePath}".`,
-      );
+    if (isResolvedPathStrictlyInside(resolved, this.baseRoot)) {
+      return resolved;
     }
-    return resolved;
+    if (allowLegacyRoot) {
+      const legacyRoot = this.resolveSafeLegacyWorktreeRootIfPresent();
+      if (legacyRoot && isResolvedPathStrictlyInside(resolved, legacyRoot)) {
+        return resolved;
+      }
+    }
+    throw new HttpError(
+      400,
+      'PATH_TRAVERSAL_REJECTED',
+      `Refusing operation outside managed worktree root "${this.baseRoot}": "${candidatePath}".`,
+    );
   }
 
   /**
@@ -1102,7 +1280,7 @@ export class WorkspaceManager {
     }
 
     this.assertBaseRootUnchanged();
-    const resolved = this.assertPathInsideWorktreeRoot(input.path);
+    const resolved = this.assertPathInsideManagedRoot(input.path, true);
     const exists = pathExistsNoFollow(resolved);
     if (!exists) {
       return {
@@ -1246,7 +1424,7 @@ export class WorkspaceManager {
       : undefined;
 
     this.assertBaseRootUnchanged();
-    const resolvedTarget = this.assertPathInsideWorktreeRoot(input.path);
+    const resolvedTarget = this.assertPathInsideManagedRoot(input.path, true);
     const sourceGit = inspectGitWorkspace(input.sourcePath);
     if (!sourceGit.isGit || !sourceGit.repoRoot) {
       throw new HttpError(
@@ -1514,6 +1692,19 @@ export class WorkspaceManager {
       for (const entry of readdirSync(this.baseRoot, { withFileTypes: true })) {
         if (entry.isDirectory() && entry.name !== WORKTREE_META_DIRNAME) {
           managedDirs.push(path.join(this.baseRoot, entry.name));
+        }
+      }
+    }
+    let legacyRoot: string | undefined;
+    try {
+      legacyRoot = this.resolveSafeLegacyWorktreeRootIfPresent();
+    } catch {
+      legacyRoot = undefined;
+    }
+    if (legacyRoot) {
+      for (const entry of readdirSync(legacyRoot, { withFileTypes: true })) {
+        if (entry.isDirectory() && entry.name !== WORKTREE_META_DIRNAME) {
+          managedDirs.push(path.join(legacyRoot, entry.name));
         }
       }
     }

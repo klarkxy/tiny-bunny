@@ -143,6 +143,12 @@ export interface WorkerSettings {
   readonly builtinProfileOverrides?: Readonly<
     Record<string, WorkerBuiltinProfileOverride>
   >;
+  /**
+   * Optional explicit absolute base directory for isolated worker/swarm Git worktrees.
+   * Defaults to `<parent of dataDir>/<basename(dataDir)>-worktrees` outside `dataDir`.
+   * Applied on Core startup; changes take effect after restarting Core.
+   */
+  readonly worktreeRoot?: string;
 }
 
 export interface WorkerBucketOccupancy {

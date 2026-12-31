@@ -40,6 +40,7 @@ import {
   normalizeSafeRelativePath,
   probeExternalCommand,
   redactWorkerText,
+  resolveAdapterPassthroughEnvKeys,
   resolveEffectiveAccess,
 } from './common.js';
 
@@ -712,6 +713,7 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
   readonly backendId = 'native:codex-app-server' as const;
   readonly waitingSlotPolicy: WaitingSlotPolicy = 'release-llm-keep-process';
   readonly processOwnership: ProcessOwnership = 'pooled-daemon';
+  readonly passthroughEnvKeys: readonly string[];
 
   readonly pool: ExternalProcessPool<CodexJsonRpcDaemonClient>;
   private readonly processManager: WindowsSafeProcessManager;
@@ -725,6 +727,10 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
   constructor(options: CodexAppServerAdapterOptions) {
     this.processManager = options.processManager;
     this.commandOverride = options.commandOverride;
+    this.passthroughEnvKeys = resolveAdapterPassthroughEnvKeys(
+      this.backendId,
+      options.commandOverride?.passthroughEnvKeys,
+    );
     this.cancelGraceMs = options.cancelGraceMs ?? 3_000;
     this.permissionTimeoutMs =
       options.permissionTimeoutMs ?? DEFAULT_PERMISSION_TIMEOUT_MS;
@@ -823,6 +829,7 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
             buildChildEnvHygienePatch(),
             this.commandOverride?.env,
           ),
+          passthroughEnvKeys: this.passthroughEnvKeys,
           ownership: 'pooled-daemon',
           cancelGraceMs: this.cancelGraceMs,
           nodeExecutable: this.commandOverride?.nodeExecutable,

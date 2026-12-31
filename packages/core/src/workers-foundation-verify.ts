@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -27,7 +28,9 @@ import type {
   WorkerSettings,
 } from '@tiny-bunny/shared-contract';
 import {
+  canonicalizePathWithExistingAncestor,
   enforceZeroTelemetryEnvironment,
+  isSameOrSubpath,
   resolveIsolatedDataDir,
 } from './data-dir.js';
 import { createTinyBunnyRuntimeHost } from './runtime-host.js';
@@ -1335,6 +1338,232 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
       }),
     (err: unknown) =>
       err instanceof HttpError && err.code === 'INVALID_BASE_REVISION',
+  );
+
+  // WP-A1: default worktree root MUST be outside dataDir (not sharing a directory tree with ipc.json),
+  // explicit worktreeBaseRoot inside dataDir MUST be rejected, and legacy `<dataDir>/worktrees` +
+  // `.worktree-meta` MUST remain readable for inspectSafety & cleanupWorktree!
+  const defaultBaseRoot = manager.getWorktreeBaseRoot();
+  assert.equal(
+    isSameOrSubpath(defaultBaseRoot, dataDir),
+    false,
+    `Default worktree base root "${defaultBaseRoot}" MUST be outside dataDir "${dataDir}"`,
+  );
+  assert.equal(
+    isSameOrSubpath(created.path, dataDir),
+    false,
+    `Created worktree path "${created.path}" MUST NOT reside inside dataDir "${dataDir}"`,
+  );
+  assert.throws(
+    () =>
+      new WorkspaceManager({
+        dataDir,
+        worktreeBaseRoot: path.join(dataDir, 'nested-worktrees'),
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'FORBIDDEN_WORKTREE_ROOT',
+    'Explicit worktreeBaseRoot inside dataDir must be rejected',
+  );
+  assert.throws(
+    () =>
+      new WorkspaceManager({
+        dataDir,
+        worktreeBaseRoot: 'relative-worktrees',
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'FORBIDDEN_WORKTREE_ROOT',
+    'Relative explicit worktreeBaseRoot must be rejected',
+  );
+  assert.throws(
+    () =>
+      validateWorkerSettings({
+        ...createDefaultWorkerSettings(),
+        worktreeRoot: 'relative-worktrees',
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+    'Relative workers.worktreeRoot must be rejected by validateWorkerSettings',
+  );
+  const sanitizedRelWorktreeRoot = sanitizeStoredWorkerSettings({
+    ...createDefaultWorkerSettings(),
+    worktreeRoot: 'relative-worktrees',
+  });
+  assert.equal(
+    sanitizedRelWorktreeRoot.worktreeRoot,
+    undefined,
+    'sanitizeStoredWorkerSettings must drop relative workers.worktreeRoot',
+  );
+
+  // Backward-compatible legacy `<dataDir>/worktrees/.worktree-meta` lookup & cleanup
+  const legacyRootDir = path.join(dataDir, 'legacy-wt-compat');
+  const legacyDataDir = path.join(legacyRootDir, 'core-data');
+  const legacyRepoDir = path.join(legacyRootDir, 'repo');
+  mkdirSync(legacyDataDir, { recursive: true });
+  mkdirSync(legacyRepoDir, { recursive: true });
+  runGitChecked(legacyRepoDir, ['init']);
+  runGitChecked(legacyRepoDir, [
+    'config',
+    'user.email',
+    'verify@tiny-bunny.local',
+  ]);
+  runGitChecked(legacyRepoDir, ['config', 'user.name', 'Tiny Bunny Verify']);
+  writeFileSync(path.join(legacyRepoDir, 'README.md'), 'legacy init\n', 'utf8');
+  runGitChecked(legacyRepoDir, ['add', 'README.md']);
+  runGitChecked(legacyRepoDir, ['commit', '-m', 'legacy init']);
+  const legacyBaseRev = runGitChecked(legacyRepoDir, ['rev-parse', 'HEAD']);
+
+  const legacyWorktreesDir = path.join(legacyDataDir, 'worktrees');
+  const legacyWtPath = path.join(legacyWorktreesDir, 'wt-legacy-worker');
+  const legacyBranch = 'worker/legacy/worker';
+  mkdirSync(legacyWorktreesDir, { recursive: true });
+  runGitChecked(legacyRepoDir, [
+    'worktree',
+    'add',
+    '-b',
+    legacyBranch,
+    legacyWtPath,
+    legacyBaseRev,
+  ]);
+  const resolvedLegacyWtPath =
+    canonicalizePathWithExistingAncestor(legacyWtPath);
+  const resolvedLegacyRepoRoot =
+    canonicalizePathWithExistingAncestor(legacyRepoDir);
+  const normalizedForHash =
+    process.platform === 'win32'
+      ? path.normalize(resolvedLegacyWtPath).toLowerCase()
+      : path.normalize(resolvedLegacyWtPath);
+  const metaHash = createHash('sha256')
+    .update(normalizedForHash)
+    .digest('hex')
+    .slice(0, 24);
+  const legacyMetaDir = path.join(legacyWorktreesDir, '.worktree-meta');
+  mkdirSync(legacyMetaDir, { recursive: true });
+  const legacyMetaFile = path.join(legacyMetaDir, `${metaHash}.json`);
+  writeFileSync(
+    legacyMetaFile,
+    JSON.stringify({
+      path: resolvedLegacyWtPath,
+      repoRoot: resolvedLegacyRepoRoot,
+      branch: legacyBranch,
+      baseRevision: legacyBaseRev,
+      createdAt: new Date().toISOString(),
+    }),
+    'utf8',
+  );
+
+  // Add an unmerged commit on detached HEAD in the legacy worktree so we prove
+  // WorkspaceManager actually reads the legacy `.worktree-meta` baseRevision!
+  runGitChecked(legacyWtPath, ['switch', '--detach']);
+  writeFileSync(path.join(legacyWtPath, 'unmerged.txt'), 'wip\n', 'utf8');
+  runGitChecked(legacyWtPath, ['add', 'unmerged.txt']);
+  runGitChecked(legacyWtPath, ['commit', '-m', 'legacy detached commit']);
+  const legacyDetachedHead = runGitChecked(legacyWtPath, ['rev-parse', 'HEAD']);
+
+  const legacyWm = new WorkspaceManager({ dataDir: legacyDataDir });
+  assert.equal(
+    isSameOrSubpath(legacyWm.getWorktreeBaseRoot(), legacyDataDir),
+    false,
+    'WorkspaceManager default base root must be outside legacyDataDir',
+  );
+  const legacySafety = legacyWm.inspectSafety({
+    kind: 'share',
+    path: legacyWtPath,
+    baseRevision: legacyDetachedHead,
+    lifecycle: 'retained',
+    hasActiveOwner: false,
+  });
+  assert.equal(
+    legacySafety.unmergedCommits,
+    1,
+    'inspectSafety must read legacy <dataDir>/worktrees/.worktree-meta baseRevision',
+  );
+  assert.throws(
+    () =>
+      legacyWm.cleanupWorktree({
+        kind: 'share',
+        path: legacyWtPath,
+        sourcePath: legacyRepoDir,
+        baseRevision: legacyDetachedHead,
+        lifecycle: 'retained',
+        hasActiveOwner: false,
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'WORKSPACE_HAS_UNMERGED_WORK',
+    'Non-force cleanup of legacy worktree with unmerged commits must be blocked via legacy .worktree-meta',
+  );
+  // Arbitrary files inside legacyDataDir (like ipc.json) outside legacy worktrees dir MUST STILL be rejected!
+  writeFileSync(path.join(legacyDataDir, 'ipc.json'), '{}', 'utf8');
+  assert.throws(
+    () =>
+      legacyWm.cleanupWorktree({
+        kind: 'share',
+        path: path.join(legacyDataDir, 'ipc.json'),
+        sourcePath: legacyRepoDir,
+        lifecycle: 'retained',
+        hasActiveOwner: false,
+        force: true,
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'PATH_TRAVERSAL_REJECTED',
+    'Files inside dataDir outside legacy worktrees directory must still be rejected',
+  );
+  // Force cleanup of legacy worktree succeeds and cleans up legacy .worktree-meta file!
+  const legacyCleaned = legacyWm.cleanupWorktree({
+    kind: 'share',
+    path: legacyWtPath,
+    sourcePath: legacyRepoDir,
+    lifecycle: 'retained',
+    hasActiveOwner: false,
+    force: true,
+  });
+  assert.equal(legacyCleaned.removed, true);
+  assert.equal(existsSync(legacyWtPath), false);
+  assert.equal(existsSync(legacyMetaFile), false);
+
+  // Even if legacy `<dataDir>/worktrees` is replaced with a symlink/junction,
+  // creating/inspecting/cleaning a worktree under the NEW sibling baseRoot MUST succeed cleanly,
+  // while accessing a path under the symlinked legacy dir MUST fail closed!
+  rmSync(legacyWorktreesDir, { recursive: true, force: true });
+  const symlinkEscapeTarget = path.join(
+    legacyRootDir,
+    'outside-symlink-target',
+  );
+  mkdirSync(symlinkEscapeTarget, { recursive: true });
+  symlinkSync(
+    symlinkEscapeTarget,
+    legacyWorktreesDir,
+    process.platform === 'win32' ? 'junction' : 'dir',
+  );
+  const newRootWt = legacyWm.createWorktree({
+    ownerId: 'new-root-ok',
+    label: 'clean',
+    sourcePath: legacyRepoDir,
+  });
+  const newRootCleaned = legacyWm.cleanupWorktree({
+    kind: 'share',
+    path: newRootWt.path,
+    sourcePath: legacyRepoDir,
+    baseRevision: newRootWt.baseRevision,
+    branch: newRootWt.branch,
+    lifecycle: 'retained',
+    hasActiveOwner: false,
+  });
+  assert.equal(
+    newRootCleaned.removed,
+    true,
+    'Symlinked legacy <dataDir>/worktrees must not break cleanup of worktrees in the new baseRoot',
+  );
+  assert.throws(
+    () =>
+      legacyWm.inspectSafety({
+        kind: 'share',
+        path: path.join(legacyWorktreesDir, 'wt-escaped'),
+        lifecycle: 'retained',
+        hasActiveOwner: false,
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'FORBIDDEN_WORKTREE_METADATA',
+    'Inspecting a path under symlinked legacy <dataDir>/worktrees must fail closed',
   );
 }
 
@@ -4099,14 +4328,10 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     writeFileSync(sleeper, 'setInterval(() => {}, 1000);\n', 'utf8');
     const daemonFail = await pm.spawnManaged({
       runId: 'daemon-fail-cancel',
-      command: process.execPath,
+      command: 'node',
       args: [sleeper],
       cwd: pmDir,
       ownership: 'pooled-daemon',
-      env:
-        typeof process.versions.electron === 'string'
-          ? { ELECTRON_RUN_AS_NODE: '1' }
-          : undefined,
       onGracefulCancel: async () => {
         throw new Error('protocol disconnected');
       },
@@ -4128,14 +4353,10 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     });
     const exitedHandle = await pmExited.spawnManaged({
       runId: 'already-exited-run',
-      command: process.execPath,
+      command: 'node',
       args: [entryJs],
       cwd: pmDir,
       ownership: 'per-run',
-      env:
-        typeof process.versions.electron === 'string'
-          ? { ELECTRON_RUN_AS_NODE: '1' }
-          : undefined,
     });
     await exitedHandle.exit;
     const exitedCancel = await exitedHandle.cancel('after-exit');
@@ -4304,6 +4525,12 @@ async function main(): Promise<void> {
   } finally {
     try {
       rmSync(dataDir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 100,
+      });
+      rmSync(`${dataDir}-worktrees`, {
         recursive: true,
         force: true,
         maxRetries: 5,

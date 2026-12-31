@@ -65,6 +65,7 @@ import {
   normalizeSafeRelativePath,
   probeExternalCommand,
   redactWorkerText,
+  resolveAdapterPassthroughEnvKeys,
   resolveAgyCommandCandidate,
   resolveEffectiveAccess,
   resolveEffectiveProcessEnv,
@@ -442,6 +443,7 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
   readonly backendId: AcpBackendId;
   readonly waitingSlotPolicy: WaitingSlotPolicy;
   readonly processOwnership: ProcessOwnership;
+  readonly passthroughEnvKeys: readonly string[];
 
   private readonly descriptor: AcpBackendDescriptor;
   private readonly processManager: WindowsSafeProcessManager;
@@ -458,6 +460,10 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
     this.backendId = this.descriptor.backendId;
     this.waitingSlotPolicy = this.descriptor.waitingSlotPolicy;
     this.processOwnership = this.descriptor.processOwnership;
+    this.passthroughEnvKeys = resolveAdapterPassthroughEnvKeys(
+      this.backendId,
+      options.commandOverride?.passthroughEnvKeys,
+    );
     this.processManager = options.processManager;
     this.commandOverride = options.commandOverride;
     this.cancelGraceMs = options.cancelGraceMs ?? 3_000;
@@ -575,7 +581,8 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
       }
     }
 
-    // AionCore pitfall #5: preserve shell env & explicit sandbox_mode on real `codex-acp` invocations.
+    // Enforce minimal core shell env inheritance & explicit sandbox_mode on real `codex-acp` invocations
+    // (never `inherit=all` or `include_only=[]`, so nested agent shells cannot harvest sensitive host env vars).
     if (this.backendId === 'acp:codex' && !this.commandOverride?.baseArgs) {
       const codexSandbox =
         effectiveAccess === 'read' || request.target.sandboxMode === 'read-only'
@@ -583,9 +590,7 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
           : 'workspace-write';
       spawnArgs.push(
         '-c',
-        'shell_environment_policy.inherit=all',
-        '-c',
-        'shell_environment_policy.include_only=[]',
+        'shell_environment_policy.inherit=core',
         '-c',
         `sandbox_mode=${codexSandbox}`,
       );
@@ -691,12 +696,19 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
       }
     };
 
+    const turnPassthroughEnvKeys = resolveAdapterPassthroughEnvKeys(
+      this.backendId,
+      this.commandOverride?.passthroughEnvKeys,
+      request.target.authMode,
+    );
+
     managedHandle = await this.processManager.spawnManaged({
       runId: request.runId,
       command,
       args: spawnArgs,
       cwd: request.workspaceDir,
       env: childEnv,
+      passthroughEnvKeys: turnPassthroughEnvKeys,
       ownership: this.processOwnership,
       cancelGraceMs: this.cancelGraceMs,
       nodeExecutable: this.commandOverride?.nodeExecutable,
