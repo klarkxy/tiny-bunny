@@ -1,0 +1,902 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:" />
+<title>Tiny Bunny 界面原型 · WP-UI 参考</title>
+<style>
+/* ==========================================================================
+   Tokens — 沿用 packages/renderer/src/style.css 已确认的暖白 / 夜梅 + rose。
+   新增：note（便签纸）、danger（破坏性操作，与 rose 区分）、faint（第三文字角色）。
+   间距 4px 网格；圆角 sm 8 / md 12 / lg 16，嵌套元素 = 外层圆角 − 内边距。
+   ========================================================================== */
+:root {
+  color-scheme: light;
+  --paper: #faf7f4;
+  --surface: #ffffff;
+  --alt: #f3ece7;
+  --bubble: #f5e5eb;
+  --line: #e6dce0;
+  --line-strong: #d6c8ce;
+  --ink: #2b2127;
+  --muted: #665661;
+  --faint: #8f8089;
+  --rose: #a83862;
+  --rose-soft: #f5e5eb;
+  --on: #ffffff;
+  --green: #256f44;
+  --green-soft: #e3f1e8;
+  --amber: #9a5b13;
+  --amber-soft: #f8ecd9;
+  --danger: #b3261e;
+  --note: #fff7e3;
+  --note-line: #ecdcb4;
+  --backdrop: #ebe6e6;
+  --shadow: 0 12px 48px #3316231a, 0 0 0 1px #3316230f;
+  --pop-shadow: 0 8px 28px #33162324, 0 0 0 1px #33162314;
+
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px; --s8: 32px;
+  --r-sm: 8px; --r-md: 12px; --r-lg: 16px;
+  --t-xs: 12px; --t-sm: 13px; --t-md: 14px; --t-lg: 16px; --t-xl: 20px;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+  font: 14px/1.6 "Noto Sans SC", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #161317;
+  --surface: #1f1a20;
+  --alt: #282129;
+  --bubble: #372433;
+  --line: #3a2f38;
+  --line-strong: #4a3c47;
+  --ink: #f1e9ee;
+  --muted: #bfaeb8;
+  --faint: #8d7d87;
+  --rose: #f08fb3;
+  --rose-soft: #3b2232;
+  --on: #2a1220;
+  --green: #8fd4a8;
+  --green-soft: #1d2c23;
+  --amber: #e6b86a;
+  --amber-soft: #2e2516;
+  --danger: #f2b8b5;
+  --note: #2a2419;
+  --note-line: #4a3f2a;
+  --backdrop: #0d0b0e;
+  --shadow: 0 12px 48px #00000066, 0 0 0 1px #ffffff12;
+  --pop-shadow: 0 8px 28px #00000080, 0 0 0 1px #ffffff14;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--backdrop); color: var(--ink); display: flex; flex-direction: column; }
+* { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--rose); outline-offset: 2px; }
+
+/* ---------- 原型控制条（不属于产品界面） ---------- */
+.proto-bar {
+  position: relative; z-index: 50; flex: none;
+  display: flex; flex-wrap: wrap; gap: var(--s3) var(--s5); align-items: center;
+  padding: var(--s2) var(--s5);
+  background: #241c22; color: #e9dde4; font-size: var(--t-xs);
+}
+.proto-bar strong { font-size: var(--t-sm); color: #fff; margin-right: var(--s2); }
+.proto-bar label { display: inline-flex; align-items: center; gap: var(--s2); color: #bfaeb8; }
+.proto-bar select { background: #352a32; border: 1px solid #4a3c47; border-radius: 6px; padding: 2px 6px; color: #f1e9ee; }
+.proto-bar .hint { margin-left: auto; color: #8d7d87; }
+.stage { flex: 1; display: grid; place-items: center; min-height: 0; padding: var(--s6) var(--s4); overflow: auto; }
+
+/* ---------- 窗口 ---------- */
+.window {
+  display: grid; grid-template-columns: 460px 0px; height: 780px;
+  background: var(--paper); border-radius: var(--r-lg); box-shadow: var(--shadow); overflow: hidden;
+  transition: grid-template-columns .28s var(--ease);
+}
+.window.with-side { grid-template-columns: 460px 420px; }
+.window.with-settings { grid-template-columns: 460px 560px; }
+.window.desk { grid-template-columns: 400px 780px; }
+.col { min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+.side { border-left: 1px solid var(--line); background: var(--surface); }
+
+/* ---------- 通用组件 ---------- */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 32px; padding: 0 var(--s3); border-radius: var(--r-sm);
+  border: 1px solid var(--line-strong); background: var(--surface); font-size: var(--t-sm); font-weight: 500;
+  transition: background .15s, border-color .15s;
+}
+.btn:hover { background: var(--alt); }
+.btn.primary { background: var(--rose); border-color: var(--rose); color: var(--on); }
+.btn.primary:hover { filter: brightness(1.06); }
+.btn.ghost { border-color: transparent; background: transparent; color: var(--muted); }
+.btn.ghost:hover { background: var(--alt); color: var(--ink); }
+.btn.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--line)); }
+.btn.sm { height: 28px; padding: 0 10px; font-size: var(--t-xs); }
+.btn[disabled] { opacity: .45; cursor: not-allowed; }
+.icon-btn {
+  width: 32px; height: 32px; display: inline-grid; place-items: center; border-radius: var(--r-sm);
+  border: 0; background: transparent; color: var(--muted);
+}
+.icon-btn:hover, .icon-btn[aria-expanded="true"] { background: var(--alt); color: var(--ink); }
+.icon { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.icon.sm { width: 15px; height: 15px; }
+.tag {
+  display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px; border-radius: 999px;
+  font-size: var(--t-xs); background: var(--alt); color: var(--muted); white-space: nowrap;
+}
+.tag.rose { background: var(--rose-soft); color: var(--rose); }
+.tag.green { background: var(--green-soft); color: var(--green); }
+.tag.amber { background: var(--amber-soft); color: var(--amber); }
+.dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.muted { color: var(--muted); }
+.faint { color: var(--faint); }
+.small { font-size: var(--t-xs); }
+.row { display: flex; align-items: center; gap: var(--s2); }
+.spacer { flex: 1; }
+.seg { display: inline-flex; padding: 3px; gap: 2px; border-radius: 10px; background: var(--alt); }
+.seg button { border: 0; background: transparent; height: 26px; padding: 0 var(--s3); border-radius: 7px; font-size: var(--t-xs); color: var(--muted); }
+.seg button[aria-pressed="true"] { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px #0000001a; }
+.switch { position: relative; width: 36px; height: 20px; border-radius: 999px; background: var(--line-strong); border: 0; padding: 0; }
+.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform .2s var(--ease); }
+.switch[aria-checked="true"] { background: var(--rose); }
+.switch[aria-checked="true"]::after { transform: translateX(16px); }
+.select {
+  display: inline-flex; align-items: center; justify-content: space-between; gap: var(--s2);
+  min-width: 180px; max-width: 240px; height: 32px; padding: 0 10px; border-radius: var(--r-sm);
+  border: 1px solid var(--line-strong); background: var(--surface); font-size: var(--t-sm);
+}
+.select span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.select .icon { transform: rotate(90deg); color: var(--faint); }
+details.more summary { list-style: none; cursor: pointer; color: var(--faint); font-size: var(--t-xs); display: inline-flex; gap: 4px; align-items: center; }
+details.more summary::-webkit-details-marker { display: none; }
+details.more[open] summary { color: var(--muted); }
+details.more[open] .more-chev { transform: rotate(90deg); }
+details.more .kv { margin-top: var(--s2); display: grid; grid-template-columns: auto 1fr; gap: 2px var(--s3); font-size: var(--t-xs); color: var(--muted); }
+details.more .kv code { font: 12px/1.5 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--ink); overflow-wrap: anywhere; }
+
+/* ---------- 顶栏 ---------- */
+.topbar { display: flex; align-items: center; gap: var(--s2); height: 56px; padding: 0 var(--s3) 0 var(--s4); border-bottom: 1px solid var(--line); flex: none; }
+.who { display: flex; align-items: center; gap: var(--s3); min-width: 0; }
+.avatar { position: relative; width: 34px; height: 34px; flex: none; }
+.avatar .face { position: absolute; inset: 6px 0 0 0; border-radius: 50%; background: var(--bubble); display: grid; place-items: center; font-size: 15px; }
+.avatar svg.ears { position: absolute; left: 7px; top: -5px; width: 20px; height: 16px; }
+.ears path { fill: var(--bubble); stroke: var(--rose); stroke-width: 1.3; transform-box: fill-box; }
+.ears .l { transform-origin: 50% 100%; }
+.ears .r { transform-origin: 50% 100%; }
+[data-mood="busy"] .ears .r { animation: twitch 2.4s var(--ease) infinite; }
+[data-mood="waiting"] .ears .l { transform: rotate(-18deg); }
+[data-mood="waiting"] .ears .r { transform: rotate(18deg); }
+@keyframes twitch { 0%, 70%, 100% { transform: rotate(0); } 78% { transform: rotate(14deg); } 86% { transform: rotate(-4deg); } }
+.who-text { display: flex; flex-direction: column; line-height: 1.25; min-width: 0; }
+.who-text b { font-size: var(--t-lg); font-weight: 650; letter-spacing: .01em; }
+.who-text span { font-size: var(--t-xs); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+[data-mood="waiting"] .who-text span { color: var(--rose); }
+.nav { display: flex; align-items: center; gap: 2px; margin-left: auto; }
+.nav-btn {
+  position: relative; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px;
+  border: 0; border-radius: var(--r-sm); background: transparent; color: var(--muted); font-size: var(--t-sm);
+}
+.nav-btn:hover { background: var(--alt); color: var(--ink); }
+.nav-btn[aria-current="true"] { background: var(--rose-soft); color: var(--rose); }
+.nav-btn .count { min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; background: var(--rose); color: var(--on); font-size: 11px; display: inline-grid; place-items: center; }
+
+/* ---------- 菜单 / 弹层 ---------- */
+.menu {
+  position: absolute; z-index: 20; min-width: 200px; padding: var(--s1); border-radius: var(--r-md);
+  background: var(--surface); box-shadow: var(--pop-shadow);
+}
+.menu button { display: flex; width: 100%; align-items: center; gap: var(--s3); height: 34px; padding: 0 var(--s2); border: 0; border-radius: var(--r-sm); background: transparent; font-size: var(--t-sm); text-align: left; }
+.menu button:hover { background: var(--alt); }
+.menu kbd { margin-left: auto; font: 11px ui-monospace, Consolas, monospace; color: var(--faint); }
+.menu hr { border: 0; border-top: 1px solid var(--line); margin: var(--s1) 0; }
+.menu .hint { padding: 6px var(--s2) 2px; font-size: 11px; color: var(--faint); }
+
+/* ---------- 对话 ---------- */
+.strip {
+  display: flex; align-items: center; gap: var(--s2); margin: var(--s3) var(--s4) 0; padding: var(--s2) var(--s3);
+  border-radius: var(--r-md); background: var(--alt); font-size: var(--t-sm); flex: none;
+}
+.strip b { font-weight: 600; }
+.feed { flex: 1; overflow-y: auto; padding: var(--s4) var(--s4) var(--s2); display: flex; flex-direction: column; gap: var(--s4); }
+.msg-user { align-self: flex-end; max-width: 82%; padding: var(--s2) var(--s3); border-radius: var(--r-md) var(--r-md) 4px var(--r-md); background: var(--bubble); }
+.msg-bunny { max-width: 100%; }
+.msg-bunny p { margin: 0 0 var(--s2); }
+.msg-bunny p:last-child { margin: 0; }
+.msg-meta { font-size: 11px; color: var(--faint); margin-bottom: 2px; }
+.empty-hello { margin: auto 0; text-align: center; color: var(--muted); }
+.empty-hello h2 { margin: 0 0 var(--s1); font-size: var(--t-xl); font-weight: 600; color: var(--ink); }
+.suggests { display: flex; flex-wrap: wrap; gap: var(--s2); justify-content: center; margin-top: var(--s4); }
+.suggest { border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 6px var(--s3); font-size: var(--t-sm); color: var(--muted); }
+.suggest:hover { color: var(--ink); border-color: var(--line-strong); }
+
+/* 派活便签 —— 本产品的标志性块：一张贴在对话里的便签，完成后"翻面"成交付物 */
+.note {
+  position: relative; padding: var(--s3) var(--s4) var(--s3); border-radius: 4px var(--r-md) var(--r-md) var(--r-md);
+  background: var(--note); border: 1px solid var(--note-line);
+  box-shadow: 0 1px 0 var(--note-line), 0 6px 16px -10px #5a3d1a40;
+}
+.note::before { /* 胶带 */
+  content: ""; position: absolute; top: -7px; left: 18px; width: 44px; height: 14px; border-radius: 2px;
+  background: color-mix(in srgb, var(--rose) 22%, transparent); transform: rotate(-3deg);
+}
+.note-head { display: flex; align-items: center; gap: var(--s2); font-size: var(--t-xs); color: var(--muted); }
+.note-title { margin: var(--s1) 0 var(--s2); font-weight: 600; font-size: var(--t-md); }
+.steps { list-style: none; margin: 0 0 var(--s3); padding: 0; display: grid; gap: 4px; font-size: var(--t-sm); }
+.steps li { display: flex; gap: var(--s2); align-items: center; color: var(--muted); }
+.steps li.done { color: var(--ink); }
+.steps li .tick { width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--line-strong); display: grid; place-items: center; flex: none; }
+.steps li.done .tick { background: var(--green); border-color: var(--green); color: var(--surface); }
+.steps li.now .tick { border-color: var(--rose); border-top-color: transparent; animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.note-foot { display: flex; align-items: center; gap: var(--s2); }
+.note.delivered { background: var(--surface); border-color: var(--line); }
+.note.delivered::before { background: color-mix(in srgb, var(--green) 28%, transparent); }
+.deliverable { display: flex; gap: var(--s3); align-items: center; padding: var(--s2) var(--s3); border-radius: var(--r-sm); background: var(--alt); margin-bottom: var(--s3); }
+.file-ico { width: 32px; height: 38px; border-radius: 4px; background: var(--surface); border: 1px solid var(--line); display: grid; place-items: center; font-size: 10px; font-weight: 700; color: var(--rose); flex: none; }
+
+/* 等你决定卡 */
+.ask {
+  border: 1px solid color-mix(in srgb, var(--rose) 35%, var(--line)); border-radius: var(--r-md); background: var(--surface);
+  padding: var(--s3) var(--s4);
+}
+.ask-head { display: flex; gap: var(--s2); align-items: center; font-size: var(--t-xs); color: var(--rose); font-weight: 600; }
+.ask-text { margin: var(--s1) 0 var(--s3); }
+.ask .files { margin: 0 0 var(--s3); padding: var(--s2) var(--s3); border-radius: var(--r-sm); background: var(--alt); font: 12px/1.7 ui-monospace, Consolas, monospace; color: var(--muted); }
+
+/* 首次启动引导 */
+.welcome { border-radius: var(--r-lg); background: var(--surface); border: 1px solid var(--line); padding: var(--s5); }
+.welcome h2 { margin: 0 0 var(--s1); font-size: var(--t-xl); font-weight: 600; }
+.welcome-text { margin: 0 0 var(--s4); color: var(--muted); }
+.welcome .choices { display: grid; gap: var(--s2); }
+.choice { display: flex; align-items: center; gap: var(--s3); padding: var(--s3); border-radius: var(--r-md); border: 1px solid var(--line); background: var(--paper); text-align: left; }
+.choice:hover { border-color: var(--line-strong); }
+.choice.main { border-color: color-mix(in srgb, var(--rose) 45%, var(--line)); background: var(--rose-soft); }
+.choice b { display: block; font-weight: 600; font-size: var(--t-md); }
+.choice-sub { font-size: var(--t-xs); color: var(--muted); }
+.choice .icon { flex: none; color: var(--rose); }
+
+/* 输入框 */
+.composer { margin: var(--s2) var(--s4) var(--s4); border: 1px solid var(--line-strong); border-radius: var(--r-lg); background: var(--surface); padding: var(--s3) var(--s3) var(--s2); flex: none; position: relative; }
+.composer textarea { width: 100%; border: 0; outline: 0; resize: none; background: transparent; min-height: 44px; font-size: var(--t-md); }
+.composer textarea::placeholder { color: var(--faint); }
+.composer-bar { display: flex; align-items: center; gap: var(--s1); }
+.send { width: 32px; height: 32px; border-radius: 50%; border: 0; display: grid; place-items: center; background: var(--rose); color: var(--on); margin-left: auto; }
+.send[disabled] { background: var(--alt); color: var(--faint); cursor: not-allowed; }
+
+/* ---------- 侧栏 ---------- */
+.side-head { display: flex; align-items: center; gap: var(--s2); height: 56px; padding: 0 var(--s3) 0 var(--s4); border-bottom: 1px solid var(--line); flex: none; }
+.side-head h3 { margin: 0; font-size: var(--t-lg); font-weight: 600; }
+.side-body { flex: 1; overflow-y: auto; padding: var(--s4); }
+.group-title { display: flex; align-items: center; gap: var(--s2); margin: var(--s5) 0 var(--s2); font-size: var(--t-xs); color: var(--faint); font-weight: 600; }
+.group-title:first-child { margin-top: 0; }
+.list { display: grid; gap: 2px; }
+.item { display: flex; align-items: center; gap: var(--s3); width: 100%; padding: 10px var(--s3); border: 0; border-radius: var(--r-md); background: transparent; text-align: left; }
+.item:hover { background: var(--alt); }
+.item .t { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item .s { font-size: var(--t-xs); color: var(--muted); }
+.item .grow { flex: 1; min-width: 0; display: grid; }
+.state-ico { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; flex: none; background: var(--alt); color: var(--muted); }
+.state-ico.run { color: var(--ink); }
+.state-ico.wait { background: var(--rose-soft); color: var(--rose); }
+.state-ico.ok { background: var(--green-soft); color: var(--green); }
+.tabs { display: flex; gap: var(--s4); border-bottom: 1px solid var(--line); margin: 0 calc(var(--s4) * -1) var(--s4); padding: 0 var(--s4); }
+.tab { border: 0; background: transparent; height: 38px; padding: 0; font-size: var(--t-sm); color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; display: inline-flex; align-items: center; gap: 6px; }
+.tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--rose); font-weight: 600; }
+.card { border: 1px solid var(--line); border-radius: var(--r-md); padding: var(--s3) var(--s4); background: var(--surface); }
+.member { display: flex; gap: var(--s3); align-items: flex-start; padding: var(--s3) 0; border-bottom: 1px solid var(--line); }
+.member:last-child { border-bottom: 0; }
+.member .grow { flex: 1; min-width: 0; }
+.mini-avatar { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; background: var(--alt); font-size: var(--t-xs); font-weight: 700; color: var(--muted); flex: none; }
+.board-msg { padding: var(--s2) 0; border-bottom: 1px dashed var(--line); font-size: var(--t-sm); }
+.board-msg b { font-weight: 600; }
+.search { display: flex; align-items: center; gap: var(--s2); height: 36px; padding: 0 var(--s3); border-radius: var(--r-md); background: var(--alt); color: var(--faint); margin-bottom: var(--s4); }
+.search input { border: 0; outline: 0; background: transparent; flex: 1; font-size: var(--t-sm); }
+.chips { display: flex; gap: var(--s1); flex-wrap: wrap; margin-bottom: var(--s3); }
+.chip { border: 1px solid var(--line); background: transparent; border-radius: 999px; height: 26px; padding: 0 10px; font-size: var(--t-xs); color: var(--muted); }
+.chip[aria-pressed="true"] { border-color: var(--ink); color: var(--ink); }
+.drawer-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s2); }
+.drawer-item { border: 1px solid var(--line); border-radius: var(--r-md); padding: var(--s3); background: var(--paper); text-align: left; display: grid; gap: var(--s2); }
+.drawer-item:hover { border-color: var(--line-strong); }
+.drawer-item .t { font-weight: 500; font-size: var(--t-sm); }
+
+/* ---------- 设置 ---------- */
+.settings { display: grid; grid-template-columns: 148px 1fr; flex: 1; min-height: 0; }
+.settings nav { padding: var(--s3) var(--s2); border-right: 1px solid var(--line); display: grid; align-content: start; gap: 2px; background: var(--paper); }
+.snav { border: 0; background: transparent; text-align: left; height: 34px; padding: 0 var(--s3); border-radius: var(--r-sm); font-size: var(--t-sm); color: var(--muted); }
+.snav:hover { background: var(--alt); color: var(--ink); }
+.snav[aria-current="true"] { background: var(--surface); color: var(--ink); font-weight: 600; box-shadow: 0 0 0 1px var(--line); }
+.settings nav hr { border: 0; border-top: 1px solid var(--line); margin: var(--s2) var(--s2); }
+.settings .page { overflow-y: auto; padding: var(--s5) var(--s6) var(--s8); }
+.page h4 { margin: 0 0 var(--s1); font-size: var(--t-lg); font-weight: 600; }
+.page .lead { margin: 0 0 var(--s5); color: var(--muted); font-size: var(--t-sm); }
+.section-label { margin: var(--s6) 0 var(--s2); font-size: var(--t-xs); font-weight: 600; color: var(--faint); }
+.section-label:first-of-type { margin-top: 0; }
+.rows { border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); }
+.setting { display: flex; align-items: center; gap: var(--s4); padding: var(--s3) var(--s4); border-bottom: 1px solid var(--line); }
+.setting:last-child { border-bottom: 0; }
+.setting .grow { flex: 1; min-width: 0; }
+.setting .lbl { font-weight: 500; }
+.setting .d { font-size: var(--t-xs); color: var(--muted); }
+.stat-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s2); }
+.stat { border: 1px solid var(--line); border-radius: var(--r-md); padding: var(--s3); background: var(--surface); }
+.stat b { display: block; font-size: var(--t-xl); font-weight: 600; }
+.stat-sub { font-size: var(--t-xs); color: var(--muted); }
+.stepper { display: inline-flex; align-items: center; border: 1px solid var(--line-strong); border-radius: var(--r-sm); overflow: hidden; }
+.step-btn { width: 28px; height: 28px; border: 0; background: var(--surface); color: var(--muted); }
+.step-val { min-width: 28px; text-align: center; font-size: var(--t-sm); }
+
+/* ---------- 小程序施工态 ---------- */
+.app-surface { flex: 1; display: grid; grid-template-rows: 44px 1fr; background: var(--paper); min-height: 0; }
+.app-chrome { display: flex; align-items: center; gap: var(--s2); padding: 0 var(--s3); border-bottom: 1px solid var(--line); background: var(--surface); font-size: var(--t-sm); }
+.kanban { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s3); padding: var(--s4); overflow: auto; }
+.kcol { background: var(--alt); border-radius: var(--r-md); padding: var(--s2); display: grid; gap: var(--s2); align-content: start; }
+.kcol h5 { margin: var(--s1) var(--s1) 0; font-size: var(--t-xs); color: var(--muted); font-weight: 600; }
+.kcard { background: var(--surface); border-radius: var(--r-sm); padding: var(--s2) var(--s3); font-size: var(--t-sm); box-shadow: 0 1px 2px #0000000f; }
+.detail-banner { display: flex; align-items: center; gap: var(--s2); margin: var(--s3) var(--s4) 0; padding: var(--s2) var(--s3); border-radius: var(--r-md); background: var(--rose-soft); color: var(--rose); font-size: var(--t-sm); flex: none; }
+.app-tile { display: flex; gap: var(--s3); align-items: center; padding: var(--s3); border-radius: var(--r-md); border: 1px solid var(--line); background: var(--paper); text-align: left; width: 100%; }
+.app-tile:hover { border-color: var(--line-strong); }
+.app-ico { width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; background: var(--rose-soft); color: var(--rose); flex: none; }
+
+/* ---------- 遮罩层 ---------- */
+.overlay { position: fixed; inset: 0; z-index: 40; background: #1a10164d; display: grid; place-items: start center; padding-top: 14vh; }
+.palette { width: 520px; border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--pop-shadow); overflow: hidden; }
+.palette input { width: 100%; border: 0; border-bottom: 1px solid var(--line); padding: var(--s4); outline: 0; background: transparent; font-size: var(--t-lg); }
+.palette .menu { position: static; box-shadow: none; padding: var(--s2); }
+.dialog { width: 380px; margin-top: 8vh; border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--pop-shadow); padding: var(--s5); }
+.dialog h4 { margin: 0 0 var(--s2); font-size: var(--t-lg); }
+.dialog-text { margin: 0 0 var(--s5); color: var(--muted); font-size: var(--t-sm); }
+.toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 60; padding: var(--s2) var(--s4); border-radius: var(--r-md); background: var(--ink); color: var(--paper); font-size: var(--t-sm); box-shadow: var(--pop-shadow); }
+.spinner { width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid var(--rose); border-top-color: transparent; animation: spin 1s linear infinite; }
+
+/* 减少动态效果：放在最后，靠顺序和同等特异性覆盖动画，不用 !important */
+@media (prefers-reduced-motion: reduce) {
+  .window[data-mood] .ears path, .steps li.now .tick, .spinner { animation: none; }
+  .window, .switch::after, .btn { transition: none; }
+}
+</style>
+</head>
+<body>
+<section class="proto-bar" aria-label="原型控制">
+  <strong>Tiny Bunny 原型</strong>
+  <label>场景
+    <select id="scenario">
+      <option value="daily">日常：后台有活在做</option>
+      <option value="waiting">等你决定：有审批</option>
+      <option value="first">首次启动：还没接模型</option>
+      <option value="empty">空闲：新的一页</option>
+    </select>
+  </label>
+  <label>主题
+    <select id="theme"><option value="light">浅色</option><option value="dark">深色</option></select>
+  </label>
+  <span class="hint">纯静态原型，数据均为示例 · Ctrl+K 打开命令面板 · 对应修复方案 WP-UI</span>
+</section>
+<div class="stage"><div id="app"></div></div>
+<div id="layer"></div>
+
+<script>
+/* ==========================================================================
+   原型状态：一个可辨识联合的 Route（与 WP-UI-1 的建议一致）+ overlay。
+   ========================================================================== */
+const ICONS = {
+  tasks: '<path d="M9 6h11M9 12h11M9 18h11"/><path d="m3.5 6 1.2 1.2L7 5M3.5 12l1.2 1.2L7 11M3.5 18l1.2 1.2L7 17"/>',
+  apps: '<rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/>',
+  more: '<circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/>',
+  close: '<path d="M6 6l12 12M18 6 6 18"/>',
+  back: '<path d="m15 6-6 6 6 6"/>',
+  clip: '<path d="m20 11-8.5 8.5a5 5 0 0 1-7-7L13 4a3.3 3.3 0 0 1 4.7 4.7l-8.4 8.4a1.7 1.7 0 0 1-2.4-2.4L14.5 7"/>',
+  up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="m20 20-3.8-3.8"/>',
+  history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/>',
+  cmd: '<path d="M4 7h16M4 12h10M4 17h7"/>',
+  drawer: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 12h18M10 16h4"/>',
+  check: '<path d="m5 12 4.5 4.5L19 7"/>',
+  hand: '<path d="M12 3v9M8 6v7M16 6v7M5 10v4a7 7 0 0 0 14 0V8"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  login: '<path d="M10 17l5-5-5-5M15 12H3M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  users: '<circle cx="9" cy="8" r="3.2"/><path d="M3.5 19a5.5 5.5 0 0 1 11 0M16 5.2a3.2 3.2 0 0 1 0 5.6M18 14.5a5.5 5.5 0 0 1 3 4.5"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  chev: '<path d="m9 6 6 6-6 6"/>',
+  compress: '<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>',
+  page: '<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/>',
+};
+const icon = (n, cls = '') => `<svg class="icon ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`;
+const isMac = /Mac/.test(navigator.platform);
+const KBD = isMac ? '⌘K' : 'Ctrl+K';
+
+const state = {
+  scenario: 'daily',
+  theme: matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
+  route: { kind: 'chat' },
+  overlay: null,         // 'palette' | {kind:'confirm-kill', member} | null
+  menu: null,            // 'more' | 'composer-more' | null
+  noteDelivered: false,
+  settingsSection: 'account',
+  extTab: 'installed',
+  swarmTab: 'members',
+  drawerFilter: 'all',
+  toast: null,
+};
+
+/* ---------- 示例数据 ---------- */
+const TASKS = [
+  { id: 't1', title: '整理 Q4 用户访谈纪要', who: '后台助手', state: 'run', note: '正在归纳第 3 / 5 份访谈' },
+  { id: 's1', title: '重构登录页（3 位帮手协作）', who: '蜂群', state: 'wait', note: '1 项等你决定', swarm: true },
+  { id: 't2', title: '核对发票与报销单', who: '后台助手', state: 'ok', note: '已交付到抽屉 · 14:02' },
+  { id: 't3', title: '调研三家向量数据库价格', who: '规划助手', state: 'ok', note: '已交付到抽屉 · 昨天' },
+];
+const MEMBERS = [
+  { name: '统筹', role: '协调分工', model: '主力模型', state: '等待成员回报', tone: '', id: 'coordinator', branch: '—' },
+  { name: '页面', role: '改登录页样式与表单', model: '施工模型', state: '等你决定', tone: 'rose', id: 'worker-1', branch: 'worker/s1/login-ui-3f2a9c' },
+  { name: '校验', role: '只读检查与回归', model: '外部 · Codex', state: '工作中', tone: 'amber', id: 'verifier-1', branch: '只读，无分支' },
+];
+const DRAWER = [
+  { kind: 'DOC', title: '发票核对结果.xlsx', from: '核对发票与报销单', when: '今天 14:02', type: 'file' },
+  { kind: 'MD', title: '向量数据库价格对比', from: '调研三家向量数据库价格', when: '昨天', type: 'doc' },
+  { kind: 'DIFF', title: '登录页改动（待合并）', from: '重构登录页', when: '进行中', type: 'code' },
+  { kind: 'PNG', title: '访谈词云草图', from: '整理 Q4 用户访谈纪要', when: '周一', type: 'file' },
+];
+const APPS = [
+  { name: '看板', desc: '把待办拆成卡片，拖着排', glyph: '▦' },
+  { name: '文档打磨', desc: '一段一段地改稿', glyph: '✎' },
+  { name: '数据透视', desc: '看表格、做图表', glyph: '◔' },
+];
+
+/* ---------- 派生 ---------- */
+function mood() {
+  if (state.scenario === 'waiting') return 'waiting';
+  if (state.scenario === 'daily') return 'busy';
+  return 'idle';
+}
+function statusText() {
+  return { waiting: '有一件事等你决定', busy: '后台在整理访谈纪要', idle: state.scenario === 'first' ? '还没接上模型' : '随时可以开始' }[mood()];
+}
+const activeTaskCount = () => (state.scenario === 'daily' || state.scenario === 'waiting' ? 2 : 0);
+
+/* ---------- 渲染 ---------- */
+function render() {
+  document.documentElement.dataset.theme = state.theme;
+  const r = state.route;
+  const winCls = r.kind === 'chat' ? '' : r.kind === 'settings' ? 'with-settings' : r.kind === 'miniapp' && r.appId ? 'desk' : 'with-side';
+  document.getElementById('app').innerHTML = `
+    <div class="window ${winCls}" data-mood="${mood()}">
+      <section class="col" aria-label="对话">${renderTopbar()}${renderChatColumn()}</section>
+      <section class="col side" aria-label="侧栏" ${r.kind === 'chat' ? 'hidden' : ''}>${renderSide()}</section>
+    </div>`;
+  document.getElementById('layer').innerHTML = renderOverlay();
+}
+
+function renderTopbar() {
+  const r = state.route;
+  const cnt = activeTaskCount();
+  return `
+  <header class="topbar">
+    <div class="who">
+      <div class="avatar" aria-hidden="true">
+        <svg class="ears" viewBox="0 0 20 16"><path class="lbl" d="M4 15C2 9 2 3 5 1c2.5 2 2.5 8 1.5 14z"/><path class="r" d="M13.5 15c-1-6-1-12 1.5-14 3 2 3 8 1 14z"/></svg>
+        <div class="face">🐰</div>
+      </div>
+      <div class="who-text"><b>Bunny</b><span role="status">${statusText()}</span></div>
+    </div>
+    <nav class="nav" aria-label="主导航">
+      <button class="nav-btn" data-go="tasks" aria-current="${r.kind === 'tasks'}">${icon('tasks', 'sm')}任务${cnt ? `<span class="count" aria-label="${cnt} 项进行中">${cnt}</span>` : ''}</button>
+      <button class="nav-btn" data-go="miniapp" aria-current="${r.kind === 'miniapp'}">${icon('apps', 'sm')}小程序</button>
+      <div style="position:relative">
+        <button class="icon-btn" data-menu="more" aria-label="更多" aria-expanded="${state.menu === 'more'}">${icon('more')}</button>
+        ${state.menu === 'more' ? `
+        <div class="menu" style="right:0;top:38px" role="menu">
+          <button role="menuitem" data-go="drawer">${icon('drawer', 'sm')}抽屉</button>
+          <button role="menuitem" data-go="history">${icon('history', 'sm')}找以前的对话</button>
+          <button role="menuitem" data-open="palette">${icon('cmd', 'sm')}命令面板<kbd>${KBD}</kbd></button>
+          <hr />
+          <button role="menuitem" data-go="settings">${icon('gear', 'sm')}设置</button>
+        </div>` : ''}
+      </div>
+    </nav>
+  </header>`;
+}
+
+function renderChatColumn() {
+  const r = state.route;
+  if (r.kind === 'miniapp' && r.appId) {
+    return `
+    <div class="detail-banner">${icon('apps', 'sm')}<span>正在和「${r.appId}」助手一起施工</span><span class="spacer"></span>
+      <button class="btn sm ghost" data-action="handoff">交给 Bunny</button></div>
+    <div class="feed">
+      <div class="msg-user">把「本周」列里超过 3 天没动的卡片都标成黄色</div>
+      <div class="msg-bunny"><div class="msg-meta">看板助手</div><p>标好了 4 张：设计评审、发票核对、访谈第 4 份、周报。要不要顺便把它们挪到最上面？</p></div>
+    </div>
+    ${renderComposer('跟看板助手说…')}`;
+  }
+  const strip = state.scenario === 'waiting' || state.scenario === 'daily'
+    ? `<div class="strip">${icon('users', 'sm')}<span><b>3 位帮手</b>在做「重构登录页」${state.scenario === 'waiting' ? ' · <span style="color:var(--rose)">1 项等你决定</span>' : ''}</span><span class="spacer"></span><button class="btn sm ghost" data-go="swarm">查看</button></div>`
+    : '';
+  return `${strip}<div class="feed" aria-live="polite">${renderFeed()}</div>${renderComposer()}`;
+}
+
+function renderFeed() {
+  const s = state.scenario;
+  if (s === 'first') {
+    return `
+    <div class="welcome">
+      <h2>先给 Bunny 接上一个模型</h2>
+      <p class="welcome-text">接好之后就能直接把活交给它。账号和密钥只保存在这台电脑上。</p>
+      <div class="choices">
+        <button class="choice main" data-action="login">${icon('login')}<div><b>登录 MiniMax 账号</b><span class="choice-sub">在浏览器里完成，推荐</span></div></button>
+        <button class="choice" data-go="settings">${icon('key')}<div><b>我有 API 密钥</b><span class="choice-sub">MiniMax、OpenAI、Anthropic、Gemini 都可以</span></div></button>
+        <button class="choice" data-go="settings">${icon('plus')}<div><b>添加其他模型来源</b><span class="choice-sub">兼容 OpenAI 接口的服务</span></div></button>
+      </div>
+    </div>`;
+  }
+  if (s === 'empty') {
+    return `
+    <div class="empty-hello">
+      <h2>新的一页</h2>
+      <div>说说想做的事，或者把文件拖进来。</div>
+      <div class="suggests">
+        <button class="suggest" data-fill="帮我把这份会议录音整理成纪要">整理会议纪要</button>
+        <button class="suggest" data-fill="对比一下这三份报价">对比几份报价</button>
+        <button class="suggest" data-fill="把这个仓库的 README 改得更好读">改写 README</button>
+      </div>
+    </div>`;
+  }
+  const delivered = state.noteDelivered;
+  return `
+    <div class="msg-user">帮我把这 5 份访谈录音整理成纪要，重点标出大家对新版定价的看法</div>
+    <div class="msg-bunny"><p>好，我交给后台去做，整理完放进抽屉。你可以先忙别的。</p></div>
+    ${delivered ? `
+    <article class="note delivered" aria-label="已交付">
+      <div class="note-head"><span class="tag green"><span class="dot"></span>已交付</span><span class="spacer"></span><span>用时 6 分钟</span></div>
+      <div class="note-title">Q4 用户访谈纪要</div>
+      <div class="deliverable"><div class="file-ico">MD</div><div class="grow" style="flex:1"><div>访谈纪要 · 定价看法汇总.md</div><div class="small muted">5 份访谈 · 2,340 字</div></div></div>
+      <div class="note-foot"><button class="btn sm primary">打开</button><button class="btn sm" data-go="drawer">在抽屉里看</button><span class="spacer"></span><button class="btn sm ghost" data-action="flip">翻回进度</button></div>
+    </article>` : `
+    <article class="note" aria-label="派活便签">
+      <div class="note-head"><span>交给 后台助手</span><span class="spacer"></span><span>已用 3 分钟</span></div>
+      <div class="note-title">整理 Q4 用户访谈纪要</div>
+      <ol class="steps">
+        <li class="done"><span class="tick">${icon('check', 'sm')}</span>转写 5 份录音</li>
+        <li class="now"><span class="tick"></span>归纳每份访谈（第 3 / 5 份）</li>
+        <li><span class="tick"></span>汇总定价相关看法</li>
+      </ol>
+      <div class="note-foot"><button class="btn sm" data-go="tasks" data-task="t1">看详情</button><button class="btn sm ghost">告诉 Bunny 调整</button><span class="spacer"></span><button class="btn sm ghost" data-action="flip" title="原型：模拟完成">模拟完成 ›</button></div>
+    </article>`}
+    ${s === 'waiting' ? `
+    <article class="ask" aria-label="等你决定">
+      <div class="ask-head">${icon('hand', 'sm')}等你决定 · 来自「重构登录页」的页面帮手</div>
+      <p class="ask-text">想修改 3 个文件，把登录表单换成新样式。</p>
+      <div class="files">src/pages/Login.tsx<br/>src/styles/form.css<br/>src/components/PasswordField.tsx</div>
+      <div class="row"><button class="btn sm primary" data-action="allow">允许这一次</button><button class="btn sm" data-action="deny">不允许</button><span class="spacer"></span><button class="btn sm ghost" data-go="swarm">看改动</button></div>
+    </article>` : ''}`;
+}
+
+function renderComposer(placeholder = '说说想做的事，或者把文件拖进来…') {
+  const disabled = state.scenario === 'first';
+  return `
+  <div class="composer">
+    <textarea id="input" rows="2" placeholder="${disabled ? '接上模型后就能开始聊' : placeholder}" ${disabled ? 'disabled' : ''} aria-label="输入消息"></textarea>
+    <div class="composer-bar">
+      <button class="btn sm ghost" ${disabled ? 'disabled' : ''}>${icon('clip', 'sm')}附件</button>
+      <div style="position:relative">
+        <button class="icon-btn" data-menu="composer-more" aria-label="更多对话操作" aria-expanded="${state.menu === 'composer-more'}" ${disabled ? 'disabled' : ''}>${icon('more', 'sm')}</button>
+        ${state.menu === 'composer-more' ? `
+        <div class="menu" style="left:0;bottom:38px" role="menu">
+          <div class="hint">对话太长时</div>
+          <button role="menuitem" data-toast="已压缩：保留了关键过程，去掉了冗长的工具输出">${icon('compress', 'sm')}压缩上下文</button>
+          <button role="menuitem" data-toast="已翻篇：这一段已归档，可以在「找以前的对话」里找到">${icon('page', 'sm')}翻篇，开始新一段</button>
+        </div>` : ''}
+      </div>
+      <button class="send" aria-label="发送" disabled>${icon('up', 'sm')}</button>
+    </div>
+  </div>`;
+}
+
+function sideHead(title, { back } = {}) {
+  return `<div class="side-head">${back ? `<button class="icon-btn" data-go="${back}" aria-label="返回">${icon('back')}</button>` : ''}<h3>${title}</h3><span class="spacer"></span><button class="icon-btn" data-go="chat" aria-label="关闭侧栏">${icon('close')}</button></div>`;
+}
+
+function renderSide() {
+  const r = state.route;
+  if (r.kind === 'tasks' && r.swarmId) return renderSwarm();
+  if (r.kind === 'tasks' && r.taskId) return renderTaskDetail(r.taskId);
+  if (r.kind === 'tasks') return renderTasks();
+  if (r.kind === 'drawer') return renderDrawer(r.view);
+  if (r.kind === 'miniapp') return r.appId ? renderAppSurface(r.appId) : renderAppList();
+  if (r.kind === 'settings') return renderSettings();
+  return '';
+}
+
+function stateIcon(st) {
+  if (st === 'wait') return `<span class="state-ico wait">${icon('hand', 'sm')}</span>`;
+  if (st === 'ok') return `<span class="state-ico ok">${icon('check', 'sm')}</span>`;
+  return `<span class="state-ico run"><span class="spinner"></span></span>`;
+}
+
+function renderTasks() {
+  const live = state.scenario === 'daily' || state.scenario === 'waiting';
+  const list = live ? TASKS : TASKS.filter((t) => t.state === 'ok');
+  const wait = list.filter((t) => t.state === 'wait' && state.scenario === 'waiting');
+  const run = list.filter((t) => t.state === 'run' || (t.state === 'wait' && state.scenario !== 'waiting'));
+  const done = list.filter((t) => t.state === 'ok');
+  const item = (t) => `<button class="item" data-go="tasks" ${t.swarm ? 'data-swarm="s1"' : `data-task="${t.id}"`}>${stateIcon(t.swarm && state.scenario !== 'waiting' ? 'run' : t.state)}<span class="grow"><span class="t">${t.title}</span><span class="s">${t.swarm && state.scenario !== 'waiting' ? '3 位帮手在协作' : t.note}</span></span>${icon('chev', 'sm')}</button>`;
+  return `${sideHead('任务')}
+  <div class="side-body">
+    ${wait.length ? `<div class="group-title" style="color:var(--rose)">等你决定</div><div class="list">${wait.map(item).join('')}</div>` : ''}
+    ${run.length ? `<div class="group-title">正在做</div><div class="list">${run.map(item).join('')}</div>` : ''}
+    ${!wait.length && !run.length ? `<div class="card muted small">现在没有在做的事。直接跟 Bunny 说需求，后台开始干活后会出现在这里。</div>` : ''}
+    <div class="group-title">做完的<span class="spacer"></span><button class="btn sm ghost" data-go="drawer">去抽屉</button></div>
+    <div class="list">${done.map(item).join('')}</div>
+  </div>`;
+}
+
+function renderTaskDetail(id) {
+  const t = TASKS.find((x) => x.id === id) || TASKS[0];
+  const running = t.state === 'run';
+  return `${sideHead(t.title, { back: 'tasks' })}
+  <div class="side-body">
+    <div class="row" style="margin-bottom:var(--s4)">${running ? '<span class="tag amber"><span class="dot"></span>进行中</span>' : '<span class="tag green"><span class="dot"></span>已交付</span>'}<span class="small muted">交给 ${t.who}</span></div>
+    <div class="section-label">进度</div>
+    <ol class="steps"><li class="done"><span class="tick">${icon('check', 'sm')}</span>转写 5 份录音</li><li class="${running ? 'now' : 'done'}"><span class="tick">${running ? '' : icon('check', 'sm')}</span>归纳每份访谈</li><li class="${running ? '' : 'done'}"><span class="tick">${running ? '' : icon('check', 'sm')}</span>汇总定价相关看法</li></ol>
+    <div class="section-label">它说</div>
+    <div class="card small">第 2 份访谈里，用户 B 明确表示"按席位收费比按量收费更容易报预算"，已标记为关键引语。</div>
+    <div class="row" style="margin-top:var(--s4)">${running ? `<button class="btn sm danger">${icon('stop', 'sm')}停下</button>` : '<button class="btn sm primary">打开交付物</button>'}<span class="spacer"></span><button class="btn sm ghost">告诉 Bunny</button></div>
+    <details class="more" style="margin-top:var(--s5)"><summary>详细信息 ${icon('chev', 'sm more-chev')}</summary>
+      <div class="kv"><span>任务编号</span><code>task_01HZX3K9Q2</code><span>模型</span><code>minimax/MiniMax-M2.5</code><span>配置档</span><code>builtin:worker</code></div></details>
+  </div>`;
+}
+
+function renderSwarm() {
+  const tab = state.swarmTab;
+  const waiting = state.scenario === 'waiting';
+  const body = {
+    members: MEMBERS.map((m) => `
+      <div class="member"><span class="mini-avatar">${m.name.slice(0, 1)}</span>
+        <div class="grow">
+          <div class="row"><b>${m.name}</b>${m.tone ? `<span class="tag ${m.tone}"><span class="dot"></span>${m.state}</span>` : `<span class="tag">${m.state}</span>`}</div>
+          <div class="small muted">${m.role} · ${m.model}</div>
+          <details class="more"><summary>详细信息 ${icon('chev', 'sm more-chev')}</summary><div class="kv"><span>成员</span><code>${m.id}</code><span>分支</span><code>${m.branch}</code></div></details>
+        </div>
+        ${m.id === 'coordinator' ? '' : `<div class="row"><button class="btn sm ghost">停下</button><button class="btn sm ghost danger" data-kill="${m.name}">移除</button></div>`}
+      </div>`).join(''),
+    board: `
+      <div class="board-msg"><b>你</b> <span class="faint small">10:02</span><div>登录页换成新的表单样式，别动注册流程。</div></div>
+      <div class="board-msg"><b>统筹</b> <span class="faint small">10:03</span><div>@页面 改 Login 与表单样式；@校验 改完后跑一遍回归。</div></div>
+      <div class="board-msg"><b>页面</b> <span class="faint small">10:11</span><div>样式改好了，需要改 3 个文件，已经请你确认。</div></div>
+      <div class="board-msg"><b>校验</b> <span class="faint small">10:12</span><div>在等页面的改动，先读了一遍现有测试。</div></div>
+      <div class="composer" style="margin:var(--s4) 0 0"><textarea rows="1" placeholder="插一句话给大家…" aria-label="留言"></textarea></div>`,
+    decide: waiting ? `
+      <article class="ask"><div class="ask-head">${icon('hand', 'sm')}页面帮手想修改 3 个文件</div><div class="files" style="margin-top:var(--s2)">src/pages/Login.tsx  +48 −31<br/>src/styles/form.css  +22 −9<br/>src/components/PasswordField.tsx  +12 −4</div>
+      <div class="row"><button class="btn sm primary" data-action="allow">允许这一次</button><button class="btn sm" data-action="deny">不允许</button></div></article>` : '<div class="card small muted">没有需要你决定的事。</div>',
+  }[tab];
+  return `${sideHead('重构登录页', { back: 'tasks' })}
+  <div class="side-body">
+    <div class="tabs" role="tablist">
+      <button class="tab" role="tab" data-swarm-tab="members" aria-selected="${tab === 'members'}">成员</button>
+      <button class="tab" role="tab" data-swarm-tab="board" aria-selected="${tab === 'board'}">留言板</button>
+      <button class="tab" role="tab" data-swarm-tab="decide" aria-selected="${tab === 'decide'}">等你决定${waiting ? '<span class="tag rose" style="height:18px">1</span>' : ''}</button>
+    </div>
+    ${body}
+    ${tab === 'members' ? '<div class="row" style="margin-top:var(--s4)"><span class="small faint">已进行 12 分钟 · 上限 60 轮</span><span class="spacer"></span><button class="btn sm danger">全部停下</button></div>' : ''}
+  </div>`;
+}
+
+function renderDrawer(view) {
+  if (view === 'history') {
+    return `${sideHead('找以前的对话', { back: 'drawer' })}
+    <div class="side-body">
+      <label class="search">${icon('search', 'sm')}<input placeholder="搜原话或答复，比如「定价」" value="定价" /></label>
+      <div class="chips"><button class="chip" aria-pressed="true">全部</button><button class="chip" aria-pressed="false">和 Bunny</button><button class="chip" aria-pressed="false">小程序里</button><button class="chip" aria-pressed="false">后台汇报</button></div>
+      <div class="list">
+        <button class="item"><span class="grow"><span class="t">"重点标出大家对新版定价的看法"</span><span class="s">你 · 今天 13:56</span></span></button>
+        <button class="item"><span class="grow"><span class="t">按席位收费比按量收费更容易报预算…</span><span class="s">后台汇报 · 今天 14:02</span></span></button>
+        <button class="item"><span class="grow"><span class="t">三家的定价都按存储量阶梯计费…</span><span class="s">Bunny · 昨天</span></span></button>
+      </div>
+      <p class="small faint" style="margin-top:var(--s5)">这里只保留你的原话和最终答复。隐藏某条记录不会删除本机运行记录。</p>
+    </div>`;
+  }
+  const f = state.drawerFilter;
+  const items = DRAWER.filter((d) => f === 'all' || d.type === f);
+  return `${sideHead('抽屉')}
+  <div class="side-body">
+    <label class="search">${icon('search', 'sm')}<input placeholder="找交付物" /></label>
+    <div class="chips">${[['all', '全部'], ['doc', '文档'], ['file', '文件'], ['code', '代码改动']].map(([k, l]) => `<button class="chip" data-filter="${k}" aria-pressed="${f === k}">${l}</button>`).join('')}</div>
+    <div class="drawer-grid">${items.map((d) => `<button class="drawer-item"><div class="file-ico">${d.kind}</div><div class="t">${d.title}</div><div class="small muted">${d.from}</div><div class="small faint">${d.when}</div></button>`).join('')}</div>
+    <button class="item" data-go="history" style="margin-top:var(--s4)">${icon('history', 'sm')}<span class="grow"><span class="t">找以前的对话</span><span class="s">在纯净历史里搜原话和答复</span></span>${icon('chev', 'sm')}</button>
+  </div>`;
+}
+
+function renderAppList() {
+  return `${sideHead('小程序')}
+  <div class="side-body">
+    <p class="small muted" style="margin-top:0">需要自己动手细磨时打开小程序，它有自己的助手和独立的上下文，不会打扰和 Bunny 的主线。</p>
+    <div style="display:grid;gap:var(--s2)">${APPS.map((a) => `<button class="app-tile" data-app="${a.name}"><span class="app-ico">${a.glyph}</span><span class="grow" style="flex:1"><b>${a.name}</b><div class="small muted">${a.desc}</div></span>${icon('chev', 'sm')}</button>`).join('')}</div>
+    <div class="row" style="margin-top:var(--s5)"><button class="btn sm" data-go="settings" data-section="apps">安装更多</button></div>
+  </div>`;
+}
+
+function renderAppSurface(name) {
+  return `
+  <div class="app-surface">
+    <div class="app-chrome"><span class="app-ico" style="width:24px;height:24px;border-radius:7px;font-size:12px">▦</span><b>${name}</b><span class="faint small">小程序页面（独立隔离）</span><span class="spacer"></span><button class="btn sm ghost" data-go="miniapp">换一个</button><button class="icon-btn" data-go="chat" aria-label="退出施工">${icon('close')}</button></div>
+    <div class="kanban">
+      <div class="kcol"><h5>本周</h5><div class="kcard" style="border-left:3px solid var(--amber)">设计评审</div><div class="kcard" style="border-left:3px solid var(--amber)">发票核对</div><div class="kcard">登录页走查</div></div>
+      <div class="kcol"><h5>进行中</h5><div class="kcard" style="border-left:3px solid var(--amber)">访谈第 4 份</div><div class="kcard">定价页文案</div></div>
+      <div class="kcol"><h5>完成</h5><div class="kcard" style="border-left:3px solid var(--amber)">周报</div><div class="kcard">向量库调研</div></div>
+    </div>
+  </div>`;
+}
+
+function renderSettings() {
+  const sec = state.settingsSection;
+  const nav = [['account', '账号与模型'], ['apps', '小程序与插件'], ['folders', '文件夹'], ['look', '外观与数据']];
+  return `${sideHead('设置')}
+  <div class="settings">
+    <nav aria-label="设置分节">
+      ${nav.map(([k, l]) => `<button class="snav" data-section="${k}" aria-current="${sec === k}">${l}</button>`).join('')}
+      <hr />
+      <button class="snav" data-section="advanced" aria-current="${sec === 'advanced'}">高级</button>
+    </nav>
+    <div class="page">${renderSettingsPage(sec)}</div>
+  </div>`;
+}
+
+function renderSettingsPage(sec) {
+  const first = state.scenario === 'first';
+  if (sec === 'account') {
+    return `
+    <h4>账号与模型</h4><p class="lead">Bunny 用哪个模型干活，都在这一页定。</p>
+    <div class="section-label">模型来源</div>
+    <div class="rows">
+      <div class="setting"><div class="grow"><div class="lbl">MiniMax 账号</div><div class="d">${first ? '未登录' : '已登录 · 按 Token Plan 计费'}</div></div>${first ? '<button class="btn sm primary">登录</button>' : '<button class="btn sm ghost">退出</button>'}</div>
+      <div class="setting"><div class="grow"><div class="lbl">API 密钥</div><div class="d">MiniMax / OpenAI / Anthropic / Gemini</div></div><button class="btn sm">添加</button></div>
+      <div class="setting"><div class="grow"><div class="lbl">Codex 账号</div><div class="d">未连接</div></div><button class="btn sm">连接</button></div>
+    </div>
+    <div class="section-label">谁用哪个模型</div>
+    ${first ? '<div class="card small muted">接上任意一个模型来源后，就能在这里给不同角色分配模型。</div>' : `
+    <div class="rows">
+      <div class="setting"><div class="grow"><div class="lbl">和你对话的 Bunny</div><div class="d">理解需求、分派、汇报</div></div><button class="select"><span>MiniMax-M2.7</span>${icon('chev', 'sm')}</button></div>
+      <div class="setting"><div class="grow"><div class="lbl">后台干活的助手</div><div class="d">真正动手执行</div></div><button class="select"><span>MiniMax-M2.5</span>${icon('chev', 'sm')}</button></div>
+      <div class="setting"><div class="grow"><div class="lbl">规划助手</div><div class="d">复杂任务先调研、拆方案，只读</div></div><button class="select"><span>跟随 Bunny</span>${icon('chev', 'sm')}</button></div>
+      <div class="setting"><div class="grow"><div class="lbl">小程序里的助手</div><div class="d">陪你在小程序里施工</div></div><button class="select"><span>跟随后台助手</span>${icon('chev', 'sm')}</button></div>
+    </div>`}`;
+  }
+  if (sec === 'apps') {
+    const t = state.extTab;
+    return `
+    <h4>小程序与插件</h4><p class="lead">装上之后，Bunny 和小程序助手就能用上它们。</p>
+    <div class="seg" role="tablist" style="margin-bottom:var(--s4)">${[['installed', '已安装'], ['discover', '发现'], ['tools', '外部工具']].map(([k, l]) => `<button data-ext="${k}" aria-pressed="${t === k}">${l}</button>`).join('')}</div>
+    ${t === 'installed' ? `<div class="rows">${APPS.map((a) => `<div class="setting"><span class="app-ico">${a.glyph}</span><div class="grow"><div class="lbl">${a.name}</div><div class="d">${a.desc}</div></div><button class="switch" role="switch" aria-checked="true" aria-label="启用 ${a.name}"></button></div>`).join('')}</div>`
+      : t === 'discover' ? `<div class="rows"><div class="setting"><span class="app-ico">✉</span><div class="grow"><div class="lbl">邮件草稿</div><div class="d">官方 · 帮你起草和润色邮件</div></div><button class="btn sm">安装</button></div><div class="setting"><span class="app-ico">⌗</span><div class="grow"><div class="lbl">从本地文件夹导入</div><div class="d">选择一个包含 manifest 的目录</div></div><button class="btn sm">选择</button></div></div>`
+      : `<div class="rows"><div class="setting"><div class="grow"><div class="lbl">浏览器自动化</div><div class="d">让助手能打开网页并读取内容</div></div><button class="switch" role="switch" aria-checked="false" aria-label="启用"></button></div><div class="setting"><div class="grow"><div class="lbl">添加外部工具</div><div class="d">通过 MCP 协议接入的服务</div></div><button class="btn sm">添加</button></div></div>`}`;
+  }
+  if (sec === 'folders') {
+    return `
+    <h4>文件夹</h4><p class="lead">Bunny 只能碰你允许过的文件夹。把文件夹拖进对话框也会弹出授权。</p>
+    <div class="rows">
+      <div class="setting">${icon('folder')}<div class="grow"><div class="lbl">tiny-bunny</div><div class="d">H:\\Code\\tiny-bunny · 代码仓库，改动走独立分支</div></div><button class="btn sm ghost danger">撤销</button></div>
+      <div class="setting">${icon('folder')}<div class="grow"><div class="lbl">访谈录音</div><div class="d">D:\\Research\\Q4 · 普通文件夹，改动先给你看</div></div><button class="btn sm ghost danger">撤销</button></div>
+    </div>
+    <div class="row" style="margin-top:var(--s3)"><button class="btn sm">${icon('plus', 'sm')}添加文件夹</button></div>`;
+  }
+  if (sec === 'look') {
+    return `
+    <h4>外观与数据</h4><p class="lead">所有数据都只在这台电脑上，不上传任何使用统计。</p>
+    <div class="rows">
+      <div class="setting"><div class="grow"><div class="lbl">外观</div></div><div class="seg">${[['light', '浅色'], ['dark', '深色'], ['system', '跟随系统']].map(([k, l]) => `<button data-theme-set="${k}" aria-pressed="${state.theme === k}">${l}</button>`).join('')}</div></div>
+      <div class="setting"><div class="grow"><div class="lbl">关窗后留在托盘</div><div class="d">后台任务会继续做完</div></div><button class="switch" role="switch" aria-checked="true" aria-label="关窗后留在托盘"></button></div>
+    </div>
+    <div class="section-label">本月用量</div>
+    <div class="stat-row"><div class="stat"><b>1.82M</b><span class="stat-sub">Token</span></div><div class="stat"><b>146</b><span class="stat-sub">次对话</span></div><div class="stat"><b>38</b><span class="stat-sub">个后台任务</span></div></div>`;
+  }
+  return `
+    <h4>高级</h4><p class="lead">一般不需要改。改之前先确认你知道它的作用。</p>
+    <div class="section-label">权限与沙箱</div>
+    <div class="rows">
+      <div class="setting"><div class="grow"><div class="lbl">执行命令前先问我</div><div class="d">关掉后，后台助手在授权文件夹内可直接执行命令</div></div><button class="switch" role="switch" aria-checked="true" aria-label="执行命令前先问我"></button></div>
+      <div class="setting"><div class="grow"><div class="lbl">系统级沙箱</div><div class="d">已启用</div></div><button class="btn sm ghost">调整规则</button></div>
+    </div>
+    <div class="section-label">同时运行</div>
+    <div class="rows">
+      <div class="setting"><div class="grow"><div class="lbl">最多同时运行的任务</div><div class="d">包括后台任务和协作帮手</div></div><div class="stepper"><button class="step-btn" aria-label="减少">−</button><span class="step-val">4</span><button class="step-btn" aria-label="增加">+</button></div></div>
+      <div class="setting"><div class="grow"><div class="lbl">外部助手最多同时运行</div><div class="d">Codex、Gemini 等本机命令行助手</div></div><div class="stepper"><button class="step-btn" aria-label="减少">−</button><span class="step-val">2</span><button class="step-btn" aria-label="增加">+</button></div></div>
+      <div class="setting"><div class="grow"><div class="lbl">可用的外部助手</div><div class="d">Codex 可用 · Gemini 未登录 · Claude 未安装</div></div><button class="btn sm ghost">重新检测</button></div>
+    </div>
+    <details class="more" style="margin-top:var(--s3)"><summary>按模型、按来源细调 ${icon('chev', 'sm more-chev')}</summary>
+      <div class="kv"><span>global</span><code>4</code><span>backend:external-acp</span><code>2</code><span>provider:*:api-key</span><code>4</code></div></details>
+    <div class="section-label">技能</div>
+    <div class="rows"><div class="setting"><div class="grow"><div class="lbl">工作区技能</div><div class="d">从授权文件夹的 .agents/skills 自动发现 · 3 个</div></div><button class="btn sm ghost">查看</button></div></div>`;
+}
+
+function renderOverlay() {
+  let html = '';
+  if (state.overlay === 'palette') {
+    html += `<div class="overlay" data-close-overlay><div class="palette" role="dialog" aria-label="命令面板">
+      <input id="palette-input" placeholder="想做什么？" />
+      <div class="menu">
+        <div class="hint">去</div>
+        <button data-go="tasks">${icon('tasks', 'sm')}任务</button>
+        <button data-go="drawer">${icon('drawer', 'sm')}抽屉</button>
+        <button data-go="history">${icon('history', 'sm')}找以前的对话</button>
+        <button data-go="settings">${icon('gear', 'sm')}设置</button>
+        <div class="hint">对话</div>
+        <button data-toast="已压缩上下文">${icon('compress', 'sm')}压缩上下文</button>
+        <button data-toast="已翻篇">${icon('page', 'sm')}翻篇，开始新一段</button>
+        <div class="hint">小程序</div>
+        ${APPS.map((a) => `<button data-app="${a.name}"><span style="width:15px;text-align:center">${a.glyph}</span>打开「${a.name}」</button>`).join('')}
+      </div></div></div>`;
+  } else if (state.overlay && state.overlay.kind === 'confirm-kill') {
+    html += `<div class="overlay" data-close-overlay><div class="dialog" role="alertdialog" aria-label="确认移除">
+      <h4>移除「${state.overlay.member}」？</h4>
+      <p class="dialog-text">它会立刻停下，之后不能再恢复。已经改过的文件会留在独立分支里，不会丢。</p>
+      <div class="row" style="justify-content:flex-end"><button class="btn" data-close-overlay>取消</button><button class="btn primary" data-toast="已移除「${state.overlay.member}」" data-close-overlay>移除</button></div>
+    </div></div>`;
+  }
+  if (state.toast) html += `<div class="toast" role="status">${state.toast}</div>`;
+  return html;
+}
+
+/* ---------- 交互 ---------- */
+function go(target, el) {
+  state.menu = null;
+  state.overlay = null;
+  if (target === 'chat') state.route = { kind: 'chat' };
+  else if (target === 'tasks') {
+    const swarmId = el?.dataset.swarm; const taskId = el?.dataset.task;
+    state.route = { kind: 'tasks', ...(swarmId ? { swarmId } : {}), ...(taskId ? { taskId } : {}) };
+  } else if (target === 'swarm') { state.route = { kind: 'tasks', swarmId: 's1' }; state.swarmTab = state.scenario === 'waiting' ? 'decide' : 'members'; }
+  else if (target === 'drawer') state.route = { kind: 'drawer' };
+  else if (target === 'history') state.route = { kind: 'drawer', view: 'history' };
+  else if (target === 'miniapp') state.route = { kind: 'miniapp' };
+  else if (target === 'settings') { state.route = { kind: 'settings' }; if (el?.dataset.section) state.settingsSection = el.dataset.section; }
+  render();
+}
+let toastTimer;
+function toast(msg) { state.toast = msg; render(); clearTimeout(toastTimer); toastTimer = setTimeout(() => { state.toast = null; render(); }, 2200); }
+
+document.addEventListener('click', (e) => {
+  const t = e.target.closest('button, [data-close-overlay]');
+  if (!t) { if (state.menu) { state.menu = null; render(); } return; }
+  const d = t.dataset;
+  if (d.go) return go(d.go, t);
+  if (d.menu) { state.menu = state.menu === d.menu ? null : d.menu; return render(); }
+  if (d.open === 'palette') { state.menu = null; state.overlay = 'palette'; render(); document.getElementById('palette-input')?.focus(); return; }
+  if (d.app) { state.overlay = null; state.route = { kind: 'miniapp', appId: d.app }; return render(); }
+  if (d.section && state.route.kind === 'settings') { state.settingsSection = d.section; return render(); }
+  if (d.ext) { state.extTab = d.ext; return render(); }
+  if (d.swarmTab) { state.swarmTab = d.swarmTab; return render(); }
+  if (d.filter) { state.drawerFilter = d.filter; return render(); }
+  if (d.themeSet) { state.theme = d.themeSet === 'system' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : d.themeSet; document.getElementById('theme').value = state.theme; return render(); }
+  if (d.kill) { state.overlay = { kind: 'confirm-kill', member: d.kill }; return render(); }
+  if (d.fill) { const i = document.getElementById('input'); i.value = d.fill; i.focus(); return; }
+  if (d.action === 'flip') { state.noteDelivered = !state.noteDelivered; return render(); }
+  if (d.action === 'allow' || d.action === 'deny') { state.scenario = 'daily'; document.getElementById('scenario').value = 'daily'; return toast(d.action === 'allow' ? '已允许这一次' : '已拒绝，页面帮手会换个做法'); }
+  if (d.action === 'login') return toast('原型：这里会打开浏览器完成登录');
+  if (d.action === 'handoff') { state.route = { kind: 'chat' }; render(); const i = document.getElementById('input'); i.value = '来自「看板」小程序：'; i.focus(); return; }
+  if (t.role === 'switch') { t.setAttribute('aria-checked', t.getAttribute('aria-checked') !== 'true'); return; }
+  if (d.toast) { state.overlay = null; state.menu = null; return toast(d.toast); }
+  if (t.hasAttribute('data-close-overlay') && (e.target === t || t.tagName === 'BUTTON')) { state.overlay = null; return render(); }
+});
+document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); state.overlay = state.overlay === 'palette' ? null : 'palette'; render(); document.getElementById('palette-input')?.focus(); }
+  if (e.key === 'Escape') { state.overlay = null; state.menu = null; render(); }
+});
+document.getElementById('scenario').addEventListener('change', (e) => { state.scenario = e.target.value; state.noteDelivered = false; render(); });
+document.getElementById('theme').value = state.theme;
+document.getElementById('theme').addEventListener('change', (e) => { state.theme = e.target.value; render(); });
+
+/* 深链：#scenario=waiting&theme=dark&route=swarm 便于截图对比 */
+const params = new URLSearchParams(location.hash.slice(1));
+if (params.get('scenario')) { state.scenario = params.get('scenario'); document.getElementById('scenario').value = state.scenario; }
+if (params.get('theme')) { state.theme = params.get('theme'); document.getElementById('theme').value = state.theme; }
+render();
+if (params.get('route')) go(params.get('route'), params.get('section') ? { dataset: { section: params.get('section') } } : params.get('app') ? null : undefined);
+if (params.get('app')) { state.route = { kind: 'miniapp', appId: params.get('app') }; render(); }
+</script>
+</body>
+</html>
