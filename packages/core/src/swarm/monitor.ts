@@ -36,7 +36,6 @@ export interface SwarmMonitorOptions {
   readonly store: SwarmStore;
   readonly hooks: SwarmMonitorHooks;
   readonly pingPongThreshold?: number;
-  readonly pingPongWindowMs?: number;
   readonly pingPongCooldownMs?: number;
   readonly stallQuietWindowMs?: number;
   readonly tickIntervalMs?: number;

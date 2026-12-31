@@ -152,7 +152,7 @@ export async function handleWorkersHttpRoute(
     const worktreeId = ctx.decodeSegment
       ? ctx.decodeSegment(cleanupMatch[1])
       : decodeURIComponent(cleanupMatch[1]);
-    const raw = await readJsonBody(req);
+    const raw = await readJsonBody(req, { optional: true });
     let options: CoreRetainedWorktreeCleanupInput = {};
     if (raw !== undefined && raw !== null) {
       if (!isPlainRecord(raw)) {

@@ -267,8 +267,16 @@ function openSwarmSqlite(dbPath: string): BetterSqlite3Database {
       .map((c) => c.name)
       .filter((n): n is string => typeof n === 'string'),
   );
-  if (!swarmColumns.has('stop_reason')) {
+  const migratedFromPreWpC = !swarmColumns.has('stop_reason');
+  if (migratedFromPreWpC) {
     db.exec('ALTER TABLE swarms ADD COLUMN stop_reason TEXT');
+    // Pre-WP-C versions never reflowed `stopped` swarms so historical rows have `reflowed_at IS NULL`.
+    // Backfill them once on upgrade so first startup never replays stale pre-WP-C stopped swarms.
+    db.exec(
+      `UPDATE swarms
+       SET reflowed_at = updated_at
+       WHERE status = 'stopped' AND reflowed_at IS NULL`,
+    );
   }
   if (!swarmColumns.has('limits_json')) {
     db.exec('ALTER TABLE swarms ADD COLUMN limits_json TEXT');
@@ -745,6 +753,17 @@ export class SwarmStore {
       return { allowed: true, turnCount: nextCount, maxTurns };
     });
     return tx.immediate();
+  }
+
+  /**
+   * Rolls back one turn budget slot if a turn failed during setup or was aborted before starting.
+   */
+  decrementSwarmTurnCount(swarmId: string): void {
+    if (this.closed) return;
+    const db = this.requireDb();
+    db.prepare(
+      'UPDATE swarms SET turn_count = CASE WHEN turn_count > 0 THEN turn_count - 1 ELSE 0 END WHERE id = ?',
+    ).run(swarmId);
   }
 
   incrementSwarmStallNudgeCount(swarmId: string): number {

@@ -372,6 +372,18 @@ export class SwarmScheduler {
     return this.activeRuns.has(memberId) || this.unconfirmedRuns.has(memberId);
   }
 
+  /**
+   * Returns `true` if `memberId` still has an active, queued, unconfirmed, or detached
+   * orphaned run whose OS process may still be using the member's worktree directory.
+   */
+  hasLiveOrOrphanedRunForMember(memberId: string): boolean {
+    if (this.isMemberActiveOrQueued(memberId)) return true;
+    for (const run of this.orphanedRuns.values()) {
+      if (run.memberId === memberId) return true;
+    }
+    return false;
+  }
+
   hasUnconfirmedRun(memberId: string): boolean {
     return this.unconfirmedRuns.has(memberId);
   }
@@ -1057,11 +1069,14 @@ export class SwarmScheduler {
     let claimed: readonly ClaimedDeliveryBatchItem[];
     let turnRequest: WorkerTurnRequest;
     let driverHooks: WorkerDriverHooks;
-    let turnBudget: {
-      readonly allowed: boolean;
-      readonly turnCount: number;
-      readonly maxTurns: number;
-    };
+    let turnBudget:
+      | {
+          readonly allowed: boolean;
+          readonly turnCount: number;
+          readonly maxTurns: number;
+        }
+      | undefined;
+    let turnBudgetConsumed = false;
     let resumedAfterRestart = false;
 
     try {
@@ -1124,6 +1139,7 @@ export class SwarmScheduler {
         }
         return;
       }
+      turnBudgetConsumed = true;
 
       entry.phase = 'running';
 
@@ -1212,8 +1228,15 @@ export class SwarmScheduler {
         },
       };
     } catch (setupError) {
-      // Never leak SlotLease if setup between acquire and startTurn throws!
+      // Never leak SlotLease or consume `maxTurns` budget if setup between acquire and startTurn throws!
       lease.release();
+      if (turnBudgetConsumed && !this.store.isClosed()) {
+        try {
+          this.store.decrementSwarmTurnCount(initialSwarm.id);
+        } catch {
+          // Best-effort turn budget rollback.
+        }
+      }
       entry.suppressImmediateFollowup = true;
       const message =
         setupError instanceof Error ? setupError.message : String(setupError);
@@ -1304,6 +1327,13 @@ export class SwarmScheduler {
       handle = await driver.startTurn(turnRequest, driverHooks);
     } catch (error) {
       lease.release();
+      if (turnBudgetConsumed && !this.store.isClosed()) {
+        try {
+          this.store.decrementSwarmTurnCount(latestSwarm.id);
+        } catch {
+          // Best-effort turn budget rollback when turn never started.
+        }
+      }
       if (this.shuttingDown || entry.stopKind === 'shutdown') {
         if (!this.store.isClosed()) {
           this.store.revertDeliveriesToPending(entry.claimedDeliveryIds);
@@ -1494,6 +1524,7 @@ export class SwarmScheduler {
         // not call `finish` during this turn), transition swarm to `stopped(limit)` + reflow!
         if (
           !this.store.isClosed() &&
+          turnBudget &&
           turnBudget.turnCount >= turnBudget.maxTurns
         ) {
           const afterTurnSwarm = this.store.getSwarm(postSwarm.id);

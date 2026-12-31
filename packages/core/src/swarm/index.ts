@@ -2,6 +2,7 @@ export {
   assertBroadcastAllowed,
   assertNoIdentitySpoofFields,
   buildShardedMemberNames,
+  COORDINATOR_UNTRUSTED_SECURITY_RULE,
   DEFAULT_REFLOW_MAX_BYTES,
   extractMentions,
   FORBIDDEN_IDENTITY_SPOOF_FIELDS,
@@ -18,6 +19,7 @@ export {
   stripCodeBlocksAndInlineCode,
   truncateBoardBody,
   validateSwarmMemberName,
+  wrapMemberMessageUntrusted,
 } from './board.js';
 export {
   DEFAULT_SWARM_DECISION_TIMEOUT_MS,

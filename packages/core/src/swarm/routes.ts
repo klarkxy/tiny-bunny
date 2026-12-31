@@ -181,7 +181,7 @@ export async function handleSwarmHttpRoute(
   match = /^\/v1\/swarms\/([^/]+)\/finish$/u.exec(pathname);
   if (match?.[1] && method === 'POST') {
     const swarmId = decodeSegment(match[1]);
-    const rawBody = await readJsonBody(req);
+    const rawBody = await readJsonBody(req, { optional: true });
     let summary: string | undefined;
     if (rawBody !== undefined && rawBody !== null) {
       const body = requirePlainObject(rawBody, 'POST /v1/swarms/:id/finish');

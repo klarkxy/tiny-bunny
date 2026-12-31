@@ -60,6 +60,7 @@ import {
   assertBroadcastAllowed,
   assertNoIdentitySpoofFields,
   buildShardedMemberNames,
+  COORDINATOR_UNTRUSTED_SECURITY_RULE,
   extractMentions,
   formatSwarmCompletionReflowText,
   resolveMentionRecipientIds,
@@ -67,6 +68,7 @@ import {
   type SwarmReflowWorktreeSummary,
   truncateBoardBody,
   validateSwarmMemberName,
+  wrapMemberMessageUntrusted,
 } from './board.js';
 import { SwarmDecisionInbox } from './decision-inbox.js';
 import {
@@ -166,7 +168,6 @@ export interface SwarmServiceDeps {
   readonly monitorOptions?: Pick<
     SwarmMonitorOptions,
     | 'pingPongThreshold'
-    | 'pingPongWindowMs'
     | 'pingPongCooldownMs'
     | 'stallQuietWindowMs'
     | 'tickIntervalMs'
@@ -1222,13 +1223,17 @@ export class SwarmService {
     );
 
     // WP-C13: Team members with write access (`read-write`) and no explicit `workspace`
-    // default to `'share'` (isolated worktree) when `rootWorkspacePath` is a Git repository,
-    // falling back safely to `'inherit'` for non-Git directories and read-only members.
+    // default to `'share'` (isolated worktree) when `rootWorkspacePath` is a Git repository
+    // with at least one commit (`headRevision`), falling back safely to `'inherit'` for
+    // non-Git directories, uncommitted `git init` repos, and read-only members.
+    const rootGit =
+      input.workspace === undefined && effectiveMemberAccess === 'read-write'
+        ? inspectGitWorkspace(swarm.rootWorkspacePath)
+        : undefined;
     const workspaceKind: SwarmWorkspaceKind =
       input.workspace !== undefined
         ? input.workspace
-        : effectiveMemberAccess === 'read-write' &&
-            inspectGitWorkspace(swarm.rootWorkspacePath).isGit
+        : rootGit?.isGit && rootGit.headRevision
           ? 'share'
           : 'inherit';
 
@@ -2358,7 +2363,7 @@ export class SwarmService {
     const stored = this.store.listRetainedWorktrees();
     return stored.map((rec) => {
       const existsOnDisk = existsSync(rec.worktreePath);
-      const hasActiveOwner = this.scheduler.isMemberActiveOrQueued(
+      const hasActiveOwner = this.scheduler.hasLiveOrOrphanedRunForMember(
         rec.memberId,
       );
       let dirty = false;
@@ -2421,7 +2426,9 @@ export class SwarmService {
       );
     }
     const force = Boolean(options?.force);
-    const hasActiveOwner = this.scheduler.isMemberActiveOrQueued(rec.memberId);
+    const hasActiveOwner = this.scheduler.hasLiveOrOrphanedRunForMember(
+      rec.memberId,
+    );
     if (hasActiveOwner) {
       throw new HttpError(
         409,
@@ -2431,38 +2438,45 @@ export class SwarmService {
     }
 
     const existsOnDisk = existsSync(rec.worktreePath);
-    if (existsOnDisk) {
-      const safety = this.deps.workerService.workspaceManager.inspectSafety({
-        kind: 'share',
-        path: rec.worktreePath,
-        ...(rec.baseRevision ? { baseRevision: rec.baseRevision } : {}),
-        lifecycle: 'retained',
-        hasActiveOwner: false,
-      });
-      const hasUnsafeWork =
-        safety.inspectionFailed || safety.dirty || safety.unmergedCommits > 0;
-      if (hasUnsafeWork && !force) {
-        throw new HttpError(
-          409,
-          'WORKTREE_UNSAFE_TO_CLEANUP',
-          `Worktree "${rec.worktreePath}" has uncommitted or unmerged changes (dirty=${safety.dirty}, unmergedCommits=${safety.unmergedCommits}, inspectionFailed=${safety.inspectionFailed}). Pass force=true to discard.`,
-          {
-            dirty: safety.dirty,
-            unmergedCommits: safety.unmergedCommits,
-            inspectionFailed: safety.inspectionFailed,
-          },
-        );
+    const sourceExistsOnDisk = existsSync(rec.sourceWorkspacePath);
+    if (existsOnDisk || sourceExistsOnDisk) {
+      if (existsOnDisk) {
+        const safety = this.deps.workerService.workspaceManager.inspectSafety({
+          kind: 'share',
+          path: rec.worktreePath,
+          ...(rec.baseRevision ? { baseRevision: rec.baseRevision } : {}),
+          lifecycle: 'retained',
+          hasActiveOwner: false,
+        });
+        const hasUnsafeWork =
+          safety.inspectionFailed || safety.dirty || safety.unmergedCommits > 0;
+        if (hasUnsafeWork && !force) {
+          throw new HttpError(
+            409,
+            'WORKTREE_UNSAFE_TO_CLEANUP',
+            `Worktree "${rec.worktreePath}" has uncommitted or unmerged changes (dirty=${safety.dirty}, unmergedCommits=${safety.unmergedCommits}, inspectionFailed=${safety.inspectionFailed}). Pass force=true to discard.`,
+            {
+              dirty: safety.dirty,
+              unmergedCommits: safety.unmergedCommits,
+              inspectionFailed: safety.inspectionFailed,
+            },
+          );
+        }
       }
-      this.deps.workerService.workspaceManager.cleanupWorktree({
-        kind: 'share',
-        path: rec.worktreePath,
-        sourcePath: rec.sourceWorkspacePath,
-        ...(rec.baseRevision ? { baseRevision: rec.baseRevision } : {}),
-        ...(rec.branch ? { branch: rec.branch } : {}),
-        lifecycle: 'retained',
-        hasActiveOwner: false,
-        ...(force ? { force: true } : {}),
-      });
+      // Always invoke `cleanupWorktree` even when `!existsOnDisk` (while source repo exists)
+      // so stale `git worktree list` registrations and managed `worker/*` branches are pruned.
+      if (sourceExistsOnDisk) {
+        this.deps.workerService.workspaceManager.cleanupWorktree({
+          kind: 'share',
+          path: rec.worktreePath,
+          sourcePath: rec.sourceWorkspacePath,
+          ...(rec.baseRevision ? { baseRevision: rec.baseRevision } : {}),
+          ...(rec.branch ? { branch: rec.branch } : {}),
+          lifecycle: 'retained',
+          hasActiveOwner: false,
+          ...(force ? { force: true } : {}),
+        });
+      }
     }
 
     this.store.deleteRetainedWorktree(rec.id);
@@ -2831,6 +2845,28 @@ export class SwarmService {
               workspaceLifecycle: nextLifecycle,
             });
           }
+          if (nextLifecycle === 'retained') {
+            this.store.recordRetainedWorktree({
+              swarmId: latestSwarm.id,
+              swarmTitle: latestSwarm.title,
+              memberId: member.id,
+              memberName: member.name,
+              sourceWorkspacePath: latestSwarm.rootWorkspacePath,
+              worktreePath: member.worktreePath,
+              ...(member.branch ? { branch: member.branch } : {}),
+              ...(member.baseRevision
+                ? { baseRevision: member.baseRevision }
+                : {}),
+              reason:
+                latestSwarm.status === 'completed'
+                  ? 'swarm-completed'
+                  : latestSwarm.status === 'failed'
+                    ? 'swarm-failed'
+                    : latestSwarm.stopReason === 'limit'
+                      ? 'swarm-limit'
+                      : 'swarm-stopped',
+            });
+          }
           let dirty = false;
           let unmergedCommits = 0;
           try {
@@ -3165,12 +3201,29 @@ export class SwarmService {
               (n): n is number => typeof n === 'number' && Number.isInteger(n),
             )
           : undefined;
-        const messages = this.listMessages(swarmId, {
+        const rawMessages = this.listMessages(swarmId, {
           ...(since !== undefined ? { since } : {}),
           ...(limit !== undefined ? { limit } : {}),
           ...(seqs && seqs.length > 0 ? { seqs } : {}),
         });
-        return { messages, lastSeq: this.store.getLastMessageSeq(swarmId) };
+        const messages =
+          callerMember?.role === 'coordinator'
+            ? rawMessages.map((msg) =>
+                msg.authorType === 'member'
+                  ? {
+                      ...msg,
+                      body: wrapMemberMessageUntrusted(msg.author, msg.body),
+                    }
+                  : msg,
+              )
+            : rawMessages;
+        return {
+          messages,
+          lastSeq: this.store.getLastMessageSeq(swarmId),
+          ...(callerMember?.role === 'coordinator'
+            ? { securityRule: COORDINATOR_UNTRUSTED_SECURITY_RULE }
+            : {}),
+        };
       }
 
       case 'model': {
