@@ -4678,7 +4678,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       costTier: 'medium',
       target: {
         kind: 'external',
-        backendId: 'acp:codex',
+        backendId: 'native:codex-app-server',
         authMode: 'local-cli-session',
         access: 'read-write',
         sandboxMode: 'workspace-write',
@@ -4692,7 +4692,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       },
       externalProbes: [
         {
-          backendId: 'acp:codex',
+          backendId: 'native:codex-app-server',
           available: true,
           healthy: true,
           authStatus: 'ready',
