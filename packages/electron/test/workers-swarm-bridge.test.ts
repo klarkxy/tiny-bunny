@@ -121,7 +121,7 @@ async function startMockWorkerSwarmCoreServer(ownerToken: string) {
         JSON.stringify({
           adapters: [
             {
-              backendId: 'acp:claude',
+              backendId: 'native:claude-sdk',
               available: true,
               healthy: true,
               version: '1.2.3',
@@ -399,21 +399,21 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
       assertWorkerConcurrencyUpdateInput({
         globalMaxConcurrent: 8,
         backendLimits: { builtin: 4, 'external-acp': 2 },
-        adapterLimits: { 'acp:claude': null, 'acp:gemini': 3 },
+        adapterLimits: { 'native:claude-sdk': null, 'acp:gemini': 3 },
         providerAuthLimits: { 'minimax:api-key': null },
         externalPoolMaxProcesses: 4,
       }),
       {
         globalMaxConcurrent: 8,
         backendLimits: { builtin: 4, 'external-acp': 2 },
-        adapterLimits: { 'acp:claude': null, 'acp:gemini': 3 },
+        adapterLimits: { 'native:claude-sdk': null, 'acp:gemini': 3 },
         providerAuthLimits: { 'minimax:api-key': null },
         externalPoolMaxProcesses: 4,
       },
     );
     assert.throws(() =>
       assertWorkerConcurrencyUpdateInput({
-        adapterLimits: { 'acp:claude': 0 },
+        adapterLimits: { 'native:claude-sdk': 0 },
       }),
     );
     assert.throws(() =>
@@ -453,6 +453,67 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
     assert.equal(profilesPayload.customProfiles?.length, 1);
     assert.throws(() =>
       assertWorkerProfilesUpdateInput({ unexpectedKey: true }),
+    );
+
+    // WP-G: deleted external backend IDs and 'external-cli' must be rejected across IPC validation & probe sanitization.
+    for (const deletedBackendId of [
+      'acp:claude',
+      'acp:codex',
+      'cli-ndjson:agy',
+      'cli-ndjson:codex',
+      'cli-ndjson:claude',
+      'cli-ndjson:gemini',
+    ]) {
+      assert.throws(
+        () =>
+          assertWorkerProfilesUpdateInput({
+            customProfiles: [
+              {
+                id: 'removed-backend',
+                name: 'Removed Backend',
+                enabled: true,
+                roleHint: 'worker',
+                costTier: 'low',
+                target: {
+                  kind: 'external',
+                  backendId: deletedBackendId,
+                  authMode: 'api-key',
+                  access: 'read',
+                  sandboxMode: 'read-only',
+                  approvalPolicy: 'read-only',
+                },
+              },
+            ],
+          }),
+        `Expected deleted backend "${deletedBackendId}" to be rejected in customProfiles`,
+      );
+      assert.throws(
+        () =>
+          assertWorkerConcurrencyUpdateInput({
+            adapterLimits: { [deletedBackendId]: 2 },
+          }),
+        `Expected deleted backend "${deletedBackendId}" to be rejected in adapterLimits`,
+      );
+      assert.equal(
+        sanitizePublicExternalWorkerProbe({
+          backendId: deletedBackendId,
+          available: true,
+          healthy: true,
+          authStatus: 'ready',
+          supportsDynamicModel: true,
+          supportsEffort: true,
+          checkedAt: '2026-04-12T00:00:00.000Z',
+        }),
+        undefined,
+        `Expected deleted backend "${deletedBackendId}" probe to be rejected`,
+      );
+    }
+    assert.throws(
+      () =>
+        assertWorkerConcurrencyUpdateInput({
+          backendLimits: { 'external-cli': 2 },
+        }),
+      'Expected removed backend kind "external-cli" to be rejected in backendLimits',
     );
 
     // Start, message query, delete, decisions options
@@ -539,7 +600,7 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
 
     // Defense-in-depth adapter probe sanitization
     const sanitized = sanitizePublicExternalWorkerProbe({
-      backendId: 'acp:claude',
+      backendId: 'native:claude-sdk',
       available: true,
       healthy: true,
       authStatus: 'ready',
@@ -584,7 +645,7 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
     await cm.updateWorkerConcurrency({ globalMaxConcurrent: 6 });
     const adapters = await cm.listWorkerAdapters();
     assert.equal(adapters.length, 1);
-    assert.equal(adapters[0]?.backendId, 'acp:claude');
+    assert.equal(adapters[0]?.backendId, 'native:claude-sdk');
     assert.equal(
       'resolvedExecutable' in
         (adapters[0] as unknown as Record<string, unknown>),

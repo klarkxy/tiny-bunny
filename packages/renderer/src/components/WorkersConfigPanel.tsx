@@ -117,15 +117,9 @@ const COST_TIER_LABELS: Record<WorkerCostTier, string> = {
 const EXTERNAL_BACKENDS: readonly ExternalBackendId[] = [
   'acp:agy',
   'acp:gemini',
-  'acp:claude',
-  'acp:codex',
   'acp:opencode',
   'native:claude-sdk',
   'native:codex-app-server',
-  'cli-ndjson:agy',
-  'cli-ndjson:gemini',
-  'cli-ndjson:claude',
-  'cli-ndjson:codex',
 ];
 
 const AUTH_STATUS_META: Record<
@@ -192,11 +186,7 @@ function defaultAuthModeForTarget(
   backendId?: ExternalBackendId,
 ): AuthMode {
   if (targetKind === 'builtin') return 'api-key';
-  if (
-    backendId === 'acp:claude' ||
-    backendId === 'native:claude-sdk' ||
-    backendId === 'cli-ndjson:claude'
-  ) {
+  if (backendId === 'native:claude-sdk') {
     return 'api-key';
   }
   return 'local-cli-session';
@@ -1166,7 +1156,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 <input
                   type="text"
                   aria-label="分桶键名"
-                  placeholder="如 acp:claude 或 *:local-cli-session"
+                  placeholder="如 native:claude-sdk 或 *:local-cli-session"
                   className="min-w-[140px] flex-1 rounded-[8px] border border-border bg-background px-2 py-1 text-xs text-foreground"
                   value={capKeyInput}
                   onChange={(e) => setCapKeyInput(e.target.value)}

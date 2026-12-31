@@ -30,11 +30,11 @@ import {
   DEFAULT_PERMISSION_TIMEOUT_MS,
   detectRateLimitInfo,
   type ExternalCommandOverride,
+  getDefaultPassthroughEnvKeysForBackend,
   isMutatingToolRequest,
   mergeAdapterEnv,
   probeExternalCommand,
   redactWorkerText,
-  resolveAdapterPassthroughEnvKeys,
   resolveEffectiveAccess,
   resolveEffectiveProcessEnv,
 } from './common.js';
@@ -167,9 +167,8 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
   constructor(options: ClaudeBareAdapterOptions) {
     this.processManager = options.processManager;
     this.commandOverride = options.commandOverride;
-    this.passthroughEnvKeys = resolveAdapterPassthroughEnvKeys(
+    this.passthroughEnvKeys = getDefaultPassthroughEnvKeysForBackend(
       this.backendId,
-      options.commandOverride?.passthroughEnvKeys,
     );
     this.defaultMaxTurns = Math.max(
       1,
@@ -192,9 +191,6 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
       supportsEffort: true,
       env: this.commandOverride?.env,
       nodeExecutable: this.commandOverride?.nodeExecutable,
-      runVersionProbe: this.commandOverride?.runVersionProbe,
-      versionProbeArgs: this.commandOverride?.versionProbeArgs,
-      versionProbeTimeoutMs: this.commandOverride?.versionProbeTimeoutMs,
       signal,
     });
   }
@@ -731,9 +727,8 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
       },
     });
 
-    const turnPassthroughEnvKeys = resolveAdapterPassthroughEnvKeys(
+    const turnPassthroughEnvKeys = getDefaultPassthroughEnvKeysForBackend(
       this.backendId,
-      this.commandOverride?.passthroughEnvKeys,
       request.target.authMode,
     );
 

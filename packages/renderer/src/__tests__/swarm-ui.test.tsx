@@ -933,7 +933,7 @@ function makeSampleAdapters(): readonly ExternalWorkerProbePublic[] {
       checkedAt: '2026-04-12T10:02:00.000Z',
     },
     {
-      backendId: 'acp:codex',
+      backendId: 'native:codex-app-server',
       available: false,
       healthy: false,
       authStatus: 'unauthenticated',
@@ -2032,7 +2032,7 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       });
       adapters2.resolve([
         {
-          backendId: 'acp:claude',
+          backendId: 'native:claude-sdk',
           available: true,
           healthy: true,
           version: '2.0.0-fresh',
@@ -2065,7 +2065,7 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       });
       adapters1.resolve([
         {
-          backendId: 'acp:codex',
+          backendId: 'native:codex-app-server',
           available: false,
           healthy: false,
           version: '0.0.1-stale',
@@ -2429,7 +2429,7 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
         budgetCapUsdPerTask: 3.5,
         target: {
           kind: 'external',
-          backendId: 'acp:claude',
+          backendId: 'native:claude-sdk',
           authMode: 'api-key',
           model: {
             providerId: 'anthropic',

@@ -47,32 +47,29 @@ import type {
 } from '../process-manager.js';
 import { resolveWindowsSafeCommand } from '../process-manager.js';
 import {
-  assertClaudeCompliance,
   assertSafeExtraArgsForBackend,
   buildChildEnvHygienePatch,
   buildTimeoutAbortSignal,
   createJsonRpcStdioBridge,
-  DEFAULT_ACP_INIT_COLD_TIMEOUT_MS,
-  DEFAULT_ACP_INIT_WARM_TIMEOUT_MS,
+  DEFAULT_ACP_INIT_TIMEOUT_MS,
   DEFAULT_PERMISSION_TIMEOUT_MS,
   detectAgyIdeShimCandidate,
   detectRateLimitInfo,
   type ExternalCommandOverride,
   formatSimpleUnifiedDiff,
+  getDefaultPassthroughEnvKeysForBackend,
   isAgyIdeShimFile,
   isMutatingToolRequest,
   mergeAdapterEnv,
   normalizeSafeRelativePath,
   probeExternalCommand,
   redactWorkerText,
-  resolveAdapterPassthroughEnvKeys,
   resolveAgyCommandCandidate,
   resolveEffectiveAccess,
   resolveEffectiveProcessEnv,
 } from './common.js';
 
-export type AcpBackendId =
-  'acp:agy' | 'acp:gemini' | 'acp:opencode' | 'acp:claude' | 'acp:codex';
+export type AcpBackendId = 'acp:agy' | 'acp:gemini' | 'acp:opencode';
 
 export interface AcpBackendDescriptor {
   readonly backendId: AcpBackendId;
@@ -84,10 +81,6 @@ export interface AcpBackendDescriptor {
   readonly supportsEffort: boolean;
   /** Optional CLI startup model flag for adapters that accept initial model selection via argv (e.g. `gemini -m`). */
   readonly cliModelFlag?: string;
-  /** Optional CLI startup effort flag when supported by the adapter binary. */
-  readonly cliEffortFlag?: string;
-  /** Non-removable compliance flags always appended (e.g. `--bare` for Claude). */
-  readonly mandatoryArgs?: readonly string[];
 }
 
 export const ACP_BACKEND_DESCRIPTORS: Readonly<
@@ -121,25 +114,6 @@ export const ACP_BACKEND_DESCRIPTORS: Readonly<
     supportsDynamicModel: true,
     supportsEffort: true,
   },
-  'acp:claude': {
-    backendId: 'acp:claude',
-    command: 'claude-agent-acp',
-    baseArgs: [],
-    mandatoryArgs: ['--bare'],
-    processOwnership: 'per-session',
-    waitingSlotPolicy: 'release-llm-keep-process',
-    supportsDynamicModel: true,
-    supportsEffort: true,
-  },
-  'acp:codex': {
-    backendId: 'acp:codex',
-    command: 'codex-acp',
-    baseArgs: [],
-    processOwnership: 'per-session',
-    waitingSlotPolicy: 'release-llm-keep-process',
-    supportsDynamicModel: true,
-    supportsEffort: true,
-  },
 };
 
 export interface AcpWorkerAdapterOptions {
@@ -147,7 +121,7 @@ export interface AcpWorkerAdapterOptions {
   readonly processManager: WindowsSafeProcessManager;
   readonly commandOverride?: ExternalCommandOverride;
   readonly cancelGraceMs?: number;
-  /** Handshake timeout for `initialize` (defaults to 30s warm / 120s for cold `npx`). */
+  /** Handshake timeout for `initialize` (defaults to 30s). */
   readonly initializeTimeoutMs?: number;
   /** Fail-closed timeout for reverse `session/request_permission` calls (default 5 min). */
   readonly permissionTimeoutMs?: number;
@@ -437,7 +411,7 @@ function classifyAuthRequiredError(
  * Unified Phase 1 ACP Worker Adapter powered by `@agentclientprotocol/sdk` and
  * `WindowsSafeProcessManager` (NEVER raw `child_process.spawn`).
  *
- * Supports `acp:agy`, `acp:gemini`, `acp:opencode`, `acp:claude`, and `acp:codex`.
+ * Supports `acp:agy`, `acp:gemini`, and `acp:opencode`.
  */
 export class AcpWorkerAdapter implements ExternalAgentAdapter {
   readonly backendId: AcpBackendId;
@@ -460,9 +434,8 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
     this.backendId = this.descriptor.backendId;
     this.waitingSlotPolicy = this.descriptor.waitingSlotPolicy;
     this.processOwnership = this.descriptor.processOwnership;
-    this.passthroughEnvKeys = resolveAdapterPassthroughEnvKeys(
+    this.passthroughEnvKeys = getDefaultPassthroughEnvKeysForBackend(
       this.backendId,
-      options.commandOverride?.passthroughEnvKeys,
     );
     this.processManager = options.processManager;
     this.commandOverride = options.commandOverride;
@@ -483,9 +456,6 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
       supportsEffort: this.descriptor.supportsEffort,
       env: this.commandOverride?.env,
       nodeExecutable: this.commandOverride?.nodeExecutable,
-      runVersionProbe: this.commandOverride?.runVersionProbe,
-      versionProbeArgs: this.commandOverride?.versionProbeArgs,
-      versionProbeTimeoutMs: this.commandOverride?.versionProbeTimeoutMs,
       signal,
     });
   }
@@ -521,11 +491,6 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
       request.target.access,
     );
     const effectiveEnv = resolveEffectiveProcessEnv(this.commandOverride?.env);
-    const compliance = assertClaudeCompliance(
-      this.backendId,
-      request.target.authMode,
-      effectiveEnv,
-    );
 
     const validatedExtraArgs = assertSafeExtraArgsForBackend(
       this.backendId,
@@ -573,41 +538,12 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
     const baseArgs = this.commandOverride?.baseArgs ?? this.descriptor.baseArgs;
     const spawnArgs: string[] = [...baseArgs];
 
-    if (this.descriptor.mandatoryArgs) {
-      for (const mandatory of this.descriptor.mandatoryArgs) {
-        if (!spawnArgs.includes(mandatory)) {
-          spawnArgs.push(mandatory);
-        }
-      }
-    }
-
-    // Enforce minimal core shell env inheritance & explicit sandbox_mode on real `codex-acp` invocations
-    // (never `inherit=all` or `include_only=[]`, so nested agent shells cannot harvest sensitive host env vars).
-    if (this.backendId === 'acp:codex' && !this.commandOverride?.baseArgs) {
-      const codexSandbox =
-        effectiveAccess === 'read' || request.target.sandboxMode === 'read-only'
-          ? 'read-only'
-          : 'workspace-write';
-      spawnArgs.push(
-        '-c',
-        'shell_environment_policy.inherit=core',
-        '-c',
-        `sandbox_mode=${codexSandbox}`,
-      );
-    }
-
-    // Pass initial model/effort via CLI flags where the ACP backend supports startup flags
+    // Pass initial model via CLI flag where the ACP backend supports startup flags
     // (critical defense for fragmented `session/set_config_option` / `-32601` adapters like `gemini --acp`).
     if (this.descriptor.cliModelFlag && request.target.model?.modelId) {
       spawnArgs.push(
         this.descriptor.cliModelFlag,
         request.target.model.modelId,
-      );
-    }
-    if (this.descriptor.cliEffortFlag && request.target.model?.effort) {
-      spawnArgs.push(
-        this.descriptor.cliEffortFlag,
-        request.target.model.effort,
       );
     }
 
@@ -628,7 +564,6 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
       buildChildEnvHygienePatch(),
       backendEnvHints,
       this.commandOverride?.env,
-      compliance.envPatch,
     );
 
     let rawLegacyModelsAdvertised = false;
@@ -696,9 +631,8 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
       }
     };
 
-    const turnPassthroughEnvKeys = resolveAdapterPassthroughEnvKeys(
+    const turnPassthroughEnvKeys = getDefaultPassthroughEnvKeysForBackend(
       this.backendId,
-      this.commandOverride?.passthroughEnvKeys,
       request.target.authMode,
     );
 
@@ -733,10 +667,7 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
       this.descriptor.cliModelFlag && request.target.model?.modelId
         ? request.target.model.modelId
         : undefined;
-    let latestEffortValue: string | undefined =
-      this.descriptor.cliEffortFlag && request.target.model?.effort
-        ? request.target.model.effort
-        : undefined;
+    let latestEffortValue: string | undefined;
     let latestUsage: WorkerRunResult['usage'];
     let isReplayingHistory = false;
     let receivedConfigOptionUpdate = false;
@@ -1205,14 +1136,10 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
 
     const done = (async (): Promise<WorkerRunResult> => {
       try {
-        // 1. ACP `initialize` with honest `clientCapabilities`, raced against BOTH subprocess exit
-        //    AND split warm (30s) / cold npx (120s) handshake budget (#343 #3).
-        const isColdNpx = /\bnpx(?:\.cmd)?$/iu.test(command);
+        // 1. ACP `initialize` with honest `clientCapabilities`, raced against subprocess exit
+        //    and handshake timeout budget.
         const initTimeoutMs =
-          this.initializeTimeoutMs ??
-          (isColdNpx
-            ? DEFAULT_ACP_INIT_COLD_TIMEOUT_MS
-            : DEFAULT_ACP_INIT_WARM_TIMEOUT_MS);
+          this.initializeTimeoutMs ?? DEFAULT_ACP_INIT_TIMEOUT_MS;
         const initGuard = buildTimeoutAbortSignal(
           turnAbort.signal,
           initTimeoutMs,
@@ -1459,66 +1386,36 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
           }
         }
 
-        // Enforce read-only / `#plan` URI mode when `effectiveAccess === 'read'`, AND
-        // override `claude-agent-acp`'s dangerous silent `auto` default mode to `default`
-        // when `approvalPolicy === 'host-interactive'` (Emdash pitfall #5!).
-        if (activeSessionId) {
+        // Enforce read-only / `#plan` URI mode when `effectiveAccess === 'read'`.
+        if (activeSessionId && effectiveAccess === 'read') {
           const modeOpt = findConfigOption(
             sessionConfigOptions,
             ['mode'],
             ['mode', 'permission_mode'],
           );
-          if (effectiveAccess === 'read') {
-            if (modeOpt && modeOpt.type === 'select') {
-              const readModeCandidate = findMatchingOptionValue(
-                modeOpt,
-                (val, name) => isPlanOrReadOnlyModeChoice(val, name),
+          if (modeOpt && modeOpt.type === 'select') {
+            const readModeCandidate = findMatchingOptionValue(
+              modeOpt,
+              (val, name) => isPlanOrReadOnlyModeChoice(val, name),
+            );
+            if (
+              readModeCandidate &&
+              modeOpt.currentValue !== readModeCandidate
+            ) {
+              const status = await trySetConfigOption(
+                modeOpt.id,
+                readModeCandidate,
               );
-              if (
-                readModeCandidate &&
-                modeOpt.currentValue !== readModeCandidate
-              ) {
-                const status = await trySetConfigOption(
-                  modeOpt.id,
-                  readModeCandidate,
-                );
-                if (status === 'method_not_found') {
-                  await tryLegacySetMode(readModeCandidate);
-                }
-              }
-            } else {
-              const legacyReadMode = rawLegacyModes.find((m) =>
-                isPlanOrReadOnlyModeChoice(m.id, m.name),
-              );
-              if (legacyReadMode) {
-                await tryLegacySetMode(legacyReadMode.id);
+              if (status === 'method_not_found') {
+                await tryLegacySetMode(readModeCandidate);
               }
             }
-          } else if (
-            this.backendId === 'acp:claude' &&
-            request.target.approvalPolicy === 'host-interactive'
-          ) {
-            if (modeOpt && modeOpt.type === 'select') {
-              const defaultModeCandidate = findMatchingOptionValue(
-                modeOpt,
-                (val) => val.toLowerCase() === 'default',
-              );
-              if (
-                defaultModeCandidate &&
-                modeOpt.currentValue.toLowerCase() !== 'default'
-              ) {
-                const status = await trySetConfigOption(
-                  modeOpt.id,
-                  defaultModeCandidate,
-                );
-                if (status === 'method_not_found') {
-                  await tryLegacySetMode(defaultModeCandidate);
-                }
-              }
-            } else if (
-              rawLegacyModes.some((m) => m.id.toLowerCase() === 'default')
-            ) {
-              await tryLegacySetMode('default');
+          } else {
+            const legacyReadMode = rawLegacyModes.find((m) =>
+              isPlanOrReadOnlyModeChoice(m.id, m.name),
+            );
+            if (legacyReadMode) {
+              await tryLegacySetMode(legacyReadMode.id);
             }
           }
         }

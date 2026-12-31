@@ -83,8 +83,8 @@ export interface WorkerServiceDeps {
   >;
   readonly worktreeBaseRoot?: string;
   /**
-   * Registers all 11 default external agent adapters (`acp:*`, `native:codex-app-server`,
-   * `native:claude-sdk`, `cli-ndjson:*`) on construction. Defaults to `true`.
+   * Registers all 5 default external agent adapters (`acp:agy`, `acp:gemini`,
+   * `acp:opencode`, `native:codex-app-server`, `native:claude-sdk`) on construction. Defaults to `true`.
    */
   readonly registerDefaultExternalAdapters?: boolean;
   readonly externalAdapterOptions?: Omit<

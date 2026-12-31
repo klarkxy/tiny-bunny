@@ -596,7 +596,7 @@ async function testWorkerRouterPoliciesAndCostTierGuard(): Promise<void> {
     fallbackProfileIds: [],
     target: {
       kind: 'external',
-      backendId: 'acp:claude',
+      backendId: 'native:claude-sdk',
       authMode: 'api-key',
       model: { modelId: 'claude-blocked-v1' },
       access: 'read',
@@ -612,7 +612,7 @@ async function testWorkerRouterPoliciesAndCostTierGuard(): Promise<void> {
     }),
     getRunnableCliModelCatalog: () => catalog,
     getExternalAdapterProbe: () => ({
-      backendId: 'acp:claude',
+      backendId: 'native:claude-sdk',
       available: true,
       healthy: true,
       authStatus: 'ready',
@@ -649,7 +649,7 @@ async function testConcurrencySchedulerAll8Dimensions(
 
   const claudeTarget = {
     kind: 'external' as const,
-    backendId: 'acp:claude' as const,
+    backendId: 'native:claude-sdk' as const,
     authMode: 'api-key' as const,
     model: { providerId: 'anthropic', modelId: 'claude-sonnet' },
     access: 'read-write' as const,
@@ -673,8 +673,8 @@ async function testConcurrencySchedulerAll8Dimensions(
   });
   assert.equal(all8Buckets.length, 8);
   assert.ok(all8Buckets.includes('global'));
-  assert.ok(all8Buckets.includes('backend:external-acp'));
-  assert.ok(all8Buckets.includes('adapter:acp:claude'));
+  assert.ok(all8Buckets.includes('backend:external-native'));
+  assert.ok(all8Buckets.includes('adapter:native:claude-sdk'));
   assert.ok(all8Buckets.includes('provider:anthropic:api-key'));
   assert.ok(all8Buckets.includes('model:anthropic/claude-sonnet'));
   assert.ok(all8Buckets.includes('profile:ext-claude'));
@@ -710,8 +710,8 @@ async function testConcurrencySchedulerAll8Dimensions(
     config: {
       ...createDefaultWorkerConcurrencyConfig(),
       globalMaxConcurrent: 3,
-      adapterLimits: { 'acp:claude': 1, 'acp:gemini': 2 },
-      backendLimits: { builtin: 3, 'external-acp': 2 },
+      adapterLimits: { 'native:claude-sdk': 1, 'acp:gemini': 2 },
+      backendLimits: { builtin: 3, 'external-native': 2 },
       providerAuthLimits: {
         '*:local-cli-session': 1,
         'anthropic:api-key': 2,
@@ -723,7 +723,7 @@ async function testConcurrencySchedulerAll8Dimensions(
     },
   });
 
-  // Acquire slot 1 on acp:claude.
+  // Acquire slot 1 on native:claude-sdk.
   const r1 = scheduler.tryAcquireOrEnqueue({
     runId: 'run-1',
     profileId: 'ext-claude',
@@ -735,7 +735,7 @@ async function testConcurrencySchedulerAll8Dimensions(
   });
   assert.equal(r1.acquired, true);
 
-  // Run 2 on acp:claude must queue with blockedBy=['adapter:acp:claude'] and ZERO partial reservation on global.
+  // Run 2 on native:claude-sdk must queue with blockedBy=['adapter:native:claude-sdk'] and ZERO partial reservation on global.
   const r2 = scheduler.tryAcquireOrEnqueue({
     runId: 'run-2',
     profileId: 'ext-claude',
@@ -747,7 +747,7 @@ async function testConcurrencySchedulerAll8Dimensions(
   assert.equal(r2.acquired, false);
   assert.equal(r2.queued, true);
   assert.equal(r2.queuePosition, 1);
-  assert.deepEqual(r2.blockedBy, ['adapter:acp:claude']);
+  assert.deepEqual(r2.blockedBy, ['adapter:native:claude-sdk']);
   assert.equal(
     scheduler.getOccupancySnapshot().globalActive,
     1,
@@ -775,7 +775,7 @@ async function testConcurrencySchedulerAll8Dimensions(
   assert.equal(cd1.cooldownUntilMs, virtualNow + 1_000);
   const cd2 = scheduler.recordRateLimit('provider:anthropic:api-key');
   assert.equal(cd2.cooldownUntilMs, virtualNow + 2_000);
-  r1.lease.release(); // adapter:acp:claude is now free, but provider:anthropic:api-key is in 2000ms cooldown!
+  r1.lease.release(); // adapter:native:claude-sdk is now free, but provider:anthropic:api-key is in 2000ms cooldown!
 
   const r4 = scheduler.tryAcquireOrEnqueue({
     runId: 'run-4-cooled',
@@ -2460,11 +2460,11 @@ async function testCoreHttpWorkerRoutesAndDtoHygiene(
     // Register a mock external adapter whose Core-private probe carries `resolvedExecutable`.
     const secretExecutablePath = 'C:\\Users\\secret\\bin\\claude.exe';
     const mockAdapter: ExternalAgentAdapter = {
-      backendId: 'acp:claude',
+      backendId: 'native:claude-sdk',
       waitingSlotPolicy: 'release-llm-keep-process',
       processOwnership: 'per-session',
       probe: async () => ({
-        backendId: 'acp:claude',
+        backendId: 'native:claude-sdk',
         available: true,
         healthy: true,
         version: '2.1.355',
@@ -2504,9 +2504,9 @@ async function testCoreHttpWorkerRoutesAndDtoHygiene(
     const adaptersPayload = adaptersRes.json<CoreWorkerAdaptersResponse>();
     assert.ok(adaptersPayload.adapters.length >= 1);
     const claudeProbe = adaptersPayload.adapters.find(
-      (entry) => entry.backendId === 'acp:claude',
+      (entry) => entry.backendId === 'native:claude-sdk',
     );
-    assert.ok(claudeProbe, 'acp:claude adapter probe must be present');
+    assert.ok(claudeProbe, 'native:claude-sdk adapter probe must be present');
     assert.equal(claudeProbe.healthy, true);
 
     // 2. GET /v1/workers/profiles returns 4 built-in defaults + profiles-only mode.
@@ -2530,7 +2530,7 @@ async function testCoreHttpWorkerRoutesAndDtoHygiene(
       costTier: 'high',
       target: {
         kind: 'external',
-        backendId: 'acp:claude',
+        backendId: 'native:claude-sdk',
         authMode: 'api-key',
         access: 'read',
         sandboxMode: 'read-only',
@@ -3249,7 +3249,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       access: 'read',
       target: {
         kind: 'external',
-        backendId: 'acp:claude',
+        backendId: 'native:claude-sdk',
         authMode: 'api-key',
         access: 'read',
         sandboxMode: 'read-only',
@@ -3264,7 +3264,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       access: 'read',
       target: {
         kind: 'external',
-        backendId: 'acp:claude',
+        backendId: 'native:claude-sdk',
         authMode: 'api-key',
         access: 'read',
         sandboxMode: 'read-only',
@@ -4110,7 +4110,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       costTier: 'low',
       target: {
         kind: 'external',
-        backendId: 'acp:claude',
+        backendId: 'native:claude-sdk',
         authMode: 'api-key',
         access: 'read-write',
         sandboxMode: 'workspace-write',
@@ -4133,9 +4133,9 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       getWorkerSettings: () => wsSettings,
       getRunnableCliModelCatalog: () => catalogWithSlash,
       getExternalAdapterProbe: (id) =>
-        id === 'acp:claude'
+        id === 'native:claude-sdk'
           ? {
-              backendId: 'acp:claude',
+              backendId: 'native:claude-sdk',
               available: true,
               healthy: true,
               authStatus: 'ready',
@@ -4200,7 +4200,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
 
     // Security P2 ddab6c9d437b: backslash AND forward-slash host paths NEVER leak in public probe!
     const leakyProbe = toPublicExternalWorkerProbe({
-      backendId: 'acp:claude',
+      backendId: 'native:claude-sdk',
       available: false,
       healthy: false,
       authStatus: 'unknown',
@@ -4214,7 +4214,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     assert.equal(leakyProbe.reason?.includes('secret'), false);
     assert.equal(leakyProbe.reason?.includes('claude.exe'), false);
     const leakyFwdSlashProbe = toPublicExternalWorkerProbe({
-      backendId: 'acp:claude',
+      backendId: 'native:claude-sdk',
       available: false,
       healthy: false,
       authStatus: 'unknown',
@@ -4226,7 +4226,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     assert.equal(leakyFwdSlashProbe.reason?.includes('alice'), false);
     assert.equal(leakyFwdSlashProbe.reason?.includes('tool.exe'), false);
     const leakyColonPosixProbe = toPublicExternalWorkerProbe({
-      backendId: 'acp:claude',
+      backendId: 'native:claude-sdk',
       available: false,
       healthy: false,
       authStatus: 'unknown',
@@ -4243,7 +4243,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     // Security P2 faa8d6140e5c: `//`-prefixed host paths & `file:///` URIs MUST also be sanitized,
     // while harmless `https://` doc links stay preserved!
     const leakyDoubleSlashProbe = toPublicExternalWorkerProbe({
-      backendId: 'acp:claude',
+      backendId: 'native:claude-sdk',
       available: false,
       healthy: false,
       authStatus: 'unknown',
@@ -4258,7 +4258,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       'External adapter executable was not found on this host.',
     );
     const leakyFileUriProbe = toPublicExternalWorkerProbe({
-      backendId: 'acp:claude',
+      backendId: 'native:claude-sdk',
       available: false,
       healthy: false,
       authStatus: 'unknown',
@@ -4270,7 +4270,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     assert.equal(leakyFileUriProbe.reason?.includes('alice'), false);
     assert.equal(leakyFileUriProbe.reason, 'External adapter probe failed.');
     const safeHttpDocsProbe = toPublicExternalWorkerProbe({
-      backendId: 'acp:claude',
+      backendId: 'native:claude-sdk',
       available: false,
       healthy: false,
       authStatus: 'unauthenticated',
@@ -4607,13 +4607,13 @@ async function testWpBSchedulerAndLeaseCorrectness(
     const base = createDefaultWorkerConcurrencyConfig();
     const partial = validateWorkerConcurrencyConfig(
       {
-        adapterLimits: { 'acp:claude': 3 },
+        adapterLimits: { 'native:claude-sdk': 3 },
         providerAuthLimits: { 'minimax:api-key': 1 },
         backendLimits: { builtin: 6 },
       },
       base,
     );
-    assert.equal(partial.adapterLimits['acp:claude'], 3);
+    assert.equal(partial.adapterLimits['native:claude-sdk'], 3);
     assert.equal(
       partial.adapterLimits['acp:gemini'],
       base.adapterLimits['acp:gemini'],
@@ -4632,12 +4632,12 @@ async function testWpBSchedulerAndLeaseCorrectness(
 
     const removed = validateWorkerConcurrencyConfig(
       {
-        adapterLimits: { 'acp:claude': null },
+        adapterLimits: { 'native:claude-sdk': null },
       },
       partial,
     );
     assert.equal(
-      Object.hasOwn(removed.adapterLimits, 'acp:claude'),
+      Object.hasOwn(removed.adapterLimits, 'native:claude-sdk'),
       false,
       'Explicit null in partial concurrency update must delete the key',
     );
@@ -4664,12 +4664,12 @@ async function testWpBSchedulerAndLeaseCorrectness(
         path: '/v1/workers/concurrency',
         headers: authHeaders(concServer.ownerToken, concServer.port),
         body: JSON.stringify({
-          adapterLimits: { 'acp:claude': 3 },
+          adapterLimits: { 'native:claude-sdk': 3 },
         }),
       });
       assert.equal(patchRes.status, 200);
       const afterPatch = patchRes.json<WorkerConcurrencyConfig>();
-      assert.equal(afterPatch.adapterLimits['acp:claude'], 3);
+      assert.equal(afterPatch.adapterLimits['native:claude-sdk'], 3);
       assert.equal(
         afterPatch.adapterLimits['acp:gemini'],
         base.adapterLimits['acp:gemini'],
@@ -4698,7 +4698,7 @@ async function testWpBSchedulerAndLeaseCorrectness(
         false,
         'Explicit null delete of factory-default providerAuthLimits key must persist through SettingsStore',
       );
-      assert.equal(afterDel.adapterLimits['acp:claude'], 3);
+      assert.equal(afterDel.adapterLimits['native:claude-sdk'], 3);
       assert.equal(
         afterDel.providerAuthLimits['*:local-cli-session'],
         base.providerAuthLimits['*:local-cli-session'],

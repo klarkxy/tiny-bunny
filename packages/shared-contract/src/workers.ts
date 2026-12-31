@@ -5,12 +5,9 @@ import type { Task } from './workspace.js';
 export type ExternalBackendId =
   | 'acp:agy'
   | 'acp:gemini'
-  | 'acp:claude'
-  | 'acp:codex'
   | 'acp:opencode'
   | 'native:claude-sdk'
-  | 'native:codex-app-server'
-  | `cli-ndjson:${'agy' | 'codex' | 'claude' | 'gemini'}`;
+  | 'native:codex-app-server';
 
 export type AuthMode = 'api-key' | 'cloud-iam' | 'local-cli-session';
 
@@ -117,9 +114,9 @@ export type WorkerConcurrencyDimension =
 export interface WorkerConcurrencyConfig {
   /** Global max concurrent workers across all dimensions (default: 4, valid range: 1..32). */
   readonly globalMaxConcurrent: number;
-  /** Per-backend-kind limits (e.g. `builtin`, `external-acp`, `external-native`, `external-cli`). */
+  /** Per-backend-kind limits (e.g. `builtin`, `external-acp`, `external-native`). */
   readonly backendLimits: Readonly<Record<string, number>>;
-  /** Per-external-adapter limits keyed by `ExternalBackendId` (e.g. `acp:claude: 2`). */
+  /** Per-external-adapter limits keyed by `ExternalBackendId` (e.g. `native:claude-sdk: 2`). */
   readonly adapterLimits: Readonly<Record<string, number>>;
   /**
    * Per `<providerId>:<authMode>` or wildcard `*:<authMode>` limits.
