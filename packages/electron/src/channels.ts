@@ -34,6 +34,7 @@ export const IPC_CHANNELS = {
   eventsSubscribe: 'tiny-bunny:events:subscribe',
   eventsUnsubscribe: 'tiny-bunny:events:unsubscribe',
   eventsData: 'tiny-bunny:events:data',
+  eventsResyncRequired: 'tiny-bunny:events:resync-required',
   shellLayoutMode: 'tiny-bunny:shell:layout-mode',
   realtimePickAttachments: 'tiny-bunny:realtime:pick-attachments',
   realtimeRegisterDroppedAttachments:

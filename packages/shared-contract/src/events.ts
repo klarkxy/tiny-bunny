@@ -17,16 +17,29 @@ export interface EventSubscription {
   afterCursor?: Cursor;
 }
 
+export type CoreResyncReason =
+  'cursor-expired' | 'cursor-resync-required' | 'core-instance-changed';
+
+export interface CoreResyncRequiredEvent {
+  readonly type: 'resync-required';
+  readonly reason: CoreResyncReason;
+  readonly at: Timestamp;
+  readonly statusCode?: number;
+  readonly lastCursor?: Cursor;
+}
+
 /** Only displayable deltas and fully projected records cross the IPC boundary. */
 export type CoreEvent =
+  | {
+      cursor?: Cursor;
+      at: Timestamp;
+      type: 'message.delta';
+      source: Conversation;
+      segmentId: string;
+      messageId: string;
+      text: string;
+    }
   | ({ cursor: Cursor; at: Timestamp } & (
-      | {
-          type: 'message.delta';
-          source: Conversation;
-          segmentId: string;
-          messageId: string;
-          text: string;
-        }
       | {
           type: 'message.upsert';
           source: Source;
