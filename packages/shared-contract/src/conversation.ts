@@ -133,7 +133,12 @@ export type ChatMessage = TimedItem &
     | { kind: 'turn-over'; reason: TurnOverReason; previousSegmentId: string }
     | { kind: 'progress'; taskId: string }
     | { kind: 'request'; requestId: string }
-    | { kind: 'notice'; text: string; tone: 'info' | 'error' }
+    | {
+        kind: 'notice';
+        text: string;
+        tone: 'info' | 'error';
+        reportKind?: 'swarm';
+      }
   );
 
 export interface ChatState {

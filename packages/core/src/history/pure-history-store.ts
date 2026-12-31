@@ -923,6 +923,24 @@ export function extractPureHistoryEntries(
         artifacts: normalizeArtifacts(message.artifacts),
         ...optionalLocators,
       });
+    } else if (
+      message.kind === 'notice' &&
+      (perMessageKind === 'report' || message.reportKind === 'swarm')
+    ) {
+      const text = sanitizePureHistoryText(message.text, { mode: 'strict' });
+      if (!text) continue;
+      entries.push({
+        id: `hist-${segmentId}-${message.id}`,
+        at: message.at,
+        source: normalizedSource,
+        segmentId,
+        role: 'assistant',
+        phase: 'final',
+        entryKind: 'report',
+        text,
+        artifacts: [],
+        ...optionalLocators,
+      });
     }
   }
 

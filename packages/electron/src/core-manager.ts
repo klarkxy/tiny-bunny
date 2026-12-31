@@ -41,6 +41,9 @@ import type {
   CoreProviderTestInput,
   CoreProviderUpdateInput,
   CoreReplyCliPermissionInput,
+  CoreRetainedWorktreeCleanupInput,
+  CoreRetainedWorktreeCleanupResult,
+  CoreRetainedWorktreesResponse,
   CoreRewindApplyInput,
   CoreSelectAdvisorInput,
   CoreSelectModelInput,
@@ -176,12 +179,14 @@ import type {
   PermissionResponse,
   QuestionResponse,
   ReorderQueuedMessagesInput,
+  RetainedWorktreeRecord,
   SendConversationInput,
   SendConversationResult,
   Settings,
   SettingsChange,
   SwarmDecisionRecord,
   SwarmDeleteResult,
+  SwarmMemberRecord,
   SwarmMessage,
   SwarmMessagesQuery,
   SwarmPostMessageInput,
@@ -3095,6 +3100,26 @@ export class CoreManager {
     return sanitized;
   }
 
+  async listRetainedWorktrees(): Promise<readonly RetainedWorktreeRecord[]> {
+    const raw = await this.request<CoreRetainedWorktreesResponse>(
+      'GET',
+      '/v1/workers/retained-worktrees',
+    );
+    return Array.isArray(raw?.worktrees) ? raw.worktrees : [];
+  }
+
+  async cleanupRetainedWorktree(
+    id: string,
+    options?: CoreRetainedWorktreeCleanupInput,
+  ): Promise<CoreRetainedWorktreeCleanupResult> {
+    const safeId = assertSafePathSegment(id, 'worktreeId');
+    return this.request<CoreRetainedWorktreeCleanupResult>(
+      'POST',
+      `/v1/workers/retained-worktrees/${encodeURIComponent(safeId)}/cleanup`,
+      options ?? {},
+    );
+  }
+
   // Swarm v2 Orchestration & Decision Inbox (M-S3)
   listSwarms(): Promise<readonly SwarmSummary[]> {
     return this.request<readonly SwarmSummary[]>('GET', '/v1/swarms');
@@ -3148,6 +3173,41 @@ export class CoreManager {
     return this.request<SwarmSnapshot>(
       'POST',
       `/v1/swarms/${encodeURIComponent(safeId)}/stop`,
+      {},
+    );
+  }
+
+  async finishSwarm(id: string, summary?: string): Promise<SwarmSnapshot> {
+    const safeId = assertSafePathSegment(id, 'swarmId');
+    return this.request<SwarmSnapshot>(
+      'POST',
+      `/v1/swarms/${encodeURIComponent(safeId)}/finish`,
+      summary !== undefined ? { summary } : {},
+    );
+  }
+
+  async stopSwarmMember(
+    swarmId: string,
+    memberId: string,
+  ): Promise<SwarmMemberRecord> {
+    const safeSwarmId = assertSafePathSegment(swarmId, 'swarmId');
+    const safeMemberId = assertSafePathSegment(memberId, 'memberId');
+    return this.request<SwarmMemberRecord>(
+      'POST',
+      `/v1/swarms/${encodeURIComponent(safeSwarmId)}/members/${encodeURIComponent(safeMemberId)}/stop`,
+      {},
+    );
+  }
+
+  async killSwarmMember(
+    swarmId: string,
+    memberId: string,
+  ): Promise<SwarmSnapshot> {
+    const safeSwarmId = assertSafePathSegment(swarmId, 'swarmId');
+    const safeMemberId = assertSafePathSegment(memberId, 'memberId');
+    return this.request<SwarmSnapshot>(
+      'POST',
+      `/v1/swarms/${encodeURIComponent(safeSwarmId)}/members/${encodeURIComponent(safeMemberId)}/kill`,
       {},
     );
   }

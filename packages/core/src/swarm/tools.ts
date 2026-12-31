@@ -161,7 +161,19 @@ const SWARM_TOOL_SCHEMA = {
       type: 'string',
       enum: ['inherit', 'share'],
       description:
-        '"inherit" shares the root workspace; "share" creates an isolated external Git worktree.',
+        '"inherit" shares the root workspace; "share" creates an isolated external Git worktree. Team read-write members default to "share" inside Git repositories (falling back to "inherit" in non-Git directories).',
+    },
+    limits: {
+      type: 'object',
+      additionalProperties: false,
+      description:
+        'Optional per-swarm limit overrides for action="start" (maxTurns, maxMembers, maxStallNudges, maxBodyChars).',
+      properties: {
+        maxTurns: { type: 'integer', minimum: 1, maximum: 1000 },
+        maxMembers: { type: 'integer', minimum: 1, maximum: 64 },
+        maxStallNudges: { type: 'integer', minimum: 1, maximum: 100 },
+        maxBodyChars: { type: 'integer', minimum: 128, maximum: 200000 },
+      },
     },
     priority: {
       type: 'string',
@@ -367,11 +379,13 @@ export function createSwarmBoardTool(
 }
 
 /**
- * U8 `hostToolContributor` for Swarm v2:
- * - Bunny / Main (`bunny`, `mavis`, `main`) -> `[swarm]` (`ptcDirectOnly: true`, bound to `'bunny-main'`).
+ * U8 `hostToolContributor` for Swarm v2 (strictly fail-closed):
+ * - If `SwarmStore` is closed or any lookup throws -> `[]`.
+ * - Bunny / Main (`bunny`, `mavis`, `main`) ONLY when `context.sessionId === bunnyRootSessionId`
+ *   -> `[swarm]` (`ptcDirectOnly: true`, bound to `'bunny-main'`).
  * - Active `team` Swarm Coordinator -> `[swarm]` (`ptcDirectOnly: true`, bound strictly to `{ kind: 'member', ... }`).
  * - Active `team` Leaf Member (`worker`, `verifier`, `readonly`) -> ONLY `[swarm_board]` (`read`/`post` only, bound strictly to `{ kind: 'member', ... }`; NEVER recursive `swarm`!).
- * - `direct-worker` members, killed/tombstoned member sessions, and non-Swarm subagents -> `[]`.
+ * - `direct-worker` members, killed/tombstoned member sessions, non-root `bunny` sessions, and non-Swarm subagents -> `[]`.
  */
 export function createSwarmHostToolContributor(
   service: SwarmService,
@@ -379,43 +393,53 @@ export function createSwarmHostToolContributor(
   return (
     context: LocalRuntimeHostToolContributionContext,
   ): readonly LocalRuntimeTool[] => {
-    const member = service.findMemberByRuntimeSessionId(context.sessionId);
-    if (member) {
-      if (member.state === 'killed') {
-        return [];
-      }
-      const swarm = service.store.isClosed()
-        ? undefined
-        : service.store.getSwarm(member.swarmId);
-      if (swarm?.status !== 'active') {
-        return [];
-      }
-      if (swarm.mode === 'direct-worker') {
-        return [];
-      }
-      const scope: Extract<SwarmToolCallerScope, { kind: 'member' }> = {
-        kind: 'member',
-        swarmId: member.swarmId,
-        memberId: member.id,
-        role: member.role,
-      };
-      if (member.role === 'coordinator') {
-        return [createSwarmNativeTool(service, scope)];
-      }
-      // Team leaf workers receive scoped board read/post ONLY — never recursive `swarm` spawn.
-      return [createSwarmBoardTool(service, scope)];
-    }
-
-    // Fail-closed: a tombstoned (deleted/revoked) Swarm member session MUST NEVER receive top-level Bunny tools.
-    if (service.isTombstonedMemberSession(context.sessionId)) {
+    if (service.store.isClosed()) {
       return [];
     }
+    try {
+      const member = service.findMemberByRuntimeSessionId(context.sessionId);
+      if (member) {
+        if (member.state === 'killed') {
+          return [];
+        }
+        const swarm = service.store.getSwarm(member.swarmId);
+        if (swarm?.status !== 'active') {
+          return [];
+        }
+        if (swarm.mode === 'direct-worker') {
+          return [];
+        }
+        const scope: Extract<SwarmToolCallerScope, { kind: 'member' }> = {
+          kind: 'member',
+          swarmId: member.swarmId,
+          memberId: member.id,
+          role: member.role,
+        };
+        if (member.role === 'coordinator') {
+          return [createSwarmNativeTool(service, scope)];
+        }
+        // Team leaf workers receive scoped board read/post ONLY — never recursive `swarm` spawn.
+        return [createSwarmBoardTool(service, scope)];
+      }
 
-    const agentLower = context.agentName.trim().toLowerCase();
-    if (START_ELIGIBLE_AGENT_NAMES.has(agentLower)) {
+      // Fail-closed: a tombstoned (deleted/revoked) Swarm member session MUST NEVER receive top-level Bunny tools.
+      if (service.isTombstonedMemberSession(context.sessionId)) {
+        return [];
+      }
+
+      const agentLower = context.agentName.trim().toLowerCase();
+      if (!START_ELIGIBLE_AGENT_NAMES.has(agentLower)) {
+        return [];
+      }
+
+      const bunnyRootSessionId = service.getBunnyRootSessionId()?.trim();
+      if (!bunnyRootSessionId || context.sessionId !== bunnyRootSessionId) {
+        return [];
+      }
+
       return [createSwarmNativeTool(service, { kind: 'bunny-main' })];
+    } catch {
+      return [];
     }
-
-    return [];
   };
 }

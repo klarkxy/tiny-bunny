@@ -8,6 +8,7 @@ import type {
   ExternalWorkerProbePublic,
   ModelSettings,
   PermissionReply,
+  SwarmLimits,
   WorkerConcurrencyConfig,
   WorkerOccupancySnapshot,
   WorkerSettings,
@@ -30,6 +31,7 @@ import {
   type WorkerPermissionRequest,
 } from './contracts.js';
 import {
+  resolveSwarmLimits,
   validateBuiltinProfileOverrides,
   validateCustomWorkerProfiles,
   validateWorkerConcurrencyConfig,
@@ -206,6 +208,13 @@ export class WorkerService {
    */
   getDriver(kind: 'builtin' | 'external'): WorkerDriver {
     return kind === 'external' ? this.externalDriver : this.builtinDriver;
+  }
+
+  /**
+   * Returns effective global default Swarm limits from persisted worker settings.
+   */
+  getDefaultSwarmLimits(): SwarmLimits {
+    return resolveSwarmLimits(this.deps.getWorkerSettings().swarmLimits);
   }
 
   listExternalAdapters(): readonly ExternalAgentAdapter[] {

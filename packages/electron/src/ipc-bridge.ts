@@ -116,10 +116,12 @@ import {
 import { clearMiniAppPartitionStorage } from './miniapp-partition.js';
 import type { MiniAppViewManager } from './miniapp-view-manager.js';
 import {
+  assertRetainedWorktreeCleanupOptions,
   assertSafePathSegment,
   assertSwarmDecisionReply,
   assertSwarmDecisionsOptions,
   assertSwarmDeleteOptions,
+  assertSwarmFinishSummary,
   assertSwarmMessagesQuery,
   assertSwarmPostMessagePayload,
   assertSwarmStartInput,
@@ -4151,6 +4153,22 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
       },
     ],
     [
+      IPC_CHANNELS.workersListRetainedWorktrees,
+      (event) => {
+        assertTrustedSender(event);
+        return coreManager.listRetainedWorktrees();
+      },
+    ],
+    [
+      IPC_CHANNELS.workersCleanupRetainedWorktree,
+      (event, id, rawOptions) => {
+        assertTrustedSender(event);
+        const safeId = assertSafePathSegment(id, 'worktreeId');
+        const opts = assertRetainedWorktreeCleanupOptions(rawOptions);
+        return coreManager.cleanupRetainedWorktree(safeId, opts);
+      },
+    ],
+    [
       IPC_CHANNELS.swarmList,
       (event) => {
         assertTrustedSender(event);
@@ -4194,6 +4212,33 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
       (event, id) => {
         assertTrustedSender(event);
         return coreManager.stopSwarm(assertSafePathSegment(id, 'swarmId'));
+      },
+    ],
+    [
+      IPC_CHANNELS.swarmFinish,
+      (event, id, rawSummary) => {
+        assertTrustedSender(event);
+        const safeId = assertSafePathSegment(id, 'swarmId');
+        const summary = assertSwarmFinishSummary(rawSummary);
+        return coreManager.finishSwarm(safeId, summary);
+      },
+    ],
+    [
+      IPC_CHANNELS.swarmMemberStop,
+      (event, swarmId, memberId) => {
+        assertTrustedSender(event);
+        const safeSwarmId = assertSafePathSegment(swarmId, 'swarmId');
+        const safeMemberId = assertSafePathSegment(memberId, 'memberId');
+        return coreManager.stopSwarmMember(safeSwarmId, safeMemberId);
+      },
+    ],
+    [
+      IPC_CHANNELS.swarmMemberKill,
+      (event, swarmId, memberId) => {
+        assertTrustedSender(event);
+        const safeSwarmId = assertSafePathSegment(swarmId, 'swarmId');
+        const safeMemberId = assertSafePathSegment(memberId, 'memberId');
+        return coreManager.killSwarmMember(safeSwarmId, safeMemberId);
       },
     ],
     [
