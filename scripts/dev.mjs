@@ -220,7 +220,6 @@ async function waitForChildrenExit(liveChildren, timeoutMs) {
       resolve();
     };
     const timer = setTimeout(cleanup, timeoutMs);
-    timer.unref?.();
     for (const child of pending) {
       const onExit = () => {
         remaining -= 1;
@@ -252,9 +251,10 @@ async function waitForPosixGroupsToDrain(
       Math.max(0, deadline - Date.now()),
     );
     if (sleepMs <= 0) break;
+    // Keep the event loop ref'd while awaiting shutdown drain so Node never exits early
+    // before SIGKILL escalation and process.exit(code) run.
     await new Promise((resolve) => {
-      const timer = setTimeout(resolve, sleepMs);
-      timer.unref?.();
+      setTimeout(resolve, sleepMs);
     });
   }
 }

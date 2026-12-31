@@ -354,6 +354,43 @@ describe('scripts/dev.mjs exported helpers', async () => {
       assert.deepEqual(signals, [[-51515, 'SIGTERM']]);
     });
 
+    it('waits for POSIX process-group members to drain on SIGTERM without sending SIGKILL when they exit in time', async () => {
+      const electronChild = new EventEmitter();
+      electronChild.pid = 60606;
+      electronChild.exitCode = null;
+      electronChild.signalCode = null;
+
+      const signals = [];
+      let probes = 0;
+      const killProcess = (pid, sig) => {
+        if (sig === 0) {
+          probes += 1;
+          // Simulate Core daemon staying alive for 2 polls before draining cleanly.
+          if (probes >= 3) throw makeEsrch();
+          return;
+        }
+        signals.push([pid, sig]);
+        if (sig === 'SIGTERM') {
+          electronChild.exitCode = 0;
+          queueMicrotask(() => electronChild.emit('exit', 0, null));
+        }
+      };
+
+      await dev.terminateManagedChildren(new Set([electronChild]), {
+        platform: 'linux',
+        gracefulTimeoutMs: 500,
+        killTimeoutMs: 100,
+        pollIntervalMs: 5,
+        killProcess,
+      });
+
+      assert.ok(
+        probes >= 3,
+        `expected at least 3 drain probes before group emptied, got ${probes}`,
+      );
+      assert.deepEqual(signals, [[-60606, 'SIGTERM']]);
+    });
+
     it('waits for and SIGKILL-escalates surviving POSIX process-group members (e.g. Core daemon) after leader exits', async () => {
       const electronChild = new EventEmitter();
       electronChild.pid = 61616;
@@ -361,9 +398,11 @@ describe('scripts/dev.mjs exported helpers', async () => {
       electronChild.signalCode = null;
 
       const signals = [];
+      let probesBeforeSigkill = 0;
       let daemonStillInGroup = true;
       const killProcess = (pid, sig) => {
         if (sig === 0) {
+          if (daemonStillInGroup) probesBeforeSigkill += 1;
           if (!daemonStillInGroup) throw makeEsrch();
           return;
         }
@@ -377,14 +416,24 @@ describe('scripts/dev.mjs exported helpers', async () => {
         }
       };
 
+      const startMs = Date.now();
       await dev.terminateManagedChildren(new Set([electronChild]), {
         platform: 'linux',
-        gracefulTimeoutMs: 25,
+        gracefulTimeoutMs: 30,
         killTimeoutMs: 100,
         pollIntervalMs: 5,
         killProcess,
       });
+      const elapsedMs = Date.now() - startMs;
 
+      assert.ok(
+        probesBeforeSigkill >= 2,
+        `expected multiple drain polls before SIGKILL, got ${probesBeforeSigkill}`,
+      );
+      assert.ok(
+        elapsedMs >= 20,
+        `expected graceful drain wait before SIGKILL, elapsed=${elapsedMs}ms`,
+      );
       assert.deepEqual(signals, [
         [-61616, 'SIGTERM'],
         [-61616, 'SIGKILL'],
@@ -393,9 +442,11 @@ describe('scripts/dev.mjs exported helpers', async () => {
 
     it('cleans up extraPosixGroupPids even when direct child already exited abnormally', async () => {
       const signals = [];
+      let probesBeforeSigkill = 0;
       let daemonAlive = true;
       const killProcess = (pid, sig) => {
         if (sig === 0) {
+          if (daemonAlive) probesBeforeSigkill += 1;
           if (!daemonAlive) throw makeEsrch();
           return;
         }
@@ -408,15 +459,62 @@ describe('scripts/dev.mjs exported helpers', async () => {
       await dev.terminateManagedChildren(new Set(), {
         platform: 'linux',
         extraPosixGroupPids: [71717],
-        gracefulTimeoutMs: 20,
+        gracefulTimeoutMs: 25,
         killTimeoutMs: 100,
         pollIntervalMs: 5,
         killProcess,
       });
 
+      assert.ok(
+        probesBeforeSigkill >= 2,
+        `expected multiple drain polls before SIGKILL, got ${probesBeforeSigkill}`,
+      );
       assert.deepEqual(signals, [
         [-71717, 'SIGTERM'],
         [-71717, 'SIGKILL'],
+      ]);
+    });
+
+    it('keeps Node event loop alive while draining POSIX process groups so SIGKILL and exit code run', () => {
+      const script = [
+        `import { terminateManagedChildren } from ${JSON.stringify(new URL('./dev.mjs', import.meta.url).href)};`,
+        'const signals = [];',
+        'let alive = true;',
+        'const killProcess = (pid, sig) => {',
+        '  if (sig === 0) {',
+        '    if (!alive) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });',
+        '    return;',
+        '  }',
+        '  signals.push([pid, sig]);',
+        '  if (sig === "SIGKILL") alive = false;',
+        '};',
+        'await terminateManagedChildren(new Set(), {',
+        '  platform: "linux",',
+        '  extraPosixGroupPids: [81818],',
+        '  gracefulTimeoutMs: 30,',
+        '  killTimeoutMs: 100,',
+        '  pollIntervalMs: 10,',
+        '  killProcess,',
+        '});',
+        'console.log(JSON.stringify(signals));',
+        'process.exit(130);',
+      ].join('\n');
+
+      const res = spawnSync(
+        process.execPath,
+        ['--input-type=module', '-e', script],
+        {
+          cwd: root,
+          encoding: 'utf8',
+          timeout: 10_000,
+          windowsHide: true,
+        },
+      );
+
+      assert.equal(res.status, 130, `stderr=${res.stderr}`);
+      assert.deepEqual(JSON.parse(res.stdout.trim()), [
+        [-81818, 'SIGTERM'],
+        [-81818, 'SIGKILL'],
       ]);
     });
 
