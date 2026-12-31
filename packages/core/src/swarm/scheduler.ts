@@ -111,6 +111,7 @@ interface ActiveMemberRun {
   doneSettled: boolean;
   doneUnconfirmedExit: boolean;
   unconfirmedSinceMs?: number;
+  orphaned?: boolean;
   reaping?: boolean;
   suppressImmediateFollowup?: boolean;
 }
@@ -224,6 +225,14 @@ function isUnconfirmedExitResult(res: WorkerRunResult): boolean {
     res.error.includes('UNCONFIRMED_PROCESS_EXIT') ||
     /did not confirm aborting/iu.test(res.error)
   );
+}
+
+/**
+ * Neutralizes `@token` sequences in interpolated error messages before posting a
+ * system board notice so `extractMentions` cannot wake unrelated members or `@all`.
+ */
+function sanitizeNoticeErrorText(raw: string): string {
+  return raw.replace(/@(?=[a-z0-9])/giu, '@\u200b');
 }
 
 function normalizeRateLimitBucketHint(rawHint: string): string {
@@ -403,29 +412,47 @@ export class SwarmScheduler {
 
   private clearUnconfirmedBlockedBy(memberId: string): void {
     if (this.store.isClosed()) return;
-    const current = this.store.getMemberInternal(memberId);
-    if (
-      current &&
-      current.blockedBy?.length === 1 &&
-      current.blockedBy[0] === 'unconfirmed-cancel'
-    ) {
-      const cleared = this.store.updateMember(memberId, { blockedBy: null });
-      if (cleared) {
-        this.emitMemberUpdated(cleared);
+    try {
+      const current = this.store.getMemberInternal(memberId);
+      if (
+        current &&
+        current.blockedBy?.length === 1 &&
+        current.blockedBy[0] === 'unconfirmed-cancel'
+      ) {
+        const cleared = this.store.updateMember(memberId, { blockedBy: null });
+        if (cleared) {
+          this.emitMemberUpdated(cleared);
+        }
       }
+    } catch (error) {
+      console.error(
+        `[SwarmScheduler] Failed to clear blockedBy for member "${memberId}":`,
+        error,
+      );
     }
   }
 
   private trackUnconfirmedRun(entry: ActiveMemberRun): void {
     if (entry.doneSettled && !entry.doneUnconfirmedExit) {
-      this.unconfirmedRuns.delete(entry.memberId);
+      if (this.unconfirmedRuns.get(entry.memberId) === entry) {
+        this.unconfirmedRuns.delete(entry.memberId);
+      }
+      if (this.orphanedRuns.get(entry.runId) === entry) {
+        this.orphanedRuns.delete(entry.runId);
+      }
       entry.lease?.release();
-      this.clearUnconfirmedBlockedBy(entry.memberId);
+      if (!entry.orphaned) {
+        this.clearUnconfirmedBlockedBy(entry.memberId);
+      }
       this.stopReaperIfIdle();
       return;
     }
     entry.unconfirmedSinceMs ??= this.now();
-    this.unconfirmedRuns.set(entry.memberId, entry);
+    if (entry.orphaned) {
+      this.orphanedRuns.set(entry.runId, entry);
+    } else {
+      this.unconfirmedRuns.set(entry.memberId, entry);
+    }
     this.ensureUnconfirmedReaperStarted();
   }
 
@@ -433,7 +460,12 @@ export class SwarmScheduler {
     if (this.shuttingDown || this.unconfirmedReaperTimer !== undefined) return;
     if (this.unconfirmedRuns.size === 0 && this.orphanedRuns.size === 0) return;
     this.unconfirmedReaperTimer = setInterval(() => {
-      void this.reapUnconfirmedRunsNow();
+      void this.reapUnconfirmedRunsNow().catch((error: unknown) => {
+        console.error(
+          '[SwarmScheduler] Unconfirmed reaper tick failed:',
+          error,
+        );
+      });
     }, this.unconfirmedReapIntervalMs);
     this.unconfirmedReaperTimer.unref?.();
   }
@@ -486,29 +518,37 @@ export class SwarmScheduler {
 
   private maybeRescheduleAfterReclaim(swarmId: string, memberId: string): void {
     if (this.shuttingDown || this.store.isClosed()) return;
-    const latestSwarm = this.store.getSwarm(swarmId);
-    const latestMember = this.store.getMemberInternal(memberId);
-    if (
-      latestSwarm?.status === 'active' &&
-      latestMember &&
-      latestMember.state !== 'killed' &&
-      !(
-        latestMember.state === 'stopped' && latestMember.stopReason === 'manual'
-      ) &&
-      !(
-        latestMember.state === 'stopped' &&
-        latestMember.stopReason === 'failure'
-      )
-    ) {
-      const hasEligiblePending = this.hooks.hasUnthrottledPendingDelivery
-        ? this.hooks.hasUnthrottledPendingDelivery(swarmId, memberId)
-        : (this.store.countPendingDeliveriesByMember(swarmId).get(memberId) ??
-            0) > 0;
-      if (hasEligiblePending) {
-        queueMicrotask(() => {
-          this.scheduleMember(swarmId, memberId);
-        });
+    try {
+      const latestSwarm = this.store.getSwarm(swarmId);
+      const latestMember = this.store.getMemberInternal(memberId);
+      if (
+        latestSwarm?.status === 'active' &&
+        latestMember &&
+        latestMember.state !== 'killed' &&
+        !(
+          latestMember.state === 'stopped' &&
+          latestMember.stopReason === 'manual'
+        ) &&
+        !(
+          latestMember.state === 'stopped' &&
+          latestMember.stopReason === 'failure'
+        )
+      ) {
+        const hasEligiblePending = this.hooks.hasUnthrottledPendingDelivery
+          ? this.hooks.hasUnthrottledPendingDelivery(swarmId, memberId)
+          : (this.store.countPendingDeliveriesByMember(swarmId).get(memberId) ??
+              0) > 0;
+        if (hasEligiblePending) {
+          queueMicrotask(() => {
+            this.scheduleMember(swarmId, memberId);
+          });
+        }
       }
+    } catch (error) {
+      console.error(
+        `[SwarmScheduler] Failed to reschedule member "${memberId}" after reclaim:`,
+        error,
+      );
     }
   }
 
@@ -518,23 +558,37 @@ export class SwarmScheduler {
   ): void {
     void handle.done.then(
       (res) => {
-        entry.doneSettled = true;
-        entry.doneUnconfirmedExit = isUnconfirmedExitResult(res);
-        if (!entry.doneUnconfirmedExit) {
+        try {
+          entry.doneSettled = true;
+          entry.doneUnconfirmedExit = isUnconfirmedExitResult(res);
+          if (!entry.doneUnconfirmedExit) {
+            if (this.unconfirmedRuns.get(entry.memberId) === entry) {
+              this.reclaimUnconfirmedEntry(entry, false);
+            } else if (this.orphanedRuns.get(entry.runId) === entry) {
+              this.reclaimUnconfirmedEntry(entry, true);
+            }
+          }
+        } catch (error) {
+          console.error(
+            `[SwarmScheduler] handle.done observer failed for run "${entry.runId}":`,
+            error,
+          );
+        }
+      },
+      () => {
+        try {
+          entry.doneSettled = true;
+          entry.doneUnconfirmedExit = false;
           if (this.unconfirmedRuns.get(entry.memberId) === entry) {
             this.reclaimUnconfirmedEntry(entry, false);
           } else if (this.orphanedRuns.get(entry.runId) === entry) {
             this.reclaimUnconfirmedEntry(entry, true);
           }
-        }
-      },
-      () => {
-        entry.doneSettled = true;
-        entry.doneUnconfirmedExit = false;
-        if (this.unconfirmedRuns.get(entry.memberId) === entry) {
-          this.reclaimUnconfirmedEntry(entry, false);
-        } else if (this.orphanedRuns.get(entry.runId) === entry) {
-          this.reclaimUnconfirmedEntry(entry, true);
+        } catch (error) {
+          console.error(
+            `[SwarmScheduler] handle.done rejection observer failed for run "${entry.runId}":`,
+            error,
+          );
         }
       },
     );
@@ -566,54 +620,61 @@ export class SwarmScheduler {
     for (const { entry, isOrphan } of candidates) {
       if (entry.reaping) continue;
 
-      if (entry.doneSettled && !entry.doneUnconfirmedExit) {
-        this.reclaimUnconfirmedEntry(entry, isOrphan);
-        continue;
-      }
-
-      const pid = this.getTrackedPidForRun(entry);
-      if (pid !== undefined && !this.checkPidAlive(pid)) {
-        this.reclaimUnconfirmedEntry(entry, isOrphan);
-        continue;
-      }
-
-      const sinceMs = entry.unconfirmedSinceMs ?? nowMs;
-      if (nowMs - sinceMs >= this.unconfirmedMaxAgeMs) {
-        entry.reaping = true;
-        try {
-          let termConfirmed = false;
-          if (entry.handle?.terminateTree) {
-            const res = await entry.handle
-              .terminateTree('unconfirmed_cancel_timeout')
-              .catch(() => ({ confirmed: false }));
-            termConfirmed = res.confirmed;
-          } else if (
-            this.workerService.processManager.hasActiveRun(entry.runId)
-          ) {
-            const res = await this.workerService.processManager
-              .forceTerminateRun(entry.runId, 'unconfirmed_cancel_timeout')
-              .catch(() => ({ confirmed: false }));
-            termConfirmed = res.confirmed;
-          } else if (entry.handle) {
-            const res = await entry.handle
-              .cancel('unconfirmed_cancel_timeout')
-              .catch(() => ({ confirmed: false }));
-            termConfirmed = res.confirmed;
-          }
-          if (!termConfirmed) {
-            const warnMsg = `Force-reclaimed unconfirmed cancelled run "${entry.runId}" for member "${entry.memberId}" after ${Math.round((nowMs - sinceMs) / 1000)}s without confirmed exit.`;
-            console.warn(`[SwarmScheduler] ${warnMsg}`);
-            this.emitSchedulerError({
-              swarmId: entry.swarmId,
-              memberId: entry.memberId,
-              runId: entry.runId,
-              error: warnMsg,
-            });
-          }
+      try {
+        if (entry.doneSettled && !entry.doneUnconfirmedExit) {
           this.reclaimUnconfirmedEntry(entry, isOrphan);
-        } finally {
-          entry.reaping = false;
+          continue;
         }
+
+        const pid = this.getTrackedPidForRun(entry);
+        if (pid !== undefined && !this.checkPidAlive(pid)) {
+          this.reclaimUnconfirmedEntry(entry, isOrphan);
+          continue;
+        }
+
+        const sinceMs = entry.unconfirmedSinceMs ?? nowMs;
+        if (nowMs - sinceMs >= this.unconfirmedMaxAgeMs) {
+          entry.reaping = true;
+          try {
+            let termConfirmed = false;
+            if (entry.handle?.terminateTree) {
+              const res = await entry.handle
+                .terminateTree('unconfirmed_cancel_timeout')
+                .catch(() => ({ confirmed: false }));
+              termConfirmed = res.confirmed;
+            } else if (
+              this.workerService.processManager.hasActiveRun(entry.runId)
+            ) {
+              const res = await this.workerService.processManager
+                .forceTerminateRun(entry.runId, 'unconfirmed_cancel_timeout')
+                .catch(() => ({ confirmed: false }));
+              termConfirmed = res.confirmed;
+            } else if (entry.handle) {
+              const res = await entry.handle
+                .cancel('unconfirmed_cancel_timeout')
+                .catch(() => ({ confirmed: false }));
+              termConfirmed = res.confirmed;
+            }
+            if (!termConfirmed) {
+              const warnMsg = `Force-reclaimed unconfirmed cancelled run "${entry.runId}" for member "${entry.memberId}" after ${Math.round((nowMs - sinceMs) / 1000)}s without confirmed exit.`;
+              console.warn(`[SwarmScheduler] ${warnMsg}`);
+              this.emitSchedulerError({
+                swarmId: entry.swarmId,
+                memberId: entry.memberId,
+                runId: entry.runId,
+                error: warnMsg,
+              });
+            }
+            this.reclaimUnconfirmedEntry(entry, isOrphan);
+          } finally {
+            entry.reaping = false;
+          }
+        }
+      } catch (error) {
+        console.error(
+          `[SwarmScheduler] Failed while reaping unconfirmed run "${entry.runId}":`,
+          error,
+        );
       }
     }
     this.stopReaperIfIdle();
@@ -637,6 +698,7 @@ export class SwarmScheduler {
       if (this.activeRuns.get(memberId) === entry) {
         this.activeRuns.delete(memberId);
       }
+      entry.orphaned = true;
       const pid = this.getTrackedPidForRun(entry);
       const deadOrSettled =
         (entry.doneSettled && !entry.doneUnconfirmedExit) ||
@@ -1031,9 +1093,12 @@ export class SwarmScheduler {
         setupError,
       );
       if (!this.store.isClosed()) {
+        let deliveriesReverted = entry.claimedDeliveryIds.length === 0;
+        let memberReset = false;
         if (entry.claimedDeliveryIds.length > 0) {
           try {
             this.store.revertDeliveriesToPending(entry.claimedDeliveryIds);
+            deliveriesReverted = true;
           } catch (revertError) {
             console.error(
               `[SwarmScheduler] Failed to revert deliveries for "${member.id}":`,
@@ -1052,6 +1117,7 @@ export class SwarmScheduler {
             blockedBy: null,
             lastError: message,
           });
+          memberReset = Boolean(reverted);
           if (reverted) {
             this.emitMemberUpdated(reverted);
           }
@@ -1062,13 +1128,20 @@ export class SwarmScheduler {
           );
         }
         try {
+          const safeMessage = sanitizeNoticeErrorText(message);
+          const recoverySummary =
+            deliveriesReverted && memberReset
+              ? 'Deliveries were returned to pending for retry.'
+              : `Automatic recovery was incomplete (deliveriesReverted=${deliveriesReverted}, memberReset=${memberReset}); restart or manual retry may be required.`;
           this.hooks.onPostSystemNotice?.({
             swarmId: initialSwarm.id,
-            body: `Scheduler failed before starting turn for member "${member.name}": ${message}. Deliveries were returned to pending for retry.`,
+            body: `Scheduler failed before starting turn for member "${member.name}": ${safeMessage}. ${recoverySummary}`,
             metadata: {
               kind: 'scheduler_setup_error',
               memberId: member.id,
               runId: entry.runId,
+              deliveriesReverted,
+              memberReset,
             },
           });
         } catch {
@@ -1134,9 +1207,16 @@ export class SwarmScheduler {
         (entry.doneSettled && !entry.doneUnconfirmedExit)
       ) {
         entry.cancelConfirmed = true;
-        this.unconfirmedRuns.delete(member.id);
+        if (this.unconfirmedRuns.get(member.id) === entry) {
+          this.unconfirmedRuns.delete(member.id);
+        }
+        if (this.orphanedRuns.get(entry.runId) === entry) {
+          this.orphanedRuns.delete(entry.runId);
+        }
         lease.release();
-        this.clearUnconfirmedBlockedBy(member.id);
+        if (!entry.orphaned) {
+          this.clearUnconfirmedBlockedBy(member.id);
+        }
         this.stopReaperIfIdle();
       } else {
         // Strict release-after-confirmed-exit: keep in `unconfirmedRuns` and retain SlotLease
@@ -1170,10 +1250,16 @@ export class SwarmScheduler {
     // Once `handle.done` has settled (unless the driver explicitly reported UNCONFIRMED_PROCESS_EXIT),
     // treat the process/turn as exited and release the SlotLease cleanly.
     if (!hasUnconfirmedProcessExit || entry.cancelConfirmed) {
-      this.unconfirmedRuns.delete(member.id);
-      this.orphanedRuns.delete(entry.runId);
+      if (this.unconfirmedRuns.get(member.id) === entry) {
+        this.unconfirmedRuns.delete(member.id);
+      }
+      if (this.orphanedRuns.get(entry.runId) === entry) {
+        this.orphanedRuns.delete(entry.runId);
+      }
       lease.release();
-      this.clearUnconfirmedBlockedBy(member.id);
+      if (!entry.orphaned) {
+        this.clearUnconfirmedBlockedBy(member.id);
+      }
       this.stopReaperIfIdle();
     } else {
       this.trackUnconfirmedRun(entry);
@@ -1448,14 +1534,18 @@ export class SwarmScheduler {
     if (active.cancelQueuedWaiter) {
       active.cancelQueuedWaiter();
       await active.donePromise.catch(() => undefined);
-      this.unconfirmedRuns.delete(memberId);
+      if (this.unconfirmedRuns.get(memberId) === active) {
+        this.unconfirmedRuns.delete(memberId);
+      }
       return { confirmed: true };
     }
 
     if (active.handle) {
       if (active.doneSettled && !active.doneUnconfirmedExit) {
         active.cancelConfirmed = true;
-        this.unconfirmedRuns.delete(memberId);
+        if (this.unconfirmedRuns.get(memberId) === active) {
+          this.unconfirmedRuns.delete(memberId);
+        }
         active.lease?.release();
         this.clearUnconfirmedBlockedBy(memberId);
         this.stopReaperIfIdle();
@@ -1471,7 +1561,9 @@ export class SwarmScheduler {
         (active.doneSettled && !active.doneUnconfirmedExit)
       ) {
         active.cancelConfirmed = true;
-        this.unconfirmedRuns.delete(memberId);
+        if (this.unconfirmedRuns.get(memberId) === active) {
+          this.unconfirmedRuns.delete(memberId);
+        }
         active.lease?.release();
         this.clearUnconfirmedBlockedBy(memberId);
         this.stopReaperIfIdle();
@@ -1494,7 +1586,9 @@ export class SwarmScheduler {
     if (!confirmed) {
       this.trackUnconfirmedRun(active);
     } else {
-      this.unconfirmedRuns.delete(memberId);
+      if (this.unconfirmedRuns.get(memberId) === active) {
+        this.unconfirmedRuns.delete(memberId);
+      }
       active.lease?.release();
       this.clearUnconfirmedBlockedBy(memberId);
       this.stopReaperIfIdle();
@@ -1566,9 +1660,16 @@ export class SwarmScheduler {
                 (active.doneSettled && !active.doneUnconfirmedExit)
               ) {
                 active.cancelConfirmed = true;
-                this.unconfirmedRuns.delete(active.memberId);
-                this.orphanedRuns.delete(active.runId);
+                if (this.unconfirmedRuns.get(active.memberId) === active) {
+                  this.unconfirmedRuns.delete(active.memberId);
+                }
+                if (this.orphanedRuns.get(active.runId) === active) {
+                  this.orphanedRuns.delete(active.runId);
+                }
                 lease?.release();
+                if (!active.orphaned) {
+                  this.clearUnconfirmedBlockedBy(active.memberId);
+                }
               }
             })
             .catch(() => undefined),

@@ -459,6 +459,7 @@ export function validateWorkerConcurrencyConfig(
     );
   }
   const defaults = base ?? createDefaultWorkerConcurrencyConfig();
+  const mergeRecordWithBase = base !== undefined;
 
   const globalMaxConcurrent =
     raw.globalMaxConcurrent !== undefined
@@ -468,37 +469,52 @@ export function validateWorkerConcurrencyConfig(
         )
       : defaults.globalMaxConcurrent;
 
-  const backendLimits = mergeValidatedLimitRecord(
-    raw.backendLimits,
-    defaults.backendLimits,
-    'concurrency.backendLimits',
-  );
+  const backendLimits =
+    raw.backendLimits !== undefined
+      ? mergeValidatedLimitRecord(
+          raw.backendLimits,
+          mergeRecordWithBase ? defaults.backendLimits : {},
+          'concurrency.backendLimits',
+        )
+      : { ...defaults.backendLimits };
 
-  const adapterLimits = mergeValidatedLimitRecord(
-    raw.adapterLimits,
-    defaults.adapterLimits,
-    'concurrency.adapterLimits',
-  );
+  const adapterLimits =
+    raw.adapterLimits !== undefined
+      ? mergeValidatedLimitRecord(
+          raw.adapterLimits,
+          mergeRecordWithBase ? defaults.adapterLimits : {},
+          'concurrency.adapterLimits',
+        )
+      : { ...defaults.adapterLimits };
 
-  const providerAuthLimits = mergeValidatedLimitRecord(
-    raw.providerAuthLimits,
-    defaults.providerAuthLimits,
-    'concurrency.providerAuthLimits',
-    normalizeProviderAuthLimitKey,
-  );
+  const providerAuthLimits =
+    raw.providerAuthLimits !== undefined
+      ? mergeValidatedLimitRecord(
+          raw.providerAuthLimits,
+          mergeRecordWithBase ? defaults.providerAuthLimits : {},
+          'concurrency.providerAuthLimits',
+          normalizeProviderAuthLimitKey,
+        )
+      : { ...defaults.providerAuthLimits };
 
-  const modelLimits = mergeValidatedLimitRecord(
-    raw.modelLimits,
-    defaults.modelLimits,
-    'concurrency.modelLimits',
-    normalizeModelLimitKey,
-  );
+  const modelLimits =
+    raw.modelLimits !== undefined
+      ? mergeValidatedLimitRecord(
+          raw.modelLimits,
+          mergeRecordWithBase ? defaults.modelLimits : {},
+          'concurrency.modelLimits',
+          normalizeModelLimitKey,
+        )
+      : { ...defaults.modelLimits };
 
-  const profileLimits = mergeValidatedLimitRecord(
-    raw.profileLimits,
-    defaults.profileLimits,
-    'concurrency.profileLimits',
-  );
+  const profileLimits =
+    raw.profileLimits !== undefined
+      ? mergeValidatedLimitRecord(
+          raw.profileLimits,
+          mergeRecordWithBase ? defaults.profileLimits : {},
+          'concurrency.profileLimits',
+        )
+      : { ...defaults.profileLimits };
 
   const externalPoolMaxProcesses =
     raw.externalPoolMaxProcesses !== undefined

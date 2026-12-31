@@ -1084,6 +1084,9 @@ export class WindowsSafeProcessManager {
   ): Promise<{ readonly confirmed: boolean }> {
     const handle = this.activeHandles.get(runId);
     if (handle) {
+      if (handle.ownership === 'pooled-daemon') {
+        return { confirmed: !this.checkPidAlive(handle.pid) };
+      }
       const res = await handle.terminateTree(reason);
       if (res.confirmed) {
         this.activeHandles.delete(runId);

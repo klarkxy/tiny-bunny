@@ -1542,7 +1542,6 @@ async function testShutdownVsStopKillAndWorktreeRetention(
   const stopKillDir = path.join(rootDir, 'suite7-stop-kill');
   const { workerService: wsB } = createTestWorkerService(stopKillDir);
 
-  const allowCancelConfirm = false;
   let unconfirmedDoneResolve: ((res: WorkerRunResult) => void) | undefined;
   let dirtyWorktreeStarted!: () => void;
   const dirtyStartedPromise = new Promise<void>((r) => {
@@ -1566,13 +1565,7 @@ async function testShutdownVsStopKillAndWorktreeRetention(
       return { runId: req.runId, status: 'completed', text: 'coord idle' };
     },
     {
-      onCancel: async () => {
-        if (!allowCancelConfirm) {
-          return { confirmed: false };
-        }
-        unconfirmedDoneResolve?.({ runId: 'done', status: 'aborted' });
-        return { confirmed: true };
-      },
+      onCancel: async () => ({ confirmed: false }),
     },
   );
 
@@ -1654,7 +1647,6 @@ async function testShutdownVsStopKillAndWorktreeRetention(
       true,
       'Once handle.done settles cleanly, SlotLease must release and unconfirmedRuns must clear',
     );
-    assert.equal(allowCancelConfirm, false);
 
     // deleteSwarm without force MUST retain dirty worktree on disk!
     const delRes = await swarmB.deleteSwarm(teamB.swarm.id, { force: false });
@@ -3817,7 +3809,9 @@ async function testWpBSchedulerAndLeaseRegressions(
       swarm2.store.updateMember = ((memberId, patch) => {
         if (!threwOnce && patch.state === 'working') {
           threwOnce = true;
-          throw new Error('Injected transient DB error before startTurn');
+          throw new Error(
+            'Injected transient DB error for @setup-fail-worker and @all before startTurn',
+          );
         }
         return origUpdateMember(memberId, patch);
       }) as typeof swarm2.store.updateMember;
@@ -4221,10 +4215,12 @@ async function testWpBSchedulerAndLeaseRegressions(
       await ws5b.close();
     }
 
-    // 5c. deleteSwarm clears unconfirmedRuns entries immediately while reaper still reclaims orphan
+    // 5c. deleteSwarm clears unconfirmedRuns entries immediately, never re-adds them on late
+    //     UNCONFIRMED_PROCESS_EXIT, and reaper still reclaims the detached orphan
     const dir5c = path.join(rootDir, 'suite13-delete-swarm-unconfirmed');
     const { workerService: ws5c } = createTestWorkerService(dir5c);
     let orphanTerminated = false;
+    let resolveOrphanUnconf!: (res: WorkerRunResult) => void;
     let started5c!: () => void;
     const started5cP = new Promise<void>((r) => {
       started5c = r;
@@ -4239,8 +4235,8 @@ async function testWpBSchedulerAndLeaseRegressions(
           return {
             runId: req.runId,
             pid: 999903,
-            done: new Promise<WorkerRunResult>(() => {
-              // Never settles
+            done: new Promise<WorkerRunResult>((resolve) => {
+              resolveOrphanUnconf = resolve;
             }),
             cancel: async () => ({ confirmed: false }),
             terminateTree: async () => {
@@ -4296,6 +4292,19 @@ async function testWpBSchedulerAndLeaseRegressions(
         swarm5c.scheduler.hasUnconfirmedRun(dev.id),
         false,
         'deleteSwarm must clear unconfirmedRuns for deleted swarm members',
+      );
+      // Even if the orphaned run settles later with UNCONFIRMED_PROCESS_EXIT, it must NOT
+      // re-enter `unconfirmedRuns` for the deleted swarm!
+      resolveOrphanUnconf({
+        runId: 'orphan',
+        status: 'failed',
+        error: 'UNCONFIRMED_PROCESS_EXIT: still alive',
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(
+        swarm5c.scheduler.hasUnconfirmedRun(dev.id),
+        false,
+        'Orphaned run from deleted swarm must never re-enter unconfirmedRuns',
       );
       const orphanReaped = await waitForCondition(
         () =>

@@ -4425,6 +4425,83 @@ async function testWpBSchedulerAndLeaseCorrectness(
       base.adapterLimits['acp:gemini'],
       'Deleting one key with null must preserve sibling keys',
     );
+
+    // End-to-end check through CoreServer + SettingsStore + WorkerService (`PUT /v1/workers/concurrency`):
+    // Deleting a factory-default key with explicit `null` MUST survive SettingsStore.updateWorkerSettings
+    // validation and disk persistence (must NOT be silently resurrected by factory defaults!).
+    const concHttpDir = path.join(dataDir, 'wpb-conc-http-e2e');
+    const concServer = await startCoreServer({
+      dataDir: concHttpDir,
+      port: 0,
+      runtimeMode: 'offline',
+      writeIpcFile: false,
+    });
+    try {
+      const patchRes = await rawHttpRequest({
+        port: concServer.port,
+        method: 'PUT',
+        path: '/v1/workers/concurrency',
+        headers: authHeaders(concServer.ownerToken, concServer.port),
+        body: JSON.stringify({
+          adapterLimits: { 'acp:claude': 3 },
+        }),
+      });
+      assert.equal(patchRes.status, 200);
+      const afterPatch = patchRes.json<WorkerConcurrencyConfig>();
+      assert.equal(afterPatch.adapterLimits['acp:claude'], 3);
+      assert.equal(
+        afterPatch.adapterLimits['acp:gemini'],
+        base.adapterLimits['acp:gemini'],
+        'PUT /v1/workers/concurrency partial adapterLimits must preserve omitted default keys',
+      );
+
+      const delKeyRes = await rawHttpRequest({
+        port: concServer.port,
+        method: 'PUT',
+        path: '/v1/workers/concurrency',
+        headers: authHeaders(concServer.ownerToken, concServer.port),
+        body: JSON.stringify({
+          adapterLimits: { 'acp:gemini': null },
+          providerAuthLimits: { '*:cloud-iam': null },
+        }),
+      });
+      assert.equal(delKeyRes.status, 200);
+      const afterDel = delKeyRes.json<WorkerConcurrencyConfig>();
+      assert.equal(
+        Object.hasOwn(afterDel.adapterLimits, 'acp:gemini'),
+        false,
+        'Explicit null delete of factory-default adapterLimits key must persist through SettingsStore',
+      );
+      assert.equal(
+        Object.hasOwn(afterDel.providerAuthLimits, '*:cloud-iam'),
+        false,
+        'Explicit null delete of factory-default providerAuthLimits key must persist through SettingsStore',
+      );
+      assert.equal(afterDel.adapterLimits['acp:claude'], 3);
+      assert.equal(
+        afterDel.providerAuthLimits['*:local-cli-session'],
+        base.providerAuthLimits['*:local-cli-session'],
+      );
+
+      const getAfterDel = await rawHttpRequest({
+        port: concServer.port,
+        method: 'GET',
+        path: '/v1/workers/concurrency',
+        headers: authHeaders(concServer.ownerToken, concServer.port),
+      });
+      assert.equal(getAfterDel.status, 200);
+      const persistedConc = getAfterDel.json<WorkerConcurrencyConfig>();
+      assert.equal(
+        Object.hasOwn(persistedConc.adapterLimits, 'acp:gemini'),
+        false,
+      );
+      assert.equal(
+        Object.hasOwn(persistedConc.providerAuthLimits, '*:cloud-iam'),
+        false,
+      );
+    } finally {
+      await concServer.close();
+    }
   }
 
   // 4. 429 retryAfterMs cap increased to 10 minutes (600_000ms), cooldown timer re-arms when
