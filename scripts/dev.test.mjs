@@ -475,46 +475,86 @@ describe('scripts/dev.mjs exported helpers', async () => {
       ]);
     });
 
-    it('keeps Node event loop alive while draining POSIX process groups so SIGKILL and exit code run', () => {
-      const script = [
-        `import { terminateManagedChildren } from ${JSON.stringify(new URL('./dev.mjs', import.meta.url).href)};`,
-        'const signals = [];',
-        'let alive = true;',
-        'const killProcess = (pid, sig) => {',
-        '  if (sig === 0) {',
-        '    if (!alive) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });',
-        '    return;',
-        '  }',
-        '  signals.push([pid, sig]);',
-        '  if (sig === "SIGKILL") alive = false;',
-        '};',
-        'await terminateManagedChildren(new Set(), {',
-        '  platform: "linux",',
-        '  extraPosixGroupPids: [81818],',
-        '  gracefulTimeoutMs: 30,',
-        '  killTimeoutMs: 100,',
-        '  pollIntervalMs: 10,',
-        '  killProcess,',
-        '});',
-        'console.log(JSON.stringify(signals));',
-        'process.exit(130);',
-      ].join('\n');
-
-      const res = spawnSync(
-        process.execPath,
-        ['--input-type=module', '-e', script],
-        {
+    it('keeps Node event loop alive while awaiting child exit and draining POSIX process groups so SIGKILL and exit code run', () => {
+      const devModuleUrl = new URL('./dev.mjs', import.meta.url).href;
+      const runSubprocess = (script) =>
+        spawnSync(process.execPath, ['--input-type=module', '-e', script], {
           cwd: root,
           encoding: 'utf8',
           timeout: 10_000,
           windowsHide: true,
-        },
-      );
+        });
 
-      assert.equal(res.status, 130, `stderr=${res.stderr}`);
-      assert.deepEqual(JSON.parse(res.stdout.trim()), [
+      // 1. Covers waitForPosixGroupsToDrain timer when direct children have already exited.
+      const drainRes = runSubprocess(
+        [
+          `import { terminateManagedChildren } from ${JSON.stringify(devModuleUrl)};`,
+          'const signals = [];',
+          'let alive = true;',
+          'const killProcess = (pid, sig) => {',
+          '  if (sig === 0) {',
+          '    if (!alive) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });',
+          '    return;',
+          '  }',
+          '  signals.push([pid, sig]);',
+          '  if (sig === "SIGKILL") alive = false;',
+          '};',
+          'await terminateManagedChildren(new Set(), {',
+          '  platform: "linux",',
+          '  extraPosixGroupPids: [81818],',
+          '  gracefulTimeoutMs: 30,',
+          '  killTimeoutMs: 100,',
+          '  pollIntervalMs: 10,',
+          '  killProcess,',
+          '});',
+          'console.log(JSON.stringify(signals));',
+          'process.exit(130);',
+        ].join('\n'),
+      );
+      assert.equal(drainRes.status, 130, `stderr=${drainRes.stderr}`);
+      assert.deepEqual(JSON.parse(drainRes.stdout.trim()), [
         [-81818, 'SIGTERM'],
         [-81818, 'SIGKILL'],
+      ]);
+
+      // 2. Covers waitForChildrenExit timer when a tracked child hangs past gracefulTimeoutMs.
+      const childWaitRes = runSubprocess(
+        [
+          'import { EventEmitter } from "node:events";',
+          `import { terminateManagedChildren } from ${JSON.stringify(devModuleUrl)};`,
+          'const child = new EventEmitter();',
+          'child.pid = 82828;',
+          'child.exitCode = null;',
+          'child.signalCode = null;',
+          'const signals = [];',
+          'let alive = true;',
+          'const killProcess = (pid, sig) => {',
+          '  if (sig === 0) {',
+          '    if (!alive) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });',
+          '    return;',
+          '  }',
+          '  signals.push([pid, sig]);',
+          '  if (sig === "SIGKILL") {',
+          '    alive = false;',
+          '    child.signalCode = "SIGKILL";',
+          '    queueMicrotask(() => child.emit("exit", null, "SIGKILL"));',
+          '  }',
+          '};',
+          'await terminateManagedChildren(new Set([child]), {',
+          '  platform: "linux",',
+          '  gracefulTimeoutMs: 30,',
+          '  killTimeoutMs: 100,',
+          '  pollIntervalMs: 10,',
+          '  killProcess,',
+          '});',
+          'console.log(JSON.stringify(signals));',
+          'process.exit(143);',
+        ].join('\n'),
+      );
+      assert.equal(childWaitRes.status, 143, `stderr=${childWaitRes.stderr}`);
+      assert.deepEqual(JSON.parse(childWaitRes.stdout.trim()), [
+        [-82828, 'SIGTERM'],
+        [-82828, 'SIGKILL'],
       ]);
     });
 
