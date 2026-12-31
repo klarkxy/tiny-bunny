@@ -879,8 +879,10 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
     normalizedWorkspace: string,
   ): void {
     if (!tid) return;
-    if (
-      !this.threadWorkspaceBindings.has(tid) &&
+    if (this.threadWorkspaceBindings.has(tid)) {
+      // Refresh LRU insertion order so active threads are not evicted ahead of idle ones.
+      this.threadWorkspaceBindings.delete(tid);
+    } else if (
       this.threadWorkspaceBindings.size >= MAX_TRACKED_THREAD_WORKSPACE_BINDINGS
     ) {
       const oldestKey = this.threadWorkspaceBindings.keys().next().value;
@@ -1326,7 +1328,11 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
               ? (params.error as Record<string, unknown>)
               : params;
           const msgText = String(errObj.message ?? 'Codex error');
-          const rl = detectRateLimitInfo(msgText);
+          const rl = detectRateLimitInfo(msgText, {
+            workspaceDir: workspaceAbs,
+            dataDir: this.dataDir,
+            extraSecrets: this.extraSecrets?.(),
+          });
           if (rl.rateLimited) {
             safeEmitStream(hooks, {
               type: 'rate_limited',
@@ -1359,7 +1365,12 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
                 : typeof tObj.error === 'string'
                   ? tObj.error
                   : 'Codex turn failed';
-            const rl = detectRateLimitInfo(rawErr);
+            const redactOpts = {
+              workspaceDir: workspaceAbs,
+              dataDir: this.dataDir,
+              extraSecrets: this.extraSecrets?.(),
+            };
+            const rl = detectRateLimitInfo(rawErr, redactOpts);
             if (rl.rateLimited) {
               safeEmitStream(hooks, {
                 type: 'rate_limited',
@@ -1370,11 +1381,6 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
                 ...(rl.message ? { message: rl.message } : {}),
               });
             }
-            const redactOpts = {
-              workspaceDir: workspaceAbs,
-              dataDir: this.dataDir,
-              extraSecrets: this.extraSecrets?.(),
-            };
             resolveTurnSettled({
               status: 'failed',
               error:
@@ -1659,13 +1665,15 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
                   ? resumed.cwd.trim()
                   : undefined;
             if (
-              reportedCwd &&
-              normalizeWorkspaceForCompare(reportedCwd) !== normalizedWorkspace
+              (!reportedCwd && !boundWorkspace) ||
+              (reportedCwd &&
+                normalizeWorkspaceForCompare(reportedCwd) !==
+                  normalizedWorkspace)
             ) {
               throw new HttpError(
                 409,
                 'THREAD_WORKSPACE_MISMATCH',
-                `Refusing to resume Codex thread "${threadId}": thread workspace does not match requested workspace.`,
+                `Refusing to resume Codex thread "${threadId}": thread workspace could not be verified against requested workspace.`,
               );
             }
             this.rememberThreadWorkspaceBinding(threadId, normalizedWorkspace);

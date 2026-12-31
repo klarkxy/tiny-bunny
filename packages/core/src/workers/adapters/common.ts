@@ -1350,15 +1350,19 @@ export function redactWorkerText(
 
   const isWin = process.platform === 'win32';
   for (const { variant, token } of pathReplacements) {
-    if (isWin) {
-      if (clean.toLowerCase().includes(variant.toLowerCase())) {
-        clean = clean.replace(
-          new RegExp(escapeRegExpLiteral(variant), 'giu'),
-          token,
-        );
-      }
-    } else if (clean.includes(variant)) {
-      clean = clean.split(variant).join(token);
+    const escaped = escapeRegExpLiteral(variant);
+    // Require path-segment boundaries so `/home/dev` does NOT corrupt `/home/development/app.ts`
+    // and `C:\Users\Bob` does NOT corrupt `C:\Users\Bobbie\file.txt`.
+    const pattern = new RegExp(
+      `(?<![A-Za-z0-9_])${escaped}(?=$|[\\\\/\\s'"\`.,:;()\\[\\]{}<>?#])`,
+      isWin ? 'giu' : 'gu',
+    );
+    if (
+      isWin
+        ? clean.toLowerCase().includes(variant.toLowerCase())
+        : clean.includes(variant)
+    ) {
+      clean = clean.replace(pattern, token);
     }
   }
   for (const [pattern, replacement] of EXTRA_DIFF_SECRET_PATTERNS) {

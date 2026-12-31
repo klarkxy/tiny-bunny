@@ -34,6 +34,7 @@ import {
 } from '../adapters/common.js';
 import {
   computeRequiredConcurrencyBuckets,
+  normalizeWorkspaceLockKey,
   parseBucketDimension,
   type WorkerConcurrencyScheduler,
 } from '../concurrency-scheduler.js';
@@ -203,6 +204,7 @@ interface PorcelainEntry {
   readonly rawPath: string;
   readonly kind: 'added' | 'modified' | 'deleted' | 'renamed';
   readonly untracked: boolean;
+  readonly ignored?: boolean;
 }
 
 function parsePorcelainZ(output: string): PorcelainEntry[] {
@@ -216,6 +218,15 @@ function parsePorcelainZ(output: string): PorcelainEntry[] {
     const filePath = token.slice(3);
     if (!filePath) continue;
 
+    if (x === '!' && y === '!') {
+      entries.push({
+        rawPath: filePath,
+        kind: 'added',
+        untracked: true,
+        ignored: true,
+      });
+      continue;
+    }
     if (x === '?' && y === '?') {
       entries.push({ rawPath: filePath, kind: 'added', untracked: true });
       continue;
@@ -426,7 +437,9 @@ export function synthesizeFallbackWorktreeDiff(
 }
 
 const MAX_READONLY_SNAPSHOT_HASH_BYTES = 512 * 1024;
-const MAX_READONLY_NONGIT_WALK_ENTRIES = 500;
+const MAX_READONLY_HASH_ENTRIES = 500;
+const MAX_READONLY_NONGIT_WALK_ENTRIES = 5_000;
+const MAX_READONLY_IGNORED_WALK_ENTRIES = 1_000;
 
 interface ReadOnlyWorkspaceSnapshot {
   readonly isGit: boolean;
@@ -434,7 +447,10 @@ interface ReadOnlyWorkspaceSnapshot {
   readonly complete: boolean;
 }
 
-function fingerprintFileForReadOnlyCheck(absPath: string): string {
+function fingerprintFileForReadOnlyCheck(
+  absPath: string,
+  allowContentHash = true,
+): string {
   try {
     const st = lstatSync(absPath);
     if (st.isSymbolicLink()) {
@@ -447,10 +463,10 @@ function fingerprintFileForReadOnlyCheck(absPath: string): string {
       return `symlink:${target}`;
     }
     if (st.isDirectory()) {
-      return 'dir';
+      return `dir:${Math.trunc(st.mtimeMs)}`;
     }
     if (st.isFile()) {
-      if (st.size <= MAX_READONLY_SNAPSHOT_HASH_BYTES) {
+      if (allowContentHash && st.size <= MAX_READONLY_SNAPSHOT_HASH_BYTES) {
         const hash = createHash('sha256')
           .update(readFileSync(absPath))
           .digest('hex')
@@ -465,6 +481,45 @@ function fingerprintFileForReadOnlyCheck(absPath: string): string {
   }
 }
 
+function walkDirectoryFingerprints(
+  rootAbs: string,
+  relPrefix: string,
+  fingerprints: Map<string, string>,
+  maxEntries: number,
+  counter: { count: number; exceeded: boolean },
+): void {
+  if (counter.exceeded) return;
+  let items: Dirent[];
+  try {
+    items = readdirSync(rootAbs, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  items.sort((a, b) => a.name.localeCompare(b.name, 'en'));
+  for (const dirent of items) {
+    if (dirent.name === '.git' || dirent.name === 'node_modules') continue;
+    counter.count += 1;
+    if (counter.count > maxEntries) {
+      counter.exceeded = true;
+      return;
+    }
+    const rel = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+    const abs = path.join(rootAbs, dirent.name);
+    if (dirent.isDirectory()) {
+      fingerprints.set(rel, fingerprintFileForReadOnlyCheck(abs, false));
+      walkDirectoryFingerprints(abs, rel, fingerprints, maxEntries, counter);
+    } else {
+      fingerprints.set(
+        rel,
+        fingerprintFileForReadOnlyCheck(
+          abs,
+          counter.count <= MAX_READONLY_HASH_ENTRIES,
+        ),
+      );
+    }
+  }
+}
+
 function captureReadOnlyWorkspaceSnapshot(
   workspaceAbs: string,
 ): ReadOnlyWorkspaceSnapshot {
@@ -475,65 +530,72 @@ function captureReadOnlyWorkspaceSnapshot(
     const headRes = runGitSafe(workspaceAbs, ['rev-parse', '--verify', 'HEAD']);
     fingerprints.set('\0HEAD', headRes.ok ? headRes.stdout.trim() : 'no-head');
 
+    // Include `--ignored=traditional` so writes to `.gitignore`d files/dirs (e.g. `.env`, `dist/`)
+    // are caught while collapsing huge ignored directories like `node_modules/` into a single entry.
     const statusRes = runGitSafe(workspaceAbs, [
       'status',
       '--porcelain=v1',
       '-z',
       '-uall',
+      '--ignored=traditional',
     ]);
+    const ignoredWalkCounter = { count: 0, exceeded: false };
     if (statusRes.ok && statusRes.stdout) {
       const entries = parsePorcelainZ(statusRes.stdout);
       for (const entry of entries) {
+        const cleanedRaw = entry.rawPath.replace(/\/+$/u, '');
         const rel =
-          normalizeSafeRelativePath(entry.rawPath, workspaceAbs) ??
-          entry.rawPath;
+          normalizeSafeRelativePath(cleanedRaw, workspaceAbs) ?? cleanedRaw;
         const absFile = path.resolve(workspaceAbs, rel);
+        if (entry.ignored) {
+          const baseName = path.posix.basename(rel);
+          if (baseName === 'node_modules' || baseName === '.git') {
+            continue;
+          }
+          const fp = fingerprintFileForReadOnlyCheck(absFile, true);
+          fingerprints.set(rel, `ignored:${fp}`);
+          if (fp.startsWith('dir:')) {
+            walkDirectoryFingerprints(
+              absFile,
+              rel,
+              fingerprints,
+              MAX_READONLY_IGNORED_WALK_ENTRIES,
+              ignoredWalkCounter,
+            );
+          }
+          continue;
+        }
         const contentFp =
           entry.kind === 'deleted'
             ? 'deleted'
-            : fingerprintFileForReadOnlyCheck(absFile);
+            : fingerprintFileForReadOnlyCheck(absFile, true);
         fingerprints.set(
           rel,
           `${entry.kind}:${entry.untracked ? 'u' : 't'}:${contentFp}`,
         );
       }
     }
-    return { isGit: true, fingerprints, complete: true };
+    return {
+      isGit: true,
+      fingerprints,
+      complete: !ignoredWalkCounter.exceeded,
+    };
   }
 
-  // Bounded snapshot for small non-Git directories (avoids slow scans on giant trees).
-  let count = 0;
-  let exceeded = false;
-  const walk = (dirAbs: string, relPrefix: string): void => {
-    if (exceeded) return;
-    let items: Dirent[];
-    try {
-      items = readdirSync(dirAbs, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const dirent of items) {
-      if (dirent.name === '.git' || dirent.name === 'node_modules') continue;
-      count += 1;
-      if (count > MAX_READONLY_NONGIT_WALK_ENTRIES) {
-        exceeded = true;
-        return;
-      }
-      const rel = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
-      const abs = path.join(dirAbs, dirent.name);
-      if (dirent.isDirectory()) {
-        fingerprints.set(rel, 'dir');
-        walk(abs, rel);
-      } else {
-        fingerprints.set(rel, fingerprintFileForReadOnlyCheck(abs));
-      }
-    }
-  };
-  walk(workspaceAbs, '');
+  // Bounded deterministic snapshot for non-Git directories; retain partial fingerprints on overflow
+  // instead of discarding them so mutations in walked files are still caught.
+  const counter = { count: 0, exceeded: false };
+  walkDirectoryFingerprints(
+    workspaceAbs,
+    '',
+    fingerprints,
+    MAX_READONLY_NONGIT_WALK_ENTRIES,
+    counter,
+  );
   return {
     isGit: false,
-    fingerprints: exceeded ? new Map() : fingerprints,
-    complete: !exceeded,
+    fingerprints,
+    complete: !counter.exceeded,
   };
 }
 
@@ -554,6 +616,21 @@ function diffReadOnlyWorkspaceSnapshots(
         changed.add(key === '\0HEAD' ? 'HEAD' : key);
       }
     }
+  } else {
+    // Partial snapshot fallback (when an oversized tree hit walk cap): still detect any
+    // modification or deletion of previously fingerprinted entries, plus newly added keys.
+    for (const [key, beforeVal] of before.fingerprints.entries()) {
+      const afterVal = after.fingerprints.get(key);
+      if (afterVal !== undefined && afterVal !== beforeVal) {
+        changed.add(key === '\0HEAD' ? 'HEAD' : key);
+      }
+    }
+    for (const [key, afterVal] of after.fingerprints.entries()) {
+      const beforeVal = before.fingerprints.get(key);
+      if (beforeVal !== undefined && beforeVal !== afterVal) {
+        changed.add(key === '\0HEAD' ? 'HEAD' : key);
+      }
+    }
   }
   if (before.isGit && before.fingerprints.size <= 1) {
     for (const file of fallbackDiffFiles) {
@@ -561,6 +638,14 @@ function diffReadOnlyWorkspaceSnapshots(
     }
   }
   return [...changed].sort((a, b) => a.localeCompare(b, 'en'));
+}
+
+function workspacesOverlap(aNorm: string, bNorm: string): boolean {
+  if (aNorm === bNorm) return true;
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  const aPrefix = aNorm.endsWith(sep) ? aNorm : `${aNorm}${sep}`;
+  const bPrefix = bNorm.endsWith(sep) ? bNorm : `${bNorm}${sep}`;
+  return bNorm.startsWith(aPrefix) || aNorm.startsWith(bPrefix);
 }
 
 interface ToolOutputBufferState {
@@ -736,10 +821,43 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
 
   private readonly deps: ExternalAgentWorkerDriverDeps;
   private readonly activeTurns = new Map<string, ActiveExternalTurn>();
+  private readonly activeWritableWorkspaces = new Map<string, number>();
+  private readonly workspaceWriteSeq = new Map<string, number>();
   private disposed = false;
 
   constructor(deps: ExternalAgentWorkerDriverDeps) {
     this.deps = deps;
+  }
+
+  private getOverlappingWriteSeqSum(workspaceNorm: string): number {
+    let total = 0;
+    for (const [ws, seq] of this.workspaceWriteSeq.entries()) {
+      if (workspacesOverlap(ws, workspaceNorm)) {
+        total += seq;
+      }
+    }
+    return total;
+  }
+
+  private hasConcurrentAuthorizedWriter(workspaceNorm: string): boolean {
+    for (const [ws, count] of this.activeWritableWorkspaces.entries()) {
+      if (count > 0 && workspacesOverlap(ws, workspaceNorm)) {
+        return true;
+      }
+    }
+    const snap = this.deps.scheduler?.getOccupancySnapshot();
+    if (snap) {
+      for (const bucket of snap.buckets) {
+        if (bucket.active <= 0 || !bucket.bucketKey.startsWith('workspace:')) {
+          continue;
+        }
+        const bucketWs = bucket.bucketKey.slice('workspace:'.length);
+        if (workspacesOverlap(bucketWs, workspaceNorm)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   /**
@@ -839,7 +957,8 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
       try {
         const sanitizedRequest: WorkerPermissionRequest = {
           ...request,
-          action: normalizedAction,
+          toolName: redactPermissionField(request.toolName),
+          action: redactPermissionField(normalizedAction),
           target: redactPermissionField(request.target),
           ...(request.reason !== undefined
             ? { reason: redactPermissionField(request.reason) }
@@ -1023,6 +1142,7 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
       });
     const turnAbort = new AbortController();
     const workspaceAbs = path.resolve(request.workspaceDir);
+    const workspaceNorm = normalizeWorkspaceLockKey(workspaceAbs);
     const dataDir = this.deps.dataDir;
     const extraSecrets = this.deps.extraSecrets?.() ?? [];
     const redactText = (raw: string): string =>
@@ -1031,6 +1151,48 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
         dataDir,
         extraSecrets,
       });
+
+    // Track active writable turns on this workspace so concurrent authorized writers on a
+    // shared non-isolated workspace do not cause false-positive `READ_ONLY_VIOLATION` on a
+    // concurrent read-only turn.
+    let releaseWritableWorkspaceTracking: (() => void) | undefined;
+    if (effectiveAccess === 'read-write') {
+      this.activeWritableWorkspaces.set(
+        workspaceNorm,
+        (this.activeWritableWorkspaces.get(workspaceNorm) ?? 0) + 1,
+      );
+      this.workspaceWriteSeq.set(
+        workspaceNorm,
+        (this.workspaceWriteSeq.get(workspaceNorm) ?? 0) + 1,
+      );
+      let releasedTracking = false;
+      releaseWritableWorkspaceTracking = () => {
+        if (releasedTracking) return;
+        releasedTracking = true;
+        const nextCount = Math.max(
+          0,
+          (this.activeWritableWorkspaces.get(workspaceNorm) ?? 1) - 1,
+        );
+        if (nextCount === 0) {
+          this.activeWritableWorkspaces.delete(workspaceNorm);
+        } else {
+          this.activeWritableWorkspaces.set(workspaceNorm, nextCount);
+        }
+        this.workspaceWriteSeq.set(
+          workspaceNorm,
+          (this.workspaceWriteSeq.get(workspaceNorm) ?? 0) + 1,
+        );
+      };
+    }
+
+    const preWriteSeqSum =
+      effectiveAccess === 'read'
+        ? this.getOverlappingWriteSeqSum(workspaceNorm)
+        : 0;
+    const hadConcurrentWriterAtStart =
+      effectiveAccess === 'read'
+        ? this.hasConcurrentAuthorizedWriter(workspaceNorm)
+        : false;
 
     // Capture pre-run workspace state for read-only turns so any file mutation produced
     // during the turn is caught and failed with `READ_ONLY_VIOLATION` (WP-A2).
@@ -1212,6 +1374,7 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
     try {
       adapterHandle = await adapter.startTurn(adapterRequest, adapterHooks);
     } catch (error) {
+      releaseWritableWorkspaceTracking?.();
       throttler.dispose();
       // Start failed before a live process could continue; release owned lease immediately.
       if (ownedLease && !leaseReleased) {
@@ -1240,22 +1403,31 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
 
         // Post-run read-only integrity check (WP-A2): verify via `synthesizeFallbackWorktreeDiff()`
         // and pre/post workspace snapshot that a read-only turn produced ZERO file mutations.
+        // If an authorized concurrent writer overlapped on the same shared workspace, only attribute
+        // explicit `diff.updated` events emitted by THIS turn to avoid false positives.
         if (effectiveAccess === 'read' && preReadOnlySnapshot) {
-          const fallbackDiffFiles = synthesizeFallbackWorktreeDiff({
-            workspaceDir: workspaceAbs,
-            dataDir,
-            maxFiles: this.deps.maxDiffFiles,
-            maxBytesPerFile: this.deps.maxDiffBytesPerFile,
-            maxTotalBytes: this.deps.maxTotalDiffBytes,
-            maxSourceFileBytes: this.deps.maxSourceFileBytesForDiff,
-            extraSecrets,
-          });
-          const postSnapshot = captureReadOnlyWorkspaceSnapshot(workspaceAbs);
-          const changedPaths = diffReadOnlyWorkspaceSnapshots(
-            preReadOnlySnapshot,
-            postSnapshot,
-            fallbackDiffFiles,
-          );
+          const concurrentWriterObserved =
+            hadConcurrentWriterAtStart ||
+            this.hasConcurrentAuthorizedWriter(workspaceNorm) ||
+            this.getOverlappingWriteSeqSum(workspaceNorm) !== preWriteSeqSum;
+          let changedPaths: readonly string[] = [];
+          if (!concurrentWriterObserved) {
+            const fallbackDiffFiles = synthesizeFallbackWorktreeDiff({
+              workspaceDir: workspaceAbs,
+              dataDir,
+              maxFiles: this.deps.maxDiffFiles,
+              maxBytesPerFile: this.deps.maxDiffBytesPerFile,
+              maxTotalBytes: this.deps.maxTotalDiffBytes,
+              maxSourceFileBytes: this.deps.maxSourceFileBytesForDiff,
+              extraSecrets,
+            });
+            const postSnapshot = captureReadOnlyWorkspaceSnapshot(workspaceAbs);
+            changedPaths = diffReadOnlyWorkspaceSnapshots(
+              preReadOnlySnapshot,
+              postSnapshot,
+              fallbackDiffFiles,
+            );
+          }
           if (changedPaths.length > 0 || emittedExplicitDiff) {
             const summaryPaths =
               changedPaths.length > 0
@@ -1330,6 +1502,7 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
         }
         return finalResult;
       } finally {
+        releaseWritableWorkspaceTracking?.();
         throttler.dispose();
         releaseOwnedLeaseIfConfirmed();
         if (exitConfirmed) {

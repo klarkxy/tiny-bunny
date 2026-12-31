@@ -247,7 +247,7 @@ const argv = process.argv.slice(2);
 const mode = process.env.FAKE_ACP_MODE || 'normal';
 if (argv.includes('--version')) {
   if (mode === 'probe_fail_with_secret') {
-    const pad = 'P'.repeat(230);
+    const pad = 'P'.repeat(175);
     process.stderr.write(pad + ' sk-ant-probesecret1111222233334444 ' + (process.env.FAKE_SECRET_EXTRA || '') + '\\n');
     process.exit(1);
   }
@@ -260,7 +260,7 @@ if (mode === 'crash_on_init') {
   process.exit(42);
 }
 if (mode === 'crash_on_init_with_secret') {
-  const pad = 'X'.repeat(230);
+  const pad = 'X'.repeat(160);
   process.stderr.write(
     pad +
       ' sk-ant-boundarysecret99999988887777 ' +
@@ -420,6 +420,21 @@ app.onRequest(AGENT_METHODS.session_load, async ({ params, client }) => {
 app.onRequest(AGENT_METHODS.session_set_config_option, ({ params }) => {
   if (mode === 'no_config_32601' || mode === 'readonly_switch_fails') {
     throw RequestError.methodNotFound(AGENT_METHODS.session_set_config_option);
+  }
+  if (mode === 'readonly_switch_unconfirmed') {
+    // Return success WITHOUT confirming mode option in configOptions (must fail closed!).
+    return {
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          type: 'select',
+          category: 'model',
+          currentValue: currentModel,
+          options: [{ value: 'gemini-2.5-flash', name: 'Flash' }],
+        },
+      ],
+    };
   }
   if (params.configId === 'model') currentModel = String(params.value);
   if (params.configId === 'thought_level') currentEffort = String(params.value);
@@ -767,6 +782,16 @@ rl.on('line', (line) => {
         result: {
           thread: { id: threadId, cwd: '/foreign/other-worktree' },
           cwd: '/foreign/other-worktree',
+        },
+      });
+      return;
+    }
+    if (threadId === 'thr-missing-cwd') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          thread: { id: threadId },
         },
       });
       return;
@@ -4489,9 +4514,11 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
   );
 
   try {
+    // 1. Read-only fail-closed on ACP: 'ask' is NOT read-only, missing read-only/plan mode, failed switch, or unconfirmed switch => READ_ONLY_UNENFORCEABLE!
     for (const failMode of [
       'only_ask_mode',
       'readonly_switch_fails',
+      'readonly_switch_unconfirmed',
       'no_config_32601',
     ] as const) {
       const adapter = new AcpWorkerAdapter({
@@ -4581,6 +4608,24 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
                 'pre-existing dirty + extra mutation\n',
                 'utf8',
               );
+            } else if (req.prompt === 'WRITE_IGNORED_FILE') {
+              mkdirSync(path.join(req.workspaceDir, 'dist'), {
+                recursive: true,
+              });
+              writeFileSync(
+                path.join(req.workspaceDir, 'dist', 'app.js'),
+                'console.log("mutated ignored file");\n',
+                'utf8',
+              );
+            } else if (req.prompt === 'CONCURRENT_WRITER_EDIT') {
+              await new Promise((r) => setTimeout(r, 80));
+              writeFileSync(
+                path.join(req.workspaceDir, 'authorized-edit.txt'),
+                'written by authorized rw turn\n',
+                'utf8',
+              );
+            } else if (req.prompt === 'CONCURRENT_READONLY_WAIT') {
+              await new Promise((r) => setTimeout(r, 140));
             }
             hooks.onStreamEvent?.({
               type: 'turn.finished',
@@ -4708,6 +4753,90 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
       assert.ok(
         dirtyMutateRes.error?.includes('READ_ONLY_VIOLATION'),
         `Expected READ_ONLY_VIOLATION on dirty file mutation, got: ${dirtyMutateRes.error}`,
+      );
+
+      // 2c. Writing into a git-ignored directory (`dist/app.js`) during a read-only turn MUST fail with READ_ONLY_VIOLATION!
+      writeFileSync(path.join(roRepo, '.gitignore'), 'dist/\n', 'utf8');
+      runGitChecked(roRepo, ['add', '.']);
+      runGitChecked(roRepo, ['commit', '-m', 'add gitignore']);
+      const ignoredWriteRes = await (
+        await roDriver.startTurn(
+          {
+            runId: 'wp-a2-ro-ignored-mutated',
+            profileId: 'ro-p',
+            prompt: 'WRITE_IGNORED_FILE',
+            workspaceDir: roRepo,
+            access: 'read',
+            target: {
+              kind: 'external',
+              backendId: 'acp:agy',
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        )
+      ).done;
+      assert.equal(
+        ignoredWriteRes.status,
+        'failed',
+        'Writing a git-ignored file during read-only turn MUST fail',
+      );
+      assert.ok(
+        ignoredWriteRes.error?.includes('READ_ONLY_VIOLATION'),
+        `Expected READ_ONLY_VIOLATION on ignored file mutation, got: ${ignoredWriteRes.error}`,
+      );
+      rmSync(path.join(roRepo, 'dist'), { recursive: true, force: true });
+
+      // 2d. Concurrent authorized read-write turn in the same shared workspace must NOT cause
+      //     a false-positive READ_ONLY_VIOLATION on an overlapping innocent read-only turn!
+      const rwConcurrentHandle = await roDriver.startTurn(
+        {
+          runId: 'wp-a2-rw-concurrent',
+          profileId: 'rw-p',
+          prompt: 'CONCURRENT_WRITER_EDIT',
+          workspaceDir: roRepo,
+          access: 'read-write',
+          target: {
+            kind: 'external',
+            backendId: 'acp:agy',
+            authMode: 'api-key',
+            access: 'read-write',
+            sandboxMode: 'workspace-write',
+            approvalPolicy: 'host-interactive',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      );
+      const roConcurrentHandle = await roDriver.startTurn(
+        {
+          runId: 'wp-a2-ro-concurrent',
+          profileId: 'ro-p',
+          prompt: 'CONCURRENT_READONLY_WAIT',
+          workspaceDir: roRepo,
+          access: 'read',
+          target: {
+            kind: 'external',
+            backendId: 'acp:agy',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      );
+      const [rwConcRes, roConcRes] = await Promise.all([
+        rwConcurrentHandle.done,
+        roConcurrentHandle.done,
+      ]);
+      assert.equal(rwConcRes.status, 'completed', rwConcRes.error);
+      assert.equal(
+        roConcRes.status,
+        'completed',
+        `Concurrent authorized writer must NOT trigger false READ_ONLY_VIOLATION on innocent read-only turn: ${roConcRes.error}`,
       );
     }
 
@@ -4990,6 +5119,14 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
           'Different access mode MUST NOT reuse the same pooled Codex daemon',
         );
         assert.ok(
+          rRead.text?.includes('SANDBOX=read-only'),
+          `read-only thread/start must pass sandbox=read-only, got: ${rRead.text}`,
+        );
+        assert.ok(
+          rRead.text?.includes('APPROVAL=never'),
+          `read-only thread/start must map approvalPolicy=never, got: ${rRead.text}`,
+        );
+        assert.ok(
           rRead.text?.includes('SANDBOX_POLICY=readOnly'),
           `read-only turn/start must pass sandboxPolicy.type=readOnly, got: ${rRead.text}`,
         );
@@ -5090,6 +5227,30 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
         assert.ok(
           rCrossRemote.error?.includes('THREAD_WORKSPACE_MISMATCH'),
           `Expected THREAD_WORKSPACE_MISMATCH for remote cwd mismatch, got: ${rCrossRemote.error}`,
+        );
+
+        const rMissingCwd = await (
+          await codexAdapter.startTurn(
+            {
+              runId: 'wp-a2-codex-missing-cwd',
+              profileId: 'codex',
+              prompt: 'resume missing cwd',
+              workspaceDir: wsA,
+              sessionId: 'thr-missing-cwd',
+              access: 'read-write',
+              target: baseTarget,
+            },
+            noopHooks,
+          )
+        ).done;
+        assert.equal(
+          rMissingCwd.status,
+          'failed',
+          'Uncached thread/resume omitting cwd MUST fail closed',
+        );
+        assert.ok(
+          rMissingCwd.error?.includes('THREAD_WORKSPACE_MISMATCH'),
+          `Expected THREAD_WORKSPACE_MISMATCH when server omits cwd, got: ${rMissingCwd.error}`,
         );
 
         // 5g. thread/resume fallback ONLY on explicit "thread not found"; non-not-found errors MUST fail directly!
@@ -5210,6 +5371,20 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
       assert.ok(sampleRedacted.includes('<data-dir>'));
       assert.ok(sampleRedacted.includes('<workspace>'));
 
+      // Path-boundary preservation: `/home/dev` MUST NOT corrupt `/home/development/app.ts`!
+      const boundaryPreserved = redactWorkerText(
+        'reading /home/development/app.ts and /home/dev/secret.txt',
+        { homeDir: '/home/dev' },
+      );
+      assert.ok(
+        boundaryPreserved.includes('/home/development/app.ts'),
+        `Path prefix sibling must NOT be corrupted by home redaction, got: ${boundaryPreserved}`,
+      );
+      assert.ok(
+        boundaryPreserved.includes('<home>/secret.txt'),
+        `Exact home path must still be redacted, got: ${boundaryPreserved}`,
+      );
+
       const leakyAdapter: ExternalAgentAdapter = {
         backendId: 'acp:gemini',
         waitingSlotPolicy: 'release-llm-keep-process',
@@ -5227,9 +5402,9 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
           const done = (async () => {
             await hooks.requestPermission({
               requestId: 'leak-perm-1',
-              toolName: 'bash',
+              toolName: `bash ${customSecret} ${fakeDataDir}`,
               target: `curl -H "Authorization: Bearer ${customSecret}" ${fakeDataDir}/ipc.json ${homeDir}/.ssh/id_rsa`,
-              action: 'bash',
+              action: `exec ${customSecret} ${homeDir}`,
               reason: `Using key ${customSecret} inside ${fakeDataDir}`,
             });
             hooks.onStreamEvent?.({
@@ -5308,6 +5483,8 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
         ['text.delta', textEv.text],
         ['turn.finished.text', finishedEv.text ?? ''],
         ['result.text', res.text ?? ''],
+        ['approval.toolName', seenPerm.toolName],
+        ['approval.action', seenPerm.action],
         ['approval.target', seenPerm.target],
         ['approval.reason', seenPerm.reason ?? ''],
       ] as const) {
@@ -5363,12 +5540,20 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
       ).done;
       assert.equal(initCrashRes.status, 'failed');
       assert.ok(
+        initCrashRes.error?.includes('[REDACTED_ANTHROPIC_KEY]'),
+        `Init stderr must actively replace boundary-straddling secret with [REDACTED_ANTHROPIC_KEY] BEFORE truncation, got: ${initCrashRes.error}`,
+      );
+      assert.ok(
         !initCrashRes.error?.includes('sk-ant-'),
         `Init stderr must redact boundary-straddling secret BEFORE truncation, got: ${initCrashRes.error}`,
       );
       assert.ok(
         !initCrashRes.error?.includes('boundarysecret'),
         `Init stderr must not leak secret fragment, got: ${initCrashRes.error}`,
+      );
+      assert.ok(
+        !initCrashRes.error?.includes(customSecret),
+        `Init stderr must not leak extraSecret, got: ${initCrashRes.error}`,
       );
 
       const probeSecretAdapter = new AcpWorkerAdapter({
@@ -5389,12 +5574,20 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
       const probeFailRes = await probeSecretAdapter.probe();
       assert.equal(probeFailRes.healthy, false);
       assert.ok(
+        probeFailRes.reason?.includes('[REDACTED_ANTHROPIC_KEY]'),
+        `Probe stderr must actively replace boundary-straddling secret with [REDACTED_ANTHROPIC_KEY] BEFORE truncation, got: ${probeFailRes.reason}`,
+      );
+      assert.ok(
         !probeFailRes.reason?.includes('sk-ant-'),
         `Probe stderr must redact secret BEFORE truncation, got: ${probeFailRes.reason}`,
       );
       assert.ok(
         !probeFailRes.reason?.includes('probesecret'),
         `Probe stderr must not leak secret fragment, got: ${probeFailRes.reason}`,
+      );
+      assert.ok(
+        !probeFailRes.reason?.includes(customSecret),
+        `Probe stderr must not leak extraSecret, got: ${probeFailRes.reason}`,
       );
 
       // 6c. WorkerService wires dataDir + getExtraSecrets into ExternalAgentWorkerDriver automatically!

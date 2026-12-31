@@ -896,7 +896,11 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
         case 'notice': {
           const noticeText =
             `${update.title} ${update.description ?? ''}`.trim();
-          const rl = detectRateLimitInfo(noticeText);
+          const rl = detectRateLimitInfo(noticeText, {
+            workspaceDir: workspaceAbs,
+            dataDir: this.dataDir,
+            extraSecrets: this.extraSecrets?.(),
+          });
           if (rl.rateLimited) {
             const providerId = request.target.model?.providerId
               ? request.target.model.providerId
@@ -1444,8 +1448,8 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
                     ['mode', 'permission_mode'],
                   );
                   if (
-                    refreshedModeOpt?.type !== 'select' ||
-                    !refreshedModeOpt.currentValue ||
+                    refreshedModeOpt?.type === 'select' &&
+                    typeof refreshedModeOpt.currentValue === 'string' &&
                     isPlanOrReadOnlyModeChoice(refreshedModeOpt.currentValue)
                   ) {
                     readOnlyEnforced = true;
@@ -1639,7 +1643,12 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
             error,
           );
         } else {
-          const rl = detectRateLimitInfo(rawMessage);
+          const redactOpts = {
+            workspaceDir: workspaceAbs,
+            dataDir: this.dataDir,
+            extraSecrets: this.extraSecrets?.(),
+          };
+          const rl = detectRateLimitInfo(rawMessage, redactOpts);
           if (rpcCode === 429 || rl.rateLimited) {
             const providerId = request.target.model?.providerId
               ? request.target.model.providerId
@@ -1656,16 +1665,8 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
             });
           }
           sanitizedError =
-            sanitizeRedactedStderrTail(rawMessage, {
-              workspaceDir: workspaceAbs,
-              dataDir: this.dataDir,
-              extraSecrets: this.extraSecrets?.(),
-            }) ??
-            redactWorkerText(rawMessage, {
-              workspaceDir: workspaceAbs,
-              dataDir: this.dataDir,
-              extraSecrets: this.extraSecrets?.(),
-            });
+            sanitizeRedactedStderrTail(rawMessage, redactOpts) ??
+            redactWorkerText(rawMessage, redactOpts);
         }
         if (!catchShutdownConfirmed && !exitConfirmed) {
           sanitizedError = `UNCONFIRMED_PROCESS_EXIT: ${sanitizedError}`;
