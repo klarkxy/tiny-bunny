@@ -281,6 +281,9 @@ describe('scripts/dev.mjs exported helpers', async () => {
   });
 
   describe('terminateManagedChildren', () => {
+    const makeEsrch = () =>
+      Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+
     it('signals POSIX process group with SIGTERM and escalates to SIGKILL if child hangs', async () => {
       const child = new EventEmitter();
       child.pid = 42424;
@@ -291,9 +294,15 @@ describe('scripts/dev.mjs exported helpers', async () => {
       };
 
       const signals = [];
+      let groupAlive = true;
       const killProcess = (pid, sig) => {
+        if (sig === 0) {
+          if (!groupAlive) throw makeEsrch();
+          return;
+        }
         signals.push([pid, sig]);
         if (sig === 'SIGKILL') {
+          groupAlive = false;
           child.signalCode = 'SIGKILL';
           queueMicrotask(() => child.emit('exit', null, 'SIGKILL'));
         }
@@ -303,6 +312,7 @@ describe('scripts/dev.mjs exported helpers', async () => {
         platform: 'linux',
         gracefulTimeoutMs: 20,
         killTimeoutMs: 100,
+        pollIntervalMs: 5,
         killProcess,
       });
 
@@ -312,16 +322,22 @@ describe('scripts/dev.mjs exported helpers', async () => {
       ]);
     });
 
-    it('stops waiting as soon as POSIX child exits on SIGTERM without SIGKILL', async () => {
+    it('stops waiting as soon as POSIX child and process group exit on SIGTERM without SIGKILL', async () => {
       const child = new EventEmitter();
       child.pid = 51515;
       child.exitCode = null;
       child.signalCode = null;
 
       const signals = [];
+      let groupAlive = true;
       const killProcess = (pid, sig) => {
+        if (sig === 0) {
+          if (!groupAlive) throw makeEsrch();
+          return;
+        }
         signals.push([pid, sig]);
         if (sig === 'SIGTERM') {
+          groupAlive = false;
           child.exitCode = 0;
           queueMicrotask(() => child.emit('exit', 0, null));
         }
@@ -331,10 +347,77 @@ describe('scripts/dev.mjs exported helpers', async () => {
         platform: 'darwin',
         gracefulTimeoutMs: 500,
         killTimeoutMs: 100,
+        pollIntervalMs: 5,
         killProcess,
       });
 
       assert.deepEqual(signals, [[-51515, 'SIGTERM']]);
+    });
+
+    it('waits for and SIGKILL-escalates surviving POSIX process-group members (e.g. Core daemon) after leader exits', async () => {
+      const electronChild = new EventEmitter();
+      electronChild.pid = 61616;
+      electronChild.exitCode = null;
+      electronChild.signalCode = null;
+
+      const signals = [];
+      let daemonStillInGroup = true;
+      const killProcess = (pid, sig) => {
+        if (sig === 0) {
+          if (!daemonStillInGroup) throw makeEsrch();
+          return;
+        }
+        signals.push([pid, sig]);
+        if (sig === 'SIGTERM') {
+          // Leader exits right away, but Core daemon in the same PGID hangs.
+          electronChild.exitCode = 0;
+          queueMicrotask(() => electronChild.emit('exit', 0, null));
+        } else if (sig === 'SIGKILL') {
+          daemonStillInGroup = false;
+        }
+      };
+
+      await dev.terminateManagedChildren(new Set([electronChild]), {
+        platform: 'linux',
+        gracefulTimeoutMs: 25,
+        killTimeoutMs: 100,
+        pollIntervalMs: 5,
+        killProcess,
+      });
+
+      assert.deepEqual(signals, [
+        [-61616, 'SIGTERM'],
+        [-61616, 'SIGKILL'],
+      ]);
+    });
+
+    it('cleans up extraPosixGroupPids even when direct child already exited abnormally', async () => {
+      const signals = [];
+      let daemonAlive = true;
+      const killProcess = (pid, sig) => {
+        if (sig === 0) {
+          if (!daemonAlive) throw makeEsrch();
+          return;
+        }
+        signals.push([pid, sig]);
+        if (sig === 'SIGKILL') {
+          daemonAlive = false;
+        }
+      };
+
+      await dev.terminateManagedChildren(new Set(), {
+        platform: 'linux',
+        extraPosixGroupPids: [71717],
+        gracefulTimeoutMs: 20,
+        killTimeoutMs: 100,
+        pollIntervalMs: 5,
+        killProcess,
+      });
+
+      assert.deepEqual(signals, [
+        [-71717, 'SIGTERM'],
+        [-71717, 'SIGKILL'],
+      ]);
     });
 
     it('uses SystemRoot\\System32\\taskkill.exe on win32', async () => {

@@ -7,14 +7,15 @@
 //   pnpm run dev -- --port 5180   # custom renderer dev-server port (loopback only, 1..65535)
 //   pnpm run dev -- --port=5180   # equivalent --port=<n> form
 //
-// Data directory: honours TINY_BUNNY_DATA_DIR when set; otherwise the Shell's unpackaged dev
-// fallback directory is used (TINY_BUNNY_DEV_DATA_DIR or <userData>/core-data-dev / Shell default).
+// Data directory: honours TINY_BUNNY_DATA_DIR when set; otherwise falls back to the Electron
+// Shell's unpackaged dev default (see packages/electron/src/shell-runtime.ts).
 //
 // Process & Core daemon lifecycle:
 // - Quitting Electron normally lets the Shell gracefully stop any Core daemon it started.
-// - Stopping this launcher via SIGINT/SIGTERM terminates the Vite and Electron process trees
-//   (on Windows via taskkill /T /F; on POSIX via process-group SIGTERM with SIGKILL fallback,
-//   covering any Core daemon spawned inside Electron's process group).
+// - Stopping this launcher via SIGINT/SIGTERM/SIGHUP terminates the Vite and Electron process
+//   trees (on Windows via taskkill /T /F; on POSIX via process-group SIGTERM, waiting until
+//   both tracked children and their process groups drain, then escalating to SIGKILL — covering
+//   any Core daemon spawned inside Electron's process group).
 // - Any pre-existing Core daemon that Electron attached to (H5 daemon reuse mode) is not owned
 //   by this launcher and continues running in the background.
 //
@@ -174,14 +175,29 @@ function isChildAlive(child) {
   return Boolean(child && child.exitCode === null && child.signalCode === null);
 }
 
+function isPosixProcessGroupAlive(pid, killProcess) {
+  if (!pid) return false;
+  try {
+    killProcess(-pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+function signalPosixProcessGroup(pid, signal, killProcess) {
+  if (!pid) return false;
+  try {
+    killProcess(-pid, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function signalPosixChildTree(child, signal, killProcess) {
-  if (child.pid) {
-    try {
-      killProcess(-child.pid, signal);
-      return;
-    } catch {
-      // Process group may not exist or child was not group leader; fall back to direct signal.
-    }
+  if (child.pid && signalPosixProcessGroup(child.pid, signal, killProcess)) {
+    return;
   }
   try {
     child.kill?.(signal);
@@ -218,18 +234,44 @@ async function waitForChildrenExit(liveChildren, timeoutMs) {
   });
 }
 
+async function waitForPosixGroupsToDrain(
+  groupPids,
+  timeoutMs,
+  pollIntervalMs,
+  killProcess,
+) {
+  if (groupPids.length === 0 || timeoutMs <= 0) return;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const anyAlive = groupPids.some((pid) =>
+      isPosixProcessGroupAlive(pid, killProcess),
+    );
+    if (!anyAlive) return;
+    const sleepMs = Math.min(
+      pollIntervalMs,
+      Math.max(0, deadline - Date.now()),
+    );
+    if (sleepMs <= 0) break;
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, sleepMs);
+      timer.unref?.();
+    });
+  }
+}
+
 export async function terminateManagedChildren(children, options = {}) {
   const {
     platform = process.platform,
     gracefulTimeoutMs = 5_000,
     killTimeoutMs = 1_000,
+    pollIntervalMs = 50,
+    extraPosixGroupPids = [],
     systemRoot = process.env.SystemRoot ?? 'C:\\Windows',
     killProcess = process.kill,
     spawnSyncImpl = spawnSync,
   } = options;
 
   const liveChildren = [...children].filter(isChildAlive);
-  if (liveChildren.length === 0) return;
 
   if (platform === 'win32') {
     for (const child of liveChildren) {
@@ -243,25 +285,84 @@ export async function terminateManagedChildren(children, options = {}) {
     return;
   }
 
+  const groupPidSet = new Set();
+  for (const child of liveChildren) {
+    if (child.pid) groupPidSet.add(child.pid);
+  }
+  for (const pid of extraPosixGroupPids) {
+    if (Number.isInteger(pid) && pid > 0) groupPidSet.add(pid);
+  }
+  const groupPids = [...groupPidSet];
+  if (liveChildren.length === 0 && groupPids.length === 0) return;
+
+  const signaledPids = new Set();
   for (const child of liveChildren) {
     signalPosixChildTree(child, 'SIGTERM', killProcess);
+    if (child.pid) signaledPids.add(child.pid);
   }
-  await waitForChildrenExit(liveChildren, gracefulTimeoutMs);
+  for (const pid of groupPids) {
+    if (!signaledPids.has(pid)) {
+      signalPosixProcessGroup(pid, 'SIGTERM', killProcess);
+    }
+  }
 
-  const stubborn = liveChildren.filter(isChildAlive);
-  if (stubborn.length === 0) return;
-  for (const child of stubborn) {
+  const gracefulDeadline = Date.now() + gracefulTimeoutMs;
+  await waitForChildrenExit(liveChildren, gracefulTimeoutMs);
+  await waitForPosixGroupsToDrain(
+    groupPids,
+    Math.max(0, gracefulDeadline - Date.now()),
+    pollIntervalMs,
+    killProcess,
+  );
+
+  const stubbornChildren = liveChildren.filter(isChildAlive);
+  const stubbornGroupPids = groupPids.filter((pid) =>
+    isPosixProcessGroupAlive(pid, killProcess),
+  );
+  if (stubbornChildren.length === 0 && stubbornGroupPids.length === 0) return;
+
+  const killedPids = new Set();
+  for (const child of stubbornChildren) {
     signalPosixChildTree(child, 'SIGKILL', killProcess);
+    if (child.pid) killedPids.add(child.pid);
   }
-  await waitForChildrenExit(stubborn, killTimeoutMs);
+  for (const pid of stubbornGroupPids) {
+    if (!killedPids.has(pid)) {
+      signalPosixProcessGroup(pid, 'SIGKILL', killProcess);
+    }
+  }
+
+  const killDeadline = Date.now() + killTimeoutMs;
+  await waitForChildrenExit(stubbornChildren, killTimeoutMs);
+  await waitForPosixGroupsToDrain(
+    stubbornGroupPids,
+    Math.max(0, killDeadline - Date.now()),
+    pollIntervalMs,
+    killProcess,
+  );
 }
 
-function cleanupPosixProcessGroup(pid, signal = 'SIGTERM') {
-  if (process.platform === 'win32' || !pid) return;
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    // Process group already empty.
+function terminateChildrenSync(children) {
+  const liveChildren = [...children].filter(isChildAlive);
+  if (liveChildren.length === 0) return;
+  if (process.platform === 'win32') {
+    const systemRoot = process.env.SystemRoot ?? 'C:\\Windows';
+    for (const child of liveChildren) {
+      if (!child.pid) continue;
+      try {
+        spawnSync(
+          path.join(systemRoot, 'System32', 'taskkill.exe'),
+          ['/PID', String(child.pid), '/T', '/F'],
+          { stdio: 'ignore', windowsHide: true },
+        );
+      } catch {
+        // Best-effort cleanup during synchronous exit.
+      }
+    }
+    return;
+  }
+  for (const child of liveChildren) {
+    signalPosixChildTree(child, 'SIGTERM', process.kill);
   }
 }
 
@@ -373,32 +474,49 @@ async function main() {
 
   // --- Child process management --------------------------------------------------------------
   const children = new Set();
+  const activePosixGroupPids = new Set();
   const usePosixProcessGroup = process.platform !== 'win32';
   let shuttingDown = false;
   let forceKilling = false;
 
-  async function shutdown(code) {
+  async function shutdown(code, { extraPosixGroupPids = [] } = {}) {
+    for (const pid of extraPosixGroupPids) {
+      if (Number.isInteger(pid) && pid > 0) activePosixGroupPids.add(pid);
+    }
     if (shuttingDown) {
-      if (!forceKilling && process.platform !== 'win32') {
+      if (!forceKilling && usePosixProcessGroup) {
         forceKilling = true;
         for (const child of children) {
           if (isChildAlive(child)) {
             signalPosixChildTree(child, 'SIGKILL', process.kill);
           }
         }
+        for (const pid of activePosixGroupPids) {
+          signalPosixProcessGroup(pid, 'SIGKILL', process.kill);
+        }
       }
       return;
     }
     shuttingDown = true;
-    await terminateManagedChildren(children);
+    await terminateManagedChildren(children, {
+      extraPosixGroupPids: [...activePosixGroupPids],
+    });
     process.exit(code);
   }
 
   process.on('SIGINT', () => {
-    void shutdown(130);
+    void shutdown(resolveChildExitCode(null, 'SIGINT'));
   });
   process.on('SIGTERM', () => {
-    void shutdown(143);
+    void shutdown(resolveChildExitCode(null, 'SIGTERM'));
+  });
+  if (usePosixProcessGroup) {
+    process.on('SIGHUP', () => {
+      void shutdown(resolveChildExitCode(null, 'SIGHUP'));
+    });
+  }
+  process.on('exit', () => {
+    terminateChildrenSync(children);
   });
 
   // --- Vite dev server -----------------------------------------------------------------------
@@ -477,13 +595,14 @@ async function main() {
     console.log(
       `[dev] Electron exited (${reason}); stopping renderer dev server.`,
     );
+    const extraPosixGroupPids = [];
     if (usePosixProcessGroup && exitCode !== 0 && electron.pid) {
-      cleanupPosixProcessGroup(electron.pid, 'SIGTERM');
+      extraPosixGroupPids.push(electron.pid);
       console.log(
-        '[dev] Signaled Electron process group to clean up any Electron-owned Core daemon (pre-existing external Core daemons remain running in background).',
+        '[dev] Cleaning up Electron process group for any Electron-owned Core daemon (pre-existing external Core daemons remain running in background).',
       );
     }
-    void shutdown(exitCode);
+    void shutdown(exitCode, { extraPosixGroupPids });
   });
 }
 
