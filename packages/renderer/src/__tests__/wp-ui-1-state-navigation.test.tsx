@@ -369,13 +369,25 @@ describe('WP-UI-1: Route discriminated union & navigationStore', () => {
     });
 
     // Calling closePanel() while already on an active MiniApp desk view MUST NOT kick
-    // the user back to Bunny chat (e.g. CommandPalette turn-over / slash prefill).
+    // the user back to Bunny chat (e.g. CommandPalette turn-over / slash prefill),
+    // yet MUST still bump panelVersion to invalidate in-flight `open-panel` slash commands.
+    const panelVerBeforeMiniAppClose = nav.getState().panelVersion;
     nav.closePanel();
     expect(nav.getState().route).toEqual({
       kind: 'miniapp',
       appId: 'app-alpha',
       preview: false,
     });
+    expect(nav.getState().panelVersion).toBeGreaterThan(
+      panelVerBeforeMiniAppClose,
+    );
+
+    // Same panelVersion invalidation on Bunny `chat` route.
+    nav.navigateChat();
+    const panelVerOnChat = nav.getState().panelVersion;
+    nav.closePanel();
+    expect(nav.getState().route).toEqual({ kind: 'chat' });
+    expect(nav.getState().panelVersion).toBeGreaterThan(panelVerOnChat);
 
     // Selecting a task when already on tasks route bumps panelVersion so in-flight
     // slash command open-panel results are invalidated.

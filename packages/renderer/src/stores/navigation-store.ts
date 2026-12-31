@@ -290,14 +290,24 @@ export function createNavigationStore(): NavigationStore {
 
     closePanel() {
       const current = store.getState().route;
-      // Already in an active MiniApp desk view (no side panel open): preserve the MiniApp route.
+      // Already in an active MiniApp desk view (no side panel open): preserve the MiniApp route
+      // while bumping panelVersion so in-flight `open-panel` slash commands are invalidated.
       if (current.kind === 'miniapp' && current.appId) {
         if (current.preview) {
           setRoute({ kind: 'miniapp', appId: current.appId, preview: false });
+        } else {
+          store.setState((prev) => ({
+            ...prev,
+            panelVersion: prev.panelVersion + 1,
+          }));
         }
         return;
       }
       if (current.kind === 'chat') {
+        store.setState((prev) => ({
+          ...prev,
+          panelVersion: prev.panelVersion + 1,
+        }));
         return;
       }
       if (
