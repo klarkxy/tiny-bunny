@@ -1,60 +1,39 @@
-# Tiny Bunny 设计方案（SSOT）
+# Tiny Bunny 产品与架构
 
-基于 `MiniMax-AI/minimax-code@83d6ef8` 源码、官方 `MiniMax-Code-MiniApps` 3.1.x 规范与 Dorothy 前置实验需求整理定稿；已同步至 `main` 当前实装基线（含 UI Phase 0–2 桌面界面栈、统一多模型/外部代理 Workers、8 维原子并发调度、上游 `8/8` 补丁及轻量 Swarm v2 引擎）。
+[文档目录](../README.md) · [桌面操作](../guide.md) · [Workers 与 Swarm v2 实现](swarm-v2-and-workers.md)
 
-> 专项架构参考：关于统一 Worker 引擎、外部代理适配器、8 维并发调度与轻量 Swarm v2 的完整工程设计，详见 [Swarm v2、统一 Workers 与外部代理架构设计](swarm-v2-and-workers.md)。
+## 1. 设计目标
 
----
+Tiny Bunny 在 MiniMax Code 的 Bunny 协调器上提供桌面界面。用户可以一直在同一条主对话里交代任务，后台仍可以有多条执行会话。小程序有自己的对话，方便用户反复调整细节，最后决定把哪些内容带回主线。
 
-## 1. 定位与实验目标（2026-12-29 双形态收敛）
-
-Tiny Bunny 是一个轻量桌面 **ADE（Agent Desktop Environment）**，同时作为 Dorothy 的前置实证实验台。一句话核心定位：**「能放手的交给 Bunny，要亲手磨的打开 MiniApp」**。
-
-- **双形态边界**：
-  - **Bunny 放手态**：单一连续主线（不暴露会话列表、不设主界面新建/分叉会话按钮），负责理解意图、后台派活（Planner 只读调研 / Worker 落地执行）、回收成果到统一交付物抽屉；展开看板为极简两级（`任务 → 详情`，后台子会话默认只读，追问统一「告诉 Bunny」）。
-  - **MiniApp 施工态**：每个 MiniApp 拥有独立连续上下文与专属细节 Agent，过程细碎修改不污染 Bunny 主线；点击「交给 Bunny」会在主对话输入框预填包含小程序名称的来源提示，由用户补充结论或草稿并显式确认发送（自动携带细节助手答复或已有草稿属于后续可选优化，非当前已实现行为）。
-- **不做清单（v1 克制边界）**：
-  - 不做复杂赛博生命机制（Reflex 引擎、主动超时牵挂、深度做梦/印象系统）；
-  - 不做主界面多会话树管理、新建会话/分叉会话与人格/角色/主题记忆管理台；
-  - 不把 Hooks / Cron / Advisor / PTC 等高阶运维面板堆到主界面；
-  - 不把生产 mock、假预览或仅跳转型假斜杠命令带入生产包；
-  - 不对上游 `v2/` SQLite 会话历史做破坏性物理删除。
-- **核心目标**：以最小工程成本拿到 5 条关键假设的真机实证，并实现**官方 21 个 MiniApp 完整兼容**。
+这个选择也给 Dorothy 留下了几个可以实测的问题。以下是最初的实验判据，已有结果和未测项分别见 [M5 总结](../reports/m5-experiment-summary.md)与 [W6 验收](../reports/w6-release-verification.md)。
 
 | 编号 | 要验证的假设 | 判据 |
 | --- | --- | --- |
 | H1 | “隐藏会话列表 + 窄竖条单主线 + 换段纯净归档”在真实日常中成立 | 连续使用 2 周，是否仍需人工管理会话列表；交付物能否靠“抽屉”和检索找回 |
 | H2 | 把多代理编排交给底座（Bunny Coordinator）是否可控、不膨胀 | 任务派发成功率、回报质量、主线上下文稳定性 |
-| H3 | 角色分级（Bunny / Planner / Worker / 细节 Agent）+ 按次动态点菜挂插件，能显著省 token 且不降成功率 | 基准任务集的 token、缓存命中与成功率对比 |
+| H3 | 按角色配置模型、按任务选择 MCP 服务，能否在保持成功率的同时减少 token 消耗？ | 基准任务集的 token、缓存命中与成功率对比 |
 | H4 | “MiniApp（网页 + MCP）”作为统一扩展面可行，且能完整兼容官方 21 个 MiniApp | 官方 21 个插件兼容矩阵通过率 |
 | H5 | Core 常驻 + Shell 可关闭、本地 HTTP/SSE 通信的进程模型 | 关窗后任务继续、重开后无损续流 |
 
 ---
 
-## 2. 产品形态与极简交互模型
+## 2. 对话和任务
 
-### 2.1 两种主形态（拒绝 IDE 味与多余隔离层）
+### 2.1 主对话与小程序
 
-1. **Bunny 模式（默认态：窄竖条 ~460×780）**
-   - 用户打开只看到一条干净的连续主对话，直接“许愿”聊天，不面对会话列表、项目管理器、工作区下拉或工具面板。
-   - **顶栏**：Bunny 头像 + 人话状态（如“正在起草初稿 / 后台处理中 / 等你决定”，禁工具黑话）、展开看板按钮、切换/打开 MiniApp 入口、设置；关闭窗口仅退出 Shell，Core 托盘常驻。
-   - **展开看板**：只包含三个区域——**正在做**（后台任务与进度）、**抽屉**（产物与交付收纳处）、**小程序**（按用途/最近使用的 MiniApp 入口），以及极简设置。
+默认窄窗展示 Bunny 主对话。用户不需要管理后台会话列表。看板按任务组织进度，详情页只读展示执行记录。「告诉 Bunny」把补充要求写进主输入框，用户确认后由 Bunny 跟进。成果抽屉按交付物提供另一条查找路径。
 
-2. **MiniApp 细节施工态（精简两栏）**
-   - 只有需要细节施工（磨文档、理看板、看数据、调页面等）时，点顶栏切换入口或直接点开 MiniApp 进入施工态：**右侧展开 MiniApp 正经侧边栏，左侧聊天前台切换为绑定该 MiniApp 的细节 Agent**。
-   - **每个 MiniApp 对应 1 条干净的连续上下文**——不强拆“对象层”、不切文件就强制翻篇、不搞反人类的跨对象禁令；每轮自动执行纯净归档，当前换段由用户主动点「翻篇」触发（上下文满窗自动换段为后续目标）。
-   - **零中转直连、不污染 Bunny 主线**：细节 Agent 配置为 `worker-lite + 仅挂载该 MiniApp 自己的 MCP`（用户可在 UI 临时增减插件，换段生效），一跳直连右侧页面；几十轮施工细碎过程不灌入 Bunny 主上下文。
-   - **切回 Bunny**：不做繁琐弹窗或复杂结算机；MiniApp 产物归入抽屉，Bunny 仅保留轻感知或按需检索纯净归档。
-   - **后台通知不打断**：在施工态时，Bunny 后台完成/失败/审批请求以顶栏轻角标或非阻塞横幅提示，切回 Bunny 集中处理。
+打开小程序后，左栏切换到该应用的助手，右栏由 Electron 承载应用页面。对话与草稿按应用区分，切换文件不会自动换段。小程序的「交给 Bunny」只预填来源，用户补充内容并确认发送。
 
-### 2.2 角色与四级模型配置
+### 2.2 角色与模型
 
 | 角色 | 职责 | 插件/MCP 策略 | 模型设置 |
 | --- | --- | --- | --- |
-| **Bunny** | 主线理解、拆解、派活、汇报、收口 | 上游 Coordinator 工具集（不含业务插件） | 独立配置（主模型） |
-| **Planner** | 复杂/模糊/大范围任务的只读调研与方案拆解；简单明确小事不绕 Planner | 只读工具，0 插件 MCP | 独立配置（可配强推理模型） |
-| **Worker** | 真正落地执行（`worker-lite` 默认；按需点菜挂插件，极少需 `worker-full`） | 默认 0 插件；**支持 Bunny 派活时按次动态点菜 `mcpServers`** | 独立配置（施工主力模型） |
-| **MiniApp 细节 Agent** | 绑在具体 MiniApp 上与人并排施工 | `worker-lite` + 仅该 App 自己的 MCP（UI 可调，换段生效） | **默认继承 Worker 模型**，支持单独覆写 |
+| **Bunny** | 理解请求、分派任务、汇总结果 | 上游 Coordinator 工具集（不含业务插件） | 独立配置（主模型） |
+| **Planner** | 按需进行只读调研和规划 | 只读工具，0 插件 MCP | 独立配置（可配强推理模型） |
+| **Worker** | 执行任务，默认使用 `worker-lite` | 派发时通过 `mcpServers` 指定可用服务 | 独立配置（执行模型） |
+| **MiniApp 细节 Agent** | 协助用户操作当前应用 | `worker-lite` + 仅该 App 自己的 MCP（UI 可调，换段生效） | **默认继承 Worker 模型**，支持单独覆写 |
 
 > **统一 Worker 演进**：上述四级静态角色模型现由 `WorkerProfileRegistry` 自动投影为 4 个内置默认 Profile（`builtin:bunny`、`builtin:planner`、`builtin:worker`、`builtin:detail`），与用户自定义的内置/外部代理 Profile 共存并受 `WorkerRouter`（默认 `profiles-only`）与 8 维并发调度器统一约束；详见 [swarm-v2-and-workers.md](swarm-v2-and-workers.md)。
 
@@ -69,18 +48,15 @@ Tiny Bunny 是一个轻量桌面 **ADE（Agent Desktop Environment）**，同时
   4. Swarm v2 状态库（`<dataDir>/swarm.sqlite`，WAL 模式）：独立持久化蜂群记录、成员状态机、单调 `#seq` 留言板、投递队列、隔离的 `swarm_decisions` 审批收件箱以及 `member_session_tombstones` 会话墓碑。
 - **使用方式**：前台无常驻会话列表，用户按需在历史检索视图中搜索并定位上下文。
 
-### 2.4 零负担本地文件与目录处理
+### 2.4 目录和工作区
 
-- 默认运行在独立沙箱（`<dataDir>`），无项目管理器。
-- 需要碰本机文件或目录时直接拖入对话框即可使用：
-  - **Git 代码仓库**：后台修改默认走独立 **Git Worktree** 隔离，不冲脏用户当前分支；
-  - **普通文件/非仓库目录**：不静默覆盖或删除原文件（修改走副本/diff，落盘原路径前明确确认）；
-  - 常用目录可在设置页「访问中的文件夹」中管理或一键撤销。
+应用数据目录、用户授权访问的文件夹和工作器实际写入的路径各有用途。数据目录保存配置和运行记录，文件夹授权允许访问选定目录。工作器可以继承当前工作区，也可以创建独立 Git 工作树。隔离方式取决于成员配置，详见[工作区选择](../swarm.md#修改文件前先确认工作区)。
 
-### 2.5 权限、问卷与设置页
+### 2.5 审批与设置
 
-- 主线、后台 Worker、MiniApp 三方权限/问卷统一进入内嵌卡片队列（说明“谁、对什么、做什么”），同类短时间合并防刷屏；可重试错误先自动重试再请求人工介入。
-- 设置页极简 4 组：① 登录与模型（MiniMax `token_plan` / `minimax_api_key` 按量付费双源、OAuth 与 4 协议 BYOK，以及 Bunny / Worker / MiniApp 细节三级模型）② 小程序与插件（单开关权威源）③ 文件夹访问授权 ④ 外观、托盘常驻与数据/历史（明确无遥测）；MCP / Skill / 沙箱、Planner 独立模型及统一工作器/8 维并发配置（`WorkersConfigPanel`）统一收纳至对应高级/配置区。
+主对话显示权限请求和问卷，后台任务详情提供返回主对话处理的入口。蜂群审批由独立的 `SwarmDecisionInbox` 管理，只接受单次允许或拒绝。
+
+登录、默认模型和角色模型由设置页管理。高级区提供 Planner 模型、工作器与并发、权限规则、沙箱和扩展配置。
 
 ### 2.6 桌面 UI 技术栈（UI Phase 0–2）与 M-S3 蜂群入口
 
@@ -140,11 +116,11 @@ flowchart LR
   BUN -- "MCP over HTTP (via Worker/Detail Agent)" --> APP
 ```
 
-### 强制工程约束（开工前钉死）
+### 运行时约束
 
 1. **统一 Electron Node ABI**：无论开发期还是发布期，Core 统一通过 `ELECTRON_RUN_AS_NODE=1` 由 Electron 可执行文件启动，保证上游 MiniApp runner 的 `process.execPath` 假设成立，且彻底避免 Windows 下 `better-sqlite3` 的系统 Node / Electron ABI 冲突。
-2. **owner token 锁死在 Electron 主进程**：Core 的 `ipc.json + owner token` 仅由 Electron 主进程持有；UI Renderer 与 MiniApp preload 一律经主进程 IPC 代理转发 Core API/SSE，owner token 与 MiniApp launch 坐标（origin/port）绝不进入任何 Renderer。
-3. **回环鉴权零漏网（U2 / U3）**：
+2. **桌面端凭据边界**：Core 的 `ipc.json + owner token` 仅由 Electron 主进程持有；UI Renderer 与 MiniApp preload 一律经主进程 IPC 代理转发 Core API/SSE，owner token 与 MiniApp launch 坐标（origin/port）绝不进入任何 Renderer。
+3. **回环请求鉴权（U2 / U3）**：
    - U2 在 `host-runner.ts` 中对 `node:http` 的 **`request` 与 WebSocket `upgrade` 事件**同时校验并剥离每次运行凭据，并强制 `Host` 头白名单（仅 `127.0.0.1` / `localhost`）；
    - Shell 侧 `session.webRequest.onBeforeSendHeaders` 注入凭据时严格锁死精确 `http://127.0.0.1:<port>/*`，禁止子请求跨域泄露凭据；
    - U3 为 MCP endpoint 附带鉴权头；进程重启即轮换凭据，旧页 401 自动重载。
@@ -154,24 +130,11 @@ flowchart LR
 
 ---
 
-## 4. 上游补丁清单（8/8：`0001-u1` 至 `0008-u8`）
+## 4. 上游补丁
 
-详见 [patches/upstream/README.md](../../patches/upstream/README.md)。
+`vendor/minimax-code` 的版本由 Git 子模块锁定。U1–U4 负责小程序，U5–U7 负责模型选择、桌面接口和派发可靠性，U8 允许宿主提供会话工具。文件清单、更新方法与 U5 保留范围见[上游补丁说明](../../patches/upstream/README.md)。
 
-| 编号 | 补丁文件 | 内容 |
-| --- | --- | --- |
-| U1 | `0001-u1-miniapp-manifest-3-1.patch` | 对齐 3.1.x manifest 校验（`surface.window`、`agentAccess`、`agentConcurrency`、`lifecycle: background`、新 `permissions`、`/__mavis` 保留校验） |
-| U2 | `0002-u2-miniapp-loopback-auth.patch` | MiniApp 进程宿主回环凭据校验与剥离（覆盖 HTTP `request` + WS `upgrade` + `Host` 白名单校验） |
-| U3 | `0003-u3-miniapp-managed-mcp-auth.patch` | 托管 MiniApp MCP endpoint 公布与回环鉴权头注入（临用注入，零落盘） |
-| U4 | `0004-u4-miniapp-context-agent.patch` | MiniApp `host-runner` 内 Node 侧 `context.agent` 宿主连接器 IPC 代理通道 |
-| U5 | `0005-u5-agent-model-and-dynamic-mcp.patch` | 按 agent 独立模型解析、`bunny.defaultTaskAgent` 配置，以及 `assignment_create` 按次动态冻结 `mcpServers` 白名单（`#48` 已裁剪 5 个零消费包装方法） |
-| U6 | `0006-u6-runtime-v2-desktop-bridges.patch` | 暴露 `DesktopRuntimeBridges`（`cron`、`hookConfig`、`mcpLive`、`diff`、`sandbox`）与 `bunny.memory.enabled` 配置更新白名单 |
-| U7 | `0007-u7-assignment-reliability-hotfix.patch` | 任务派发可靠性热修（`hasBackgroundWork` 兼容、`interruptTurn` 精确中止结果、`listBunnyAssignmentStatuses` / `cancelBunnyAssignment` 访问器） |
-| U8 | `0008-u8-host-tool-contribution.patch` | 进程内 `hostToolContributor` 与 opt-in `ptcDirectOnly`，支持宿主按会话动态注入原生工具（`swarm` / `swarm_board`）且不绕过上游权限门禁 |
-
-> 注：实验性 PR `#55` 中的 `0007-u7-trusted-agent-conversation-fork.patch` 被有意放弃，未纳入当前 `8/8` 补丁序列。
-
----
+早期 PR #55 的会话分叉补丁没有合入。当前 U7 用于任务派发可靠性。
 
 ## 5. Core API、IPC 契约与事件模型（当前实装）
 
@@ -212,7 +175,7 @@ POST /v1/swarms/:id/members | /v1/swarms/:id/members/:memberId/stop|kill|model  
 
 ---
 
-## 6. 里程碑规划（按期建短期作战群）
+## 6. 开发历程
 
 1. **M0 无头跑通与底牌实测**
    - 接入 `vendor/minimax-code` submodule + pnpm workspace + esbuild 构建 + `ELECTRON_RUN_AS_NODE=1` 统一启动；
@@ -220,8 +183,8 @@ POST /v1/swarms/:id/members | /v1/swarms/:id/members/:memberId/stop|kill|model  
    - 实测第 7 节待确认项（主会话直调 `miniapp` 能力、agent 独立模型是否被全局 `taskModel` 覆写、`.agents/skills` 发现路径、`cli` vs `desktop` capabilityProfile 差异）。
 2. **M1 Core + 窄竖条 Electron 壳 + 纯净归档**
    - Core HTTP/SSE（主进程代理）、托盘常驻关窗续跑（H5）、窄竖条对话、看板（正在做/抽屉/小程序）、权限/问卷内嵌卡、换段自动纯净归档与检索（H1）。
-3. **M2 能力分级 + Planner + 动态点菜**
-   - 落地 `Planner`、`worker-lite`、U5（按次动态点菜 `mcpServers` + 独立模型）、能力目录注入，跑基准任务集输出 token 与成功率报告（H2、H3）。
+3. **M2 能力分级 + Planner + 按次选择 MCP**
+   - 引入 `Planner`、`worker-lite` 和能力目录。U5 支持按角色配置模型，并在每次派发时通过 `mcpServers` 指定可用服务。基准任务用于比较 token 消耗与成功率（H2、H3）。
 4. **M3 MiniApp 一期（施工态 + 隔离与安全）**
    - 落地 U1–U3、`MiniAppPresenter`、两栏施工态（每 App 独立干净上下文 + 细节 Agent 默认继承 Worker 模型）、WebContentsView 隔离、preload 桥（`message`/`window`）、回环鉴权（HTTP+WS+Host）与授权卡；非 agent 类官方插件全部通过。
 5. **M4 MiniApp 二期（Agent Gateway + 全矩阵）**
@@ -234,7 +197,9 @@ POST /v1/swarms/:id/members | /v1/swarms/:id/members/:memberId/stop|kill|model  
 
 ---
 
-## 7. M0 实测待确认项
+## 7. M0 原始问题
+
+以下问题的实测过程和结论见 [M0 运行时探针](../reports/m0-runtime-findings.md)。
 
 1. coordinator 模式下 Bunny 主会话能否直接调用 `miniapp` 工具打开小程序，还是必须通过 Core/worker。
 2. 自定义 `agent.md` 中声明的 `model` 是否会被 Bunny 全局 `taskModel` 覆盖（决定 U5 对 Planner 独立模型的补丁范围）。
