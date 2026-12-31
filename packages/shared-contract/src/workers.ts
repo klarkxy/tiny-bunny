@@ -213,19 +213,19 @@ export interface WorkerAdaptersResponse {
 /**
  * Worker-scoped SSE event union, promoted into `CoreEvent` in Wave 3.
  */
-export type WorkerCoreEvent = {
-  readonly cursor: Cursor;
-  readonly at: Timestamp;
-} & (
+export type WorkerCoreEvent =
   | {
+      readonly cursor?: Cursor;
+      readonly at: Timestamp;
       readonly type: 'worker.occupancy.changed';
       readonly occupancy: WorkerOccupancySnapshot;
     }
   | {
+      readonly cursor: Cursor;
+      readonly at: Timestamp;
       readonly type: 'worker.task.state';
       readonly taskId: string;
       readonly state: WorkerTaskState;
       readonly resolvedProfileId?: string;
       readonly fallbackFrom?: string;
-    }
-);
+    };

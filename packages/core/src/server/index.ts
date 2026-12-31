@@ -29,8 +29,12 @@ export {
   CoreEventLog,
   type CoreEventLogOptions,
   type CoreEventPayload,
+  DEFAULT_MAX_PENDING_LINES,
   formatCursor,
+  type ParsedCursor,
+  parseCursor,
   parseCursorSequence,
+  STARTUP_SEQ_MARGIN,
 } from './event-log.js';
 export {
   type CreateCoreHttpServerOptions,

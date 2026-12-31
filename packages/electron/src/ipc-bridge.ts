@@ -60,6 +60,7 @@ import type {
   ConfirmTurnOverInput,
   ConversationQueueEvent,
   CoreEvent,
+  CoreResyncRequiredEvent,
   DeleteQueuedMessageInput,
   DeliveryMode,
   DetailState,
@@ -4248,6 +4249,18 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           subscriptionId,
           event: coreEvent,
         });
+      },
+      {
+        onResyncRequired: (signal: CoreResyncRequiredEvent) => {
+          if (sender.isDestroyed()) {
+            unsubscribe();
+            return;
+          }
+          sender.send(IPC_CHANNELS.eventsResyncRequired, {
+            subscriptionId,
+            event: signal,
+          });
+        },
       },
     );
     contentsMap.set(subscriptionId, unsubscribe);

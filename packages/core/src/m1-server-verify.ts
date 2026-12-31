@@ -42,14 +42,18 @@ import {
 import { renameWithRetry } from './server/event-log.js';
 import {
   CoreEventLog,
+  formatCursor,
   getIpcDescriptorPath,
+  parseCursor,
   parseCursorSequence,
   type RuntimeLifecycleBridge,
   type RuntimeReplyBridge,
   readIpcDescriptor,
+  STARTUP_SEQ_MARGIN,
   startCoreServer,
   TinyBunnyCoreEngine,
 } from './server/index.js';
+import { HttpError } from './server/validation.js';
 
 interface RawHttpResult {
   readonly status: number;
@@ -817,7 +821,16 @@ export async function runM1ServerVerify(
       ),
     );
     await server1.engine.waitForIdle();
-    const resumeCursor = sse1.events[sse1.events.length - 1].cursor;
+    const durableSse1Events = sse1.events.filter(
+      (evt): evt is CoreEvent & { cursor: string } =>
+        typeof evt.cursor === 'string' && evt.cursor.length > 0,
+    );
+    const lastDurableSse1 = durableSse1Events[durableSse1Events.length - 1];
+    assert.ok(
+      lastDurableSse1,
+      'Expected at least one durable SSE event before disconnect',
+    );
+    const resumeCursor = lastDurableSse1.cursor;
     await sse1.close();
 
     // Emit multiple events while zero SSE clients are connected (Shell window closed).
@@ -868,9 +881,14 @@ export async function runM1ServerVerify(
     const seenCursors = new Set<string>();
     let prevSeq = resumeSeq;
     const durableEvents = sse2.events.filter(
-      (evt) => evt.type !== 'worker.occupancy.changed',
+      (evt) =>
+        evt.type !== 'worker.occupancy.changed' && evt.type !== 'message.delta',
     );
     for (const evt of durableEvents) {
+      assert.ok(
+        typeof evt.cursor === 'string' && evt.cursor.length > 0,
+        `Durable event ${evt.type} must carry a non-empty cursor`,
+      );
       assert.ok(
         !seenCursors.has(evt.cursor),
         `Duplicate cursor replayed: ${evt.cursor}`,
@@ -893,9 +911,14 @@ export async function runM1ServerVerify(
     );
     for (const occEvt of ephemeralOccupancyEvents) {
       assert.equal(
-        parseCursorSequence(occEvt.cursor),
-        prevSeq,
-        'Ephemeral occupancy frame must reuse current durable cursor without advancing seq',
+        occEvt.cursor,
+        undefined,
+        'Ephemeral occupancy frame must omit cursor',
+      );
+      assert.equal(
+        'cursor' in occEvt,
+        false,
+        'Ephemeral occupancy JSON must not include a cursor property',
       );
     }
 
@@ -966,10 +989,26 @@ export async function runM1ServerVerify(
         headers: authHeaders(server2.ownerToken, server2.port),
       })
     ).json<CoreSnapshot>();
+    assert.notEqual(
+      parseCursor(snapAfterRestart.cursor).epoch,
+      parseCursor(cursorBeforeRestart).epoch,
+      'Restart must rotate cursor epoch to force resync of stale clients',
+    );
     assert.equal(
-      snapAfterRestart.cursor,
-      cursorBeforeRestart,
-      'Event cursor must persist across restart',
+      parseCursorSequence(snapAfterRestart.cursor),
+      parseCursorSequence(cursorBeforeRestart) + STARTUP_SEQ_MARGIN,
+      'Restart cursor seq must advance by STARTUP_SEQ_MARGIN above max persisted seq',
+    );
+    const staleCursorAfterRestart = await rawHttpRequest({
+      port: server2.port,
+      method: 'GET',
+      path: `/v1/events?afterCursor=${encodeURIComponent(cursorBeforeRestart)}`,
+      headers: authHeaders(server2.ownerToken, server2.port),
+    });
+    assert.equal(
+      staleCursorAfterRestart.status,
+      409,
+      'Pre-restart cursor with stale epoch must return HTTP 409 CURSOR_RESYNC_REQUIRED',
     );
     assert.equal(snapAfterRestart.state.bunny.segmentId, segmentBeforeRestart);
     assert.equal(snapAfterRestart.state.settings.preferences.theme, 'dark');
@@ -2259,6 +2298,7 @@ export async function runM1ServerVerify(
       maxRetainedEvents: 3,
     });
     try {
+      const initialWinCursor = winServer.engine.events.currentCursor();
       for (let i = 0; i < 6; i += 1) {
         winServer.engine.events.emit({
           type: 'notice.read',
@@ -2268,7 +2308,7 @@ export async function runM1ServerVerify(
       const evictedRes = await rawHttpRequest({
         port: winServer.port,
         method: 'GET',
-        path: '/v1/events?afterCursor=ev-1',
+        path: `/v1/events?afterCursor=${encodeURIComponent(initialWinCursor)}`,
         headers: authHeaders(winServer.ownerToken, winServer.port),
       });
       assert.equal(
@@ -2277,10 +2317,14 @@ export async function runM1ServerVerify(
         'Evicted afterCursor must return 410 CURSOR_EXPIRED',
       );
 
+      const aheadCursor = formatCursor(
+        parseCursorSequence(winServer.engine.events.currentCursor()) + 9999,
+        winServer.engine.events.currentEpoch,
+      );
       const aheadRes = await rawHttpRequest({
         port: winServer.port,
         method: 'GET',
-        path: '/v1/events?afterCursor=ev-9999',
+        path: `/v1/events?afterCursor=${encodeURIComponent(aheadCursor)}`,
         headers: authHeaders(winServer.ownerToken, winServer.port),
       });
       assert.equal(
@@ -2312,6 +2356,197 @@ export async function runM1ServerVerify(
       );
     } finally {
       await winServer.close();
+    }
+
+    // 13b. WP-D: Instance-epoch cursor format, stale/legacy epoch 409, ephemeral message.delta without cursor, and pendingLines overflow -> 409
+    const wpdDir = path.join(dataDir, 'wpd-event-log-resync');
+    const wpdServer = await startCoreServer({
+      dataDir: wpdDir,
+      runtimeMode: 'offline',
+      offlineTurnDelayMs: 10,
+      writeIpcFile: false,
+      maxRetainedEvents: 3,
+    });
+    try {
+      const initCursor = wpdServer.engine.events.currentCursor();
+      assert.match(
+        initCursor,
+        /^ev-[A-Za-z0-9]+-\d+$/u,
+        `Core cursor must use epoch format ev-<epoch>-<seq>, got ${initCursor}`,
+      );
+      assert.ok(
+        parseCursorSequence(initCursor) >= 1_000,
+        `Startup cursor seq must include safety margin (>= 1000), got ${initCursor}`,
+      );
+
+      // Legacy ev-<seq> cursor and stale-epoch cursor MUST return HTTP 409 CURSOR_RESYNC_REQUIRED.
+      const legacyCursorRes = await rawHttpRequest({
+        port: wpdServer.port,
+        method: 'GET',
+        path: '/v1/events?afterCursor=ev-1',
+        headers: authHeaders(wpdServer.ownerToken, wpdServer.port),
+      });
+      assert.equal(
+        legacyCursorRes.status,
+        409,
+        'Legacy ev-<seq> cursor must return 409 CURSOR_RESYNC_REQUIRED',
+      );
+
+      const staleEpochRes = await rawHttpRequest({
+        port: wpdServer.port,
+        method: 'GET',
+        path: '/v1/events?afterCursor=ev-staleepoch00-1001',
+        headers: authHeaders(wpdServer.ownerToken, wpdServer.port),
+      });
+      assert.equal(
+        staleEpochRes.status,
+        409,
+        'Stale-epoch cursor must return 409 CURSOR_RESYNC_REQUIRED',
+      );
+
+      // Emit a durable marker, then open SSE and stream an offline wish + many ephemeral message.delta frames.
+      const durableMarker = wpdServer.engine.events.emit({
+        type: 'notice.read',
+        noticeId: 'wpd-marker-before-deltas',
+      });
+      const cursorBeforeDeltas = durableMarker.cursor;
+      const wpdSse = await openSseStream({
+        port: wpdServer.port,
+        token: wpdServer.ownerToken,
+        afterCursor: initCursor,
+      });
+      try {
+        // Trigger a real offline turn (which emits message.delta + terminal message.upsert)
+        // AND flood > maxRetainedEvents ephemeral message.delta frames.
+        for (let i = 0; i < 10; i += 1) {
+          wpdServer.engine.events.broadcastEphemeral({
+            type: 'message.delta',
+            source: { kind: 'bunny' },
+            segmentId: 'seg-wpd',
+            messageId: 'msg-wpd-flood',
+            text: `delta-${i}`,
+          });
+        }
+        const cursorAfterFlood = wpdServer.engine.events.currentCursor();
+        assert.equal(
+          cursorAfterFlood,
+          cursorBeforeDeltas,
+          'Ephemeral message.delta flood must NOT advance durable cursor',
+        );
+
+        const wishRes = await rawHttpRequest({
+          port: wpdServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(wpdServer.ownerToken, wpdServer.port),
+          body: JSON.stringify({
+            requestId: 'wpd-ephemeral-delta-req',
+            deliveryMode: 'send',
+            text: 'WP-D ephemeral delta check',
+            attachments: [],
+            folders: [],
+          }),
+        });
+        assert.equal(wishRes.status, 200);
+        await wpdSse.waitFor(
+          (evts) =>
+            evts.some(
+              (e) =>
+                e.type === 'message.upsert' &&
+                e.message.kind === 'assistant' &&
+                e.message.phase === 'final',
+            ) && evts.some((e) => e.type === 'message.delta'),
+        );
+        await wpdServer.engine.waitForIdle();
+
+        const deltaEvents = wpdSse.events.filter(
+          (e) => e.type === 'message.delta',
+        );
+        assert.ok(
+          deltaEvents.length >= 11,
+          'Connected SSE client must still receive live ephemeral message.delta frames',
+        );
+        for (const deltaEvt of deltaEvents) {
+          assert.equal(
+            deltaEvt.cursor,
+            undefined,
+            'Ephemeral message.delta frames must NOT carry a cursor',
+          );
+          assert.equal(
+            'cursor' in deltaEvt,
+            false,
+            'Ephemeral message.delta JSON must omit cursor property',
+          );
+        }
+      } finally {
+        await wpdSse.close();
+      }
+
+      // Verify durable window was NOT evicted by the 10+ ephemeral message.delta frames.
+      const windowCheckDir = path.join(dataDir, 'wpd-delta-no-evict');
+      const noEvictLog = new CoreEventLog(windowCheckDir, {
+        maxRetainedEvents: 3,
+      });
+      const baseCursor = noEvictLog.currentCursor();
+      noEvictLog.emit({ type: 'notice.read', noticeId: 'keep-1' });
+      noEvictLog.emit({ type: 'notice.read', noticeId: 'keep-2' });
+      for (let i = 0; i < 20; i += 1) {
+        noEvictLog.broadcastEphemeral({
+          type: 'message.delta',
+          source: { kind: 'bunny' },
+          segmentId: 'seg-1',
+          messageId: 'm-1',
+          text: `d-${i}`,
+        });
+      }
+      const kept = noEvictLog.listAfter(baseCursor);
+      assert.equal(
+        kept.length,
+        2,
+        'Ephemeral message.delta events must never evict durable events from retained window',
+      );
+      await noEvictLog.flush();
+      const persistedRaw = readFileSync(noEvictLog.filePath, 'utf8');
+      assert.equal(
+        persistedRaw.includes('"message.delta"'),
+        false,
+        'Ephemeral message.delta must never be persisted to events.jsonl',
+      );
+
+      // Verify pendingLines buffer cap invalidates older cursors with 409 instead of unbounded growth.
+      const overflowDir = path.join(dataDir, 'wpd-pending-overflow');
+      const overflowLog = new CoreEventLog(overflowDir, {
+        maxRetainedEvents: 50,
+        maxPendingLines: 5,
+      } as ConstructorParameters<typeof CoreEventLog>[1]);
+      // Block disk writes by creating a directory at events.jsonl so pendingLines cannot flush.
+      mkdirSync(overflowLog.filePath, { recursive: true });
+      const preOverflowCursor = overflowLog.emit({
+        type: 'notice.read',
+        noticeId: 'pre-overflow-1',
+      }).cursor;
+      for (let i = 0; i < 12; i += 1) {
+        overflowLog.emit({
+          type: 'notice.read',
+          noticeId: `overflow-${i}`,
+        });
+      }
+      assert.throws(
+        () => overflowLog.listAfter(preOverflowCursor),
+        (err: unknown) =>
+          err instanceof HttpError &&
+          err.status === 409 &&
+          err.code === 'CURSOR_RESYNC_REQUIRED',
+        'Pre-overflow cursor must fail with HTTP 409 CURSOR_RESYNC_REQUIRED after pendingLines cap exceeded',
+      );
+      rmSync(overflowLog.filePath, { recursive: true, force: true });
+      await overflowLog.flush();
+
+      pass(
+        'WP-D epoch cursors, stale/legacy 409, ephemeral message.delta without cursor, and pendingLines cap verified',
+      );
+    } finally {
+      await wpdServer.close();
     }
 
     // 14. Custom BYOK provider endpoint/models configuration, strict URL validation & persistence
@@ -5993,12 +6228,11 @@ export async function runM1ServerVerify(
     const eventLog1 = new CoreEventLog(eventLogDir, {
       maxRetainedEvents: maxRetained,
     });
+    const eventLog1StartSeq = parseCursorSequence(eventLog1.currentCursor());
     for (let i = 1; i <= totalEmitted; i += 1) {
       eventLog1.emit({
-        type: 'message.delta',
-        source: { kind: 'bunny' },
-        segmentId: 'seg-compact',
-        messageId: `msg-${i}`,
+        type: 'composer.draft.appended',
+        conversationId: `conv-${i}`,
         text: `chunk-${i}-${utf8Filler}`,
       });
     }
@@ -6023,7 +6257,15 @@ export async function runM1ServerVerify(
       'Compaction must not leave stale .tmp files behind',
     );
 
-    // Append trailing partial JSON corruption and verify reload repairs tail and restores exact retained window.
+    // Same-epoch replay within eventLog1 must return exact retained window.
+    const earliestResumable1 = formatCursor(
+      eventLog1StartSeq + totalEmitted - maxRetained,
+      eventLog1.currentEpoch,
+    );
+    const replayed1 = eventLog1.listAfter(earliestResumable1);
+    assert.equal(replayed1.length, maxRetained);
+
+    // Append trailing partial JSON corruption and verify reload repairs tail, rotates epoch, and advances seq by STARTUP_SEQ_MARGIN.
     appendFileSync(
       eventLog1.filePath,
       '{"cursor":"ev-999999","type":"notice.read"',
@@ -6032,30 +6274,50 @@ export async function runM1ServerVerify(
     const eventLog2 = new CoreEventLog(eventLogDir, {
       maxRetainedEvents: maxRetained,
     });
-    assert.equal(eventLog2.currentCursor(), `ev-${totalEmitted}`);
-    const earliestResumable = `ev-${totalEmitted - maxRetained}`;
-    const replayed = eventLog2.listAfter(earliestResumable);
-    assert.equal(replayed.length, maxRetained);
-    for (let idx = 0; idx < replayed.length; idx += 1) {
-      const expectedSeq = totalEmitted - maxRetained + 1 + idx;
-      const ev = replayed[idx];
-      assert.equal(ev?.cursor, `ev-${expectedSeq}`);
-      assert.equal(
-        ev?.type === 'message.delta' ? ev.text : '',
-        `chunk-${expectedSeq}-${utf8Filler}`,
-        `Multibyte UTF-8 payload at ev-${expectedSeq} across 64 KiB chunk boundaries must decode intact`,
-      );
-    }
+    assert.notEqual(
+      eventLog2.currentEpoch,
+      eventLog1.currentEpoch,
+      'Reloaded CoreEventLog must generate a new instance epoch',
+    );
+    assert.equal(
+      parseCursorSequence(eventLog2.currentCursor()),
+      eventLog1StartSeq + totalEmitted + STARTUP_SEQ_MARGIN,
+    );
+    assert.throws(
+      () => eventLog2.listAfter(earliestResumable1),
+      (err: unknown) =>
+        err instanceof HttpError &&
+        err.status === 409 &&
+        err.code === 'CURSOR_RESYNC_REQUIRED',
+      'Reloaded CoreEventLog must reject previous-epoch cursor with HTTP 409',
+    );
     const repairedTailRaw = readFileSync(eventLog2.filePath, 'utf8');
     assert.ok(
       repairedTailRaw.endsWith('\n'),
       'Repaired events.jsonl must end with newline',
     );
+    const repairedLines = repairedTailRaw.trim().split('\n');
     assert.equal(
-      repairedTailRaw.trim().split('\n').length,
+      repairedLines.length,
       maxRetained,
       'Trailing partial JSON corruption must be truncated on reload',
     );
+    for (let idx = 0; idx < repairedLines.length; idx += 1) {
+      const expectedOrdinal = totalEmitted - maxRetained + 1 + idx;
+      const expectedSeq = eventLog1StartSeq + expectedOrdinal;
+      const rawLine = repairedLines[idx];
+      assert.ok(rawLine, `Expected repaired line at index ${idx}`);
+      const ev = JSON.parse(rawLine) as CoreEvent;
+      assert.equal(
+        ev.cursor,
+        formatCursor(expectedSeq, eventLog1.currentEpoch),
+      );
+      assert.equal(
+        ev.type === 'composer.draft.appended' ? ev.text : '',
+        `chunk-${expectedOrdinal}-${utf8Filler}`,
+        `Multibyte UTF-8 payload at seq ${expectedSeq} across 64 KiB chunk boundaries must decode intact`,
+      );
+    }
 
     // Legacy oversized file exceeding 2 * maxRetainedEvents with missing trailing newline + corruption.
     const legacyDir = path.join(dataDir, 'event-log-legacy-compact');
@@ -6067,10 +6329,8 @@ export async function runM1ServerVerify(
         JSON.stringify({
           cursor: `ev-${i}`,
           at: '2026-01-01T00:00:00.000Z',
-          type: 'message.delta',
-          source: { kind: 'bunny' },
-          segmentId: 'seg-legacy',
-          messageId: `legacy-${i}`,
+          type: 'composer.draft.appended',
+          conversationId: `legacy-${i}`,
           text: `legacy-${i}-${utf8Filler}`,
         }),
       );
@@ -6083,7 +6343,10 @@ export async function runM1ServerVerify(
     const legacyLog = new CoreEventLog(legacyDir, {
       maxRetainedEvents: maxRetained,
     });
-    assert.equal(legacyLog.currentCursor(), `ev-${legacyCount}`);
+    assert.equal(
+      parseCursorSequence(legacyLog.currentCursor()),
+      legacyCount + STARTUP_SEQ_MARGIN,
+    );
     await legacyLog.flush();
     const legacyCompactedLines = readFileSync(legacyLog.filePath, 'utf8')
       .trim()
@@ -6097,10 +6360,17 @@ export async function runM1ServerVerify(
     const legacyReloaded = new CoreEventLog(legacyDir, {
       maxRetainedEvents: maxRetained,
     });
-    assert.equal(legacyReloaded.currentCursor(), `ev-${legacyCount}`);
     assert.equal(
-      legacyReloaded.listAfter(`ev-${legacyCount - maxRetained}`).length,
-      maxRetained,
+      parseCursorSequence(legacyReloaded.currentCursor()),
+      legacyCount + STARTUP_SEQ_MARGIN,
+    );
+    assert.throws(
+      () => legacyReloaded.listAfter(`ev-${legacyCount - maxRetained}`),
+      (err: unknown) =>
+        err instanceof HttpError &&
+        err.status === 409 &&
+        err.code === 'CURSOR_RESYNC_REQUIRED',
+      'Legacy cursor format without epoch must return 409 CURSOR_RESYNC_REQUIRED',
     );
 
     // Uneven legacy file (many short early lines + large recent lines): must not underestimate line count and skip compaction.
@@ -6125,10 +6395,8 @@ export async function runM1ServerVerify(
         JSON.stringify({
           cursor: `ev-${i}`,
           at: '2026-01-01T00:00:00.000Z',
-          type: 'message.delta',
-          source: { kind: 'bunny' },
-          segmentId: 'seg-uneven',
-          messageId: `uneven-${i}`,
+          type: 'composer.draft.appended',
+          conversationId: `uneven-${i}`,
           text: largeDeltaPayload,
         }),
       );
@@ -6141,7 +6409,10 @@ export async function runM1ServerVerify(
     const unevenLog = new CoreEventLog(unevenDir, {
       maxRetainedEvents: maxRetained,
     });
-    assert.equal(unevenLog.currentCursor(), `ev-${unevenTotalCount}`);
+    assert.equal(
+      parseCursorSequence(unevenLog.currentCursor()),
+      unevenTotalCount + STARTUP_SEQ_MARGIN,
+    );
     await unevenLog.flush();
     const unevenCompactedLines = readFileSync(unevenLog.filePath, 'utf8')
       .trim()
@@ -6202,6 +6473,8 @@ export async function runM1ServerVerify(
     const appendFailLog = new CoreEventLog(appendFailDir, {
       maxRetainedEvents: maxRetained,
     });
+    const appendStartCursor = appendFailLog.currentCursor();
+    const appendStartSeq = parseCursorSequence(appendStartCursor);
     mkdirSync(appendFailLog.filePath, { recursive: true });
     for (let i = 1; i <= 5; i += 1) {
       appendFailLog.emit({ type: 'notice.read', noticeId: `retry-${i}` });
@@ -6230,19 +6503,28 @@ export async function runM1ServerVerify(
       await new Promise((r) => setTimeout(r, 20));
     }
     await appendFailLog.flush();
-    const appendRecovered = new CoreEventLog(appendFailDir, {
-      maxRetainedEvents: maxRetained,
-    });
-    assert.equal(appendRecovered.currentCursor(), 'ev-7');
-    const recoveredEvents = appendRecovered.listAfter('ev-0');
+    const persistedRetryLines = readFileSync(appendFailLog.filePath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as CoreEvent);
     assert.equal(
-      recoveredEvents.length,
+      persistedRetryLines.length,
       7,
       'All 7 events (failed batch + mid-flight emits) must be persisted',
     );
     assert.deepEqual(
-      recoveredEvents.map((e) => e.cursor),
-      ['ev-1', 'ev-2', 'ev-3', 'ev-4', 'ev-5', 'ev-6', 'ev-7'],
+      persistedRetryLines.map((e) => e.cursor),
+      [1, 2, 3, 4, 5, 6, 7].map((n) =>
+        formatCursor(appendStartSeq + n, appendFailLog.currentEpoch),
+      ),
+    );
+    const appendRecovered = new CoreEventLog(appendFailDir, {
+      maxRetainedEvents: maxRetained,
+    });
+    assert.equal(
+      parseCursorSequence(appendRecovered.currentCursor()),
+      appendStartSeq + 7 + STARTUP_SEQ_MARGIN,
     );
 
     // Windows transient rename lock retry helper verification (EPERM / EBUSY / EACCES).
@@ -6315,14 +6597,26 @@ export async function runM1ServerVerify(
     const noNlLog = new CoreEventLog(noNlDir, {
       maxRetainedEvents: maxRetained,
     });
-    assert.equal(noNlLog.currentCursor(), 'ev-1');
+    const noNlStartSeq = parseCursorSequence(noNlLog.currentCursor());
+    assert.equal(noNlStartSeq, 1 + STARTUP_SEQ_MARGIN);
     noNlLog.emit({ type: 'notice.read', noticeId: 'n-2' });
     await noNlLog.flush();
+    const noNlLines = readFileSync(noNlLog.filePath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    assert.equal(
+      noNlLines.length,
+      2,
+      'Missing trailing newline must be repaired before appending next event',
+    );
     const noNlReloaded = new CoreEventLog(noNlDir, {
       maxRetainedEvents: maxRetained,
     });
-    assert.equal(noNlReloaded.currentCursor(), 'ev-2');
-    assert.equal(noNlReloaded.listAfter('ev-0').length, 2);
+    assert.equal(
+      parseCursorSequence(noNlReloaded.currentCursor()),
+      noNlStartSeq + 1 + STARTUP_SEQ_MARGIN,
+    );
     pass(
       'CoreEventLog compaction, tail-only reads, multibyte UTF-8 chunk boundaries, and tail repair verified',
     );

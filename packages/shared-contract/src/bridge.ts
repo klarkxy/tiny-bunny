@@ -10,7 +10,11 @@ import type {
   HistorySearchOptions,
   HistorySearchPage,
 } from './conversation.js';
-import type { CoreEvent, EventSubscription } from './events.js';
+import type {
+  CoreEvent,
+  CoreResyncRequiredEvent,
+  EventSubscription,
+} from './events.js';
 import type { Settings, SettingsChange } from './settings.js';
 import type {
   SwarmDecisionRecord,
@@ -56,6 +60,10 @@ export interface BunnyBridge {
   subscribe(
     options: EventSubscription,
     onEvent: (event: CoreEvent) => void,
+  ): () => void;
+  /** Subscribe to authoritative resync notifications when SSE hits 409/410 or Core restarts. */
+  onResyncRequired?(
+    listener: (event: CoreResyncRequiredEvent) => void,
   ): () => void;
   getSnapshot(): Promise<{ state: ShellState; cursor: string }>;
   turnOver(): Promise<void>;
