@@ -8,6 +8,7 @@ import { TINY_BUNNY_ROLE_AGENT_NAMES } from '../../agents/roles.js';
 import { canonicalizePathWithExistingAncestor } from '../../data-dir.js';
 import type { TinyBunnyRuntimeHost } from '../../runtime-host.js';
 import { HttpError } from '../../server/validation.js';
+import { detectRateLimitInfo } from '../adapters/common.js';
 import type {
   AdapterStreamEvent,
   CoreScheduleEvent,
@@ -274,6 +275,23 @@ function safeEmitStreamEvent(
   } catch {
     // Isolate observer exceptions so turn resources, locks, and permission bindings never leak.
   }
+}
+
+function maybeEmitBuiltinRateLimited(
+  hooks: WorkerDriverHooks,
+  target: BuiltinWorkerTargetSpec,
+  rawErrorText: string,
+): void {
+  const rl = detectRateLimitInfo(rawErrorText);
+  if (!rl.rateLimited) return;
+  const providerId = normalizeWorkerProviderId(target.providerId);
+  const authMode = target.authMode ?? 'api-key';
+  safeEmitStreamEvent(hooks, {
+    type: 'rate_limited',
+    bucketHint: `provider:${providerId}:${authMode}`,
+    ...(rl.retryAfterMs !== undefined ? { retryAfterMs: rl.retryAfterMs } : {}),
+    ...(rl.message ? { message: rl.message } : {}),
+  });
 }
 
 function safeEmitScheduleEvent(
@@ -839,6 +857,7 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
         `BuiltinPiWorkerDriver cannot execute target kind "${request.target.kind}".`,
       );
     }
+    const builtinTarget = request.target;
     if (request.signal?.aborted) {
       throw new HttpError(
         499,
@@ -1263,6 +1282,7 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
           await cancelRuntime('send_failed');
           const message =
             error instanceof Error ? error.message : String(error);
+          maybeEmitBuiltinRateLimited(hooks, builtinTarget, message);
           safeEmitStreamEvent(hooks, {
             type: 'turn.finished',
             status: 'failed',
@@ -1282,6 +1302,7 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
         if (!opened.ok) {
           runtimeTerminated = true;
           const error = `${opened.body.key}: ${opened.body.message}`;
+          maybeEmitBuiltinRateLimited(hooks, builtinTarget, error);
           safeEmitStreamEvent(hooks, {
             type: 'turn.finished',
             status: 'failed',
@@ -1320,6 +1341,7 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
           const update = extractStreamUpdate(step.value);
           if (update.error) {
             runtimeTerminated = true;
+            maybeEmitBuiltinRateLimited(hooks, builtinTarget, update.error);
             safeEmitStreamEvent(hooks, {
               type: 'turn.finished',
               status: 'failed',
@@ -1392,6 +1414,7 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
         // Local stream read failure does not prove runtime stopped: attempt abort before releasing.
         await cancelRuntime('stream_error');
         const message = error instanceof Error ? error.message : String(error);
+        maybeEmitBuiltinRateLimited(hooks, builtinTarget, message);
         safeEmitStreamEvent(hooks, {
           type: 'turn.finished',
           status: 'failed',

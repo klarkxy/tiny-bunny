@@ -1322,6 +1322,12 @@ export class SwarmStore {
          WHERE state = 'working'
            AND swarm_id IN (SELECT id FROM swarms WHERE status != 'active')`,
       ).run(now);
+      // Clear transient in-memory unconfirmed-cancel markers regardless of member state on shutdown.
+      db.prepare(
+        `UPDATE members
+         SET blocked_by_json = NULL, updated_at = ?
+         WHERE blocked_by_json = '["unconfirmed-cancel"]'`,
+      ).run(now);
       return {
         revertedDeliveries: delRes.changes,
         pausedMembers: memRes.changes,
@@ -1363,6 +1369,12 @@ export class SwarmStore {
              active_run_id = NULL, queue_position = NULL, blocked_by_json = NULL, updated_at = ?
          WHERE state = 'working'
            AND swarm_id IN (SELECT id FROM swarms WHERE status != 'active')`,
+      ).run(now);
+      // Clear stale in-memory unconfirmed-cancel markers from a previous Core process.
+      db.prepare(
+        `UPDATE members
+         SET blocked_by_json = NULL, updated_at = ?
+         WHERE blocked_by_json = '["unconfirmed-cancel"]'`,
       ).run(now);
       const decRes = db
         .prepare(

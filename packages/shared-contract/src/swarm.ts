@@ -234,7 +234,7 @@ export type SwarmCoreEvent = {
   | {
       readonly type: 'swarm.monitor.alert';
       readonly swarmId: string;
-      readonly reason: 'ping-pong' | 'stall';
+      readonly reason: 'ping-pong' | 'stall' | 'scheduler-error';
       readonly detail: string;
     }
 );

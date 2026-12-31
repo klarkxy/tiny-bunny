@@ -209,7 +209,18 @@ export interface WorkerProfilesUpdateInput {
   >;
 }
 
-export type WorkerConcurrencyUpdateInput = Partial<WorkerConcurrencyConfig>;
+export type WorkerLimitRecordUpdate = Readonly<Record<string, number | null>>;
+
+export interface WorkerConcurrencyUpdateInput {
+  readonly globalMaxConcurrent?: number;
+  readonly backendLimits?: WorkerLimitRecordUpdate;
+  readonly adapterLimits?: WorkerLimitRecordUpdate;
+  readonly providerAuthLimits?: WorkerLimitRecordUpdate;
+  readonly modelLimits?: WorkerLimitRecordUpdate;
+  readonly profileLimits?: WorkerLimitRecordUpdate;
+  readonly externalPoolMaxProcesses?: number;
+  readonly externalPoolIdleTtlMs?: number;
+}
 
 export interface WorkerAdaptersResponse {
   /** Strictly Renderer-safe public adapter probes (never includes `resolvedExecutable`). */

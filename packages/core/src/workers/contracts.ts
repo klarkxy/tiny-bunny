@@ -9,9 +9,10 @@ import type {
 
 /**
  * Policy governing how concurrency slots behave while a worker pauses awaiting user approval/input.
- * - `'release-all'`: release every held bucket while waiting; reacquire atomically on resume (default for builtin).
- * - `'release-llm-keep-process'`: release quota buckets (`global`, `backend`, `provider`, `model`, `profile`)
- *   while retaining process & workspace buckets (`external-pool`, `adapter`, `workspace`).
+ * - `'release-llm-keep-process'` / `'release-all'`: release LLM/quota buckets (`global`, `backend`,
+ *   `provider`, `model`, `profile`) while ALWAYS retaining process & workspace buckets
+ *   (`external-pool`, `adapter`, `workspace`) so same-directory write locks and live processes
+ *   never contend during approval pauses. Reacquires released buckets atomically on resume.
  * - `'hold-all'`: keep every held bucket until run exit.
  */
 export type WaitingSlotPolicy =
@@ -295,8 +296,12 @@ export interface WorkerRunResult {
 export interface WorkerRunHandle {
   readonly runId: string;
   readonly sessionId?: string;
+  /** Optional OS process ID for external worker runs (used by unconfirmed-cancel liveness reaper). */
+  readonly pid?: number;
   readonly done: Promise<WorkerRunResult>;
   cancel(reason?: string): Promise<{ readonly confirmed: boolean }>;
+  /** Optional forced process-tree termination hook (used when an unconfirmed cancel exceeds max age). */
+  terminateTree?(reason?: string): Promise<{ readonly confirmed: boolean }>;
 }
 
 export interface WorkerTurnRequest {
