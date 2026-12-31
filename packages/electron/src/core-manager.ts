@@ -428,6 +428,38 @@ function findEnclosingGitRepoRoot(dirPath: string): string | undefined {
 let cachedAppRepoRoot: string | null | undefined;
 
 /**
+ * Walks upward from `startDir` looking for the enclosing Tiny Bunny repository root
+ * (a directory containing both `.git` and a `package.json` with `"name": "tiny-bunny"`).
+ * Unrelated enclosing Git repositories are ignored and return `undefined`.
+ */
+export function resolveAppRepoRootFromDir(
+  startDir: string,
+): string | undefined {
+  let current = canonicalizePathWithExistingAncestor(startDir);
+  for (;;) {
+    if (existsSync(path.join(current, '.git'))) {
+      const pkgPath = path.join(current, 'package.json');
+      if (existsSync(pkgPath)) {
+        try {
+          const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+            name?: unknown;
+          };
+          if (pkg.name === 'tiny-bunny') {
+            return current;
+          }
+        } catch {
+          // Ignore unreadable package.json and continue walking upward.
+        }
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return undefined;
+}
+
+/**
  * Resolves the enclosing Tiny Bunny source repository root when running unpackaged
  * from a Git checkout (returns `undefined` in packaged builds outside any checkout).
  */
@@ -436,32 +468,11 @@ function resolveAppRepoRoot(): string | undefined {
     return cachedAppRepoRoot ?? undefined;
   }
   try {
-    let current = canonicalizePathWithExistingAncestor(
+    const resolved = resolveAppRepoRootFromDir(
       path.dirname(fileURLToPath(import.meta.url)),
     );
-    for (;;) {
-      if (existsSync(path.join(current, '.git'))) {
-        const pkgPath = path.join(current, 'package.json');
-        if (existsSync(pkgPath)) {
-          try {
-            const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
-              name?: unknown;
-            };
-            if (pkg.name === 'tiny-bunny') {
-              cachedAppRepoRoot = current;
-              return current;
-            }
-          } catch {
-            // Fall through if package.json is unreadable.
-          }
-        }
-        cachedAppRepoRoot = current;
-        return current;
-      }
-      const parent = path.dirname(current);
-      if (parent === current) break;
-      current = parent;
-    }
+    cachedAppRepoRoot = resolved ?? null;
+    return resolved;
   } catch {
     // Ignore path resolution failures in packaged/virtual environments.
   }

@@ -4406,11 +4406,14 @@ async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
   mkdirSync(path.join(ticksDataDir, 'workers'), { recursive: true });
   const killedPids: number[] = [];
 
-  // Persist 4 synthetic active-runs entries covering:
-  //  - exact tick match despite large ms drift -> MUST kill (ticks win over ms!)
-  //  - 1-tick mismatch despite identical ms -> MUST skip as pid-reused!
+  // Persist 5 synthetic active-runs entries covering:
+  //  - same bootId + exact tick match despite large ms drift -> MUST kill (ticks win over NTP/ms drift!)
+  //  - same bootId + 1-tick mismatch despite identical ms -> MUST skip as pid-reused!
+  //  - different bootId (host reboot!) + identical PID & ticks -> MUST skip as pid-reused (NEVER kill!)
   //  - dead/reused owner detected via ownerStartTicks mismatch -> MUST allow orphan kill!
   //  - legacy entry without processStartTicks -> MUST remain backward compatible via processStartTimeMs!
+  const CURRENT_BOOT_ID = 'boot-uuid-current-2027';
+  const PREVIOUS_BOOT_ID = 'boot-uuid-previous-2026';
   writeFileSync(
     path.join(ticksDataDir, 'workers', 'active-runs.json'),
     JSON.stringify({
@@ -4422,6 +4425,7 @@ async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
           processStartTimeMs: 1_700_000_000_000,
           processStartTimeSource: 'os',
           processStartTicks: 123_456,
+          linuxBootId: CURRENT_BOOT_ID,
           ownership: 'per-run',
           startedAt: new Date(1_700_000_000_000).toISOString(),
         },
@@ -4431,6 +4435,17 @@ async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
           processStartTimeMs: 1_700_000_000_000,
           processStartTimeSource: 'os',
           processStartTicks: 222_222,
+          linuxBootId: CURRENT_BOOT_ID,
+          ownership: 'per-run',
+          startedAt: new Date(1_700_000_000_000).toISOString(),
+        },
+        {
+          runId: 'cross-reboot-same-ticks',
+          pid: 51005,
+          processStartTimeMs: 1_700_000_000_000,
+          processStartTimeSource: 'os',
+          processStartTicks: 555_555,
+          linuxBootId: PREVIOUS_BOOT_ID,
           ownership: 'per-run',
           startedAt: new Date(1_700_000_000_000).toISOString(),
         },
@@ -4440,6 +4455,7 @@ async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
           processStartTimeMs: 1_700_000_000_000,
           processStartTimeSource: 'os',
           processStartTicks: 333_333,
+          linuxBootId: CURRENT_BOOT_ID,
           ownerPid: 59999,
           ownerStartTimeMs: 1_700_000_000_000,
           ownerStartTicks: 888_888,
@@ -4459,21 +4475,23 @@ async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
     'utf8',
   );
 
-  const livePids = new Set([51001, 51002, 51003, 51004, 59999]);
+  const livePids = new Set([51001, 51002, 51003, 51004, 51005, 59999]);
   const tickPm = new WindowsSafeProcessManager({
     dataDir: ticksDataDir,
     isPidAlive: (pid) => livePids.has(pid),
-    // Deliberately return huge ms drift for 51001 and exact ms for 51002 to prove ticks govern on Linux!
+    // Deliberately return huge ms drift for 51001 and exact ms for 51002 to prove ticks + bootId govern!
     queryProcessStartTimeMs: async (pid) => {
       if (pid === 51001) return 1_700_000_999_999;
       if (pid === 51002) return 1_700_000_000_000;
       if (pid === 51004) return 1_700_000_000_010;
       return 1_700_000_000_000;
     },
+    queryLinuxBootId: () => CURRENT_BOOT_ID,
     queryLinuxProcessStartTicks: (pid) => {
-      if (pid === 51001) return 123_456; // exact match
+      if (pid === 51001) return 123_456; // exact match in same boot
       if (pid === 51002) return 222_223; // +1 tick -> reused PID!
-      if (pid === 51003) return 333_333; // exact match
+      if (pid === 51003) return 333_333; // exact match in same boot
+      if (pid === 51005) return 555_555; // identical ticks, but different bootId!
       if (pid === 59999) return 999_999; // owner PID reused!
       return undefined;
     },
@@ -4488,12 +4506,17 @@ async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
   assert.equal(
     byId.get('tick-exact-match'),
     'killed',
-    'Exact raw start-tick match must kill orphan even when ms conversion drifted',
+    'Exact raw start-tick match in same boot must kill orphan even when ms conversion drifted',
   );
   assert.equal(
     byId.get('tick-1-drift-reused'),
     'skipped-pid-reused',
     'Even a 1-tick mismatch must refuse kill as PID reuse',
+  );
+  assert.equal(
+    byId.get('cross-reboot-same-ticks'),
+    'skipped-pid-reused',
+    'Host reboot (linuxBootId mismatch) must refuse kill even if PID and start ticks coincide',
   );
   assert.equal(
     byId.get('owner-tick-reused-orphan'),
@@ -4510,11 +4533,12 @@ async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
     [51001, 51003, 51004],
   );
 
-  // Verify spawn persists raw `processStartTicks` and `ownerStartTicks` into active-runs.json.
+  // Verify spawn persists raw `processStartTicks`, `ownerStartTicks`, and `linuxBootId` into active-runs.json.
   const spawnTicksDir = path.join(eRoot, 'linux-ticks-spawn');
   mkdirSync(spawnTicksDir, { recursive: true });
   const spawnPm = new WindowsSafeProcessManager({
     dataDir: spawnTicksDir,
+    queryLinuxBootId: () => CURRENT_BOOT_ID,
     queryLinuxProcessStartTicks: (pid) =>
       pid === process.pid ? 777_001 : 777_002,
   });
@@ -4532,6 +4556,7 @@ async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
     assert.equal(rec.processStartTimeSource, 'os');
     assert.equal(rec.processStartTicks, 777_002);
     assert.equal(rec.ownerStartTicks, 777_001);
+    assert.equal(rec.linuxBootId, CURRENT_BOOT_ID);
   } finally {
     await handle.terminateTree('test-cleanup');
   }

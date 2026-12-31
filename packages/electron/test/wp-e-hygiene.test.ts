@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -17,6 +17,7 @@ import {
 import {
   assertSafeElectronDataDir,
   CoreManager,
+  resolveAppRepoRootFromDir,
   resolveElectronDataDir,
   resolveShellFallbackDataDir,
 } from '../src/core-manager.ts';
@@ -159,9 +160,26 @@ describe('WP-E Electron hygiene (dataDir, two-step turn-over compat, IPC gating,
 
     // An unrelated user Git repository MUST still be permitted by assertSafeElectronDataDir
     // (used when users grant their own repos or import local plugins),
-    // but MUST be rejected by resolveElectronDataDir for Core dataDir!
+    // and resolveAppRepoRootFromDir MUST ignore non-tiny-bunny enclosing Git repos!
     const userRepo = makeTempDir('tb-user-git-repo-');
     execFileSync('git', ['init', '--quiet'], { cwd: userRepo });
+    writeFileSync(
+      path.join(userRepo, 'package.json'),
+      JSON.stringify({ name: 'some-other-repo' }),
+      'utf8',
+    );
+    const nestedAppDir = path.join(userRepo, 'tools', 'installed-copy');
+    mkdirSync(nestedAppDir, { recursive: true });
+    assert.equal(
+      resolveAppRepoRootFromDir(nestedAppDir),
+      undefined,
+      'resolveAppRepoRootFromDir must ignore enclosing Git repos whose package.json name is not tiny-bunny',
+    );
+    assert.equal(
+      resolveAppRepoRootFromDir(testDir)?.toLowerCase(),
+      appRepoRoot.toLowerCase(),
+      'resolveAppRepoRootFromDir must find the enclosing tiny-bunny checkout root',
+    );
     assert.equal(
       assertSafeElectronDataDir(userRepo).toLowerCase(),
       path.resolve(userRepo).toLowerCase(),

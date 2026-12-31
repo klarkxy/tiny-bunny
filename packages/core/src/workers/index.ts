@@ -151,6 +151,7 @@ export {
   DEFAULT_STDERR_RING_BYTES,
   defaultIsPidAlive,
   defaultKillProcessTree,
+  defaultQueryLinuxBootId,
   defaultQueryLinuxProcessStartTicks,
   defaultQueryProcessStartTimeMs,
   type ManagedProcessExit,
