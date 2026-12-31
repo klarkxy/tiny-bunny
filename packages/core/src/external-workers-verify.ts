@@ -4099,6 +4099,11 @@ process.stdin.on('end', () => {
       'HTTP_PROXY must be preserved in child env whitelist',
     );
     assert.equal(
+      hasEnvKeyCaseAware(geminiDump.env, 'DO_NOT_TRACK'),
+      true,
+      'DO_NOT_TRACK zero-telemetry opt-out must be preserved in child env whitelist',
+    );
+    assert.equal(
       hasEnvKeyCaseAware(geminiDump.env, 'GEMINI_API_KEY'),
       true,
       'Declared passthrough key GEMINI_API_KEY must pass through to Gemini adapter',
@@ -4224,7 +4229,11 @@ process.stdin.on('end', () => {
       ['-cshell_environment_policy.inherit=all'],
       ['-c', 'shell_environment_policy.ignore_default_excludes=true'],
       ['-c', 'shell_environment_policy.include_only=[]'],
+      ['-c', 'shell_environment_policy.include_only=["*"]'],
+      ['-c', 'shell_environment_policy.include_only=["PATH","*"]'],
       ['-c', 'shell_environment_policy={inherit="all"}'],
+      ['-c', 'shell_environment_policy["inherit"]=all'],
+      ['-c', 'shell_environment_policy."inherit"=all'],
       ['-c', 'shell_environment_policy.set.FOO=bar'],
     ];
     for (const args of forbiddenWeakeningCases) {
@@ -4361,6 +4370,199 @@ process.stdin.on('end', () => {
         `Claude BYOK child env MUST NOT contain ${forbiddenForClaudeByok}`,
       );
     }
+
+    // 6. Claude cloud-IAM passes Bedrock/AWS vars while stripping ANTHROPIC_API_KEY / OPENAI_API_KEY / Core vars!
+    savedHostEnv.set(
+      'CLAUDE_CODE_USE_BEDROCK',
+      process.env.CLAUDE_CODE_USE_BEDROCK,
+    );
+    savedHostEnv.set('AWS_REGION', process.env.AWS_REGION);
+    process.env.CLAUDE_CODE_USE_BEDROCK = '1';
+    process.env.AWS_REGION = 'us-west-2';
+    const claudeIamRes = await (
+      await claudeEnvDump.startTurn(
+        {
+          runId: 'wp-a1-claude-iam-env',
+          profileId: 'claude-iam-env-test',
+          prompt: 'dump env',
+          workspaceDir: wpDir,
+          access: 'read',
+          target: {
+            kind: 'external',
+            backendId: 'cli-ndjson:claude',
+            authMode: 'cloud-iam',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      )
+    ).done;
+    assert.equal(claudeIamRes.status, 'completed', claudeIamRes.error);
+    const claudeIamDump = JSON.parse(claudeIamRes.text ?? '{}') as {
+      env: Record<string, string | undefined>;
+    };
+    assert.equal(
+      hasEnvKeyCaseAware(claudeIamDump.env, 'CLAUDE_CODE_USE_BEDROCK'),
+      true,
+      'Claude cloud-IAM must receive CLAUDE_CODE_USE_BEDROCK',
+    );
+    assert.equal(
+      hasEnvKeyCaseAware(claudeIamDump.env, 'AWS_REGION'),
+      true,
+      'Claude cloud-IAM must receive AWS_REGION',
+    );
+    for (const forbiddenForClaudeIam of [
+      'ANTHROPIC_API_KEY',
+      'OPENAI_API_KEY',
+      'GEMINI_API_KEY',
+      'MINIMAX_API_KEY',
+      'TINY_BUNNY_DATA_DIR',
+    ]) {
+      assert.equal(
+        hasEnvKeyCaseAware(claudeIamDump.env, forbiddenForClaudeIam),
+        false,
+        `Claude cloud-IAM child env MUST NOT contain ${forbiddenForClaudeIam}`,
+      );
+    }
+
+    // 7. `acp:agy` and `acp:opencode` pass only their declared passthroughEnvKeys (no cross-provider leakage)!
+    savedHostEnv.set('AGY_CUSTOM_TOKEN', process.env.AGY_CUSTOM_TOKEN);
+    savedHostEnv.set('OPENCODE_CONFIG_DIR', process.env.OPENCODE_CONFIG_DIR);
+    process.env.AGY_CUSTOM_TOKEN = 'agy-secret-token';
+    process.env.OPENCODE_CONFIG_DIR = path.join(wpDir, 'opencode-cfg');
+
+    const agyAcp = new AcpWorkerAdapter({
+      backendId: 'acp:agy',
+      processManager: pm,
+      commandOverride: {
+        command: fakeAcpCodex.command,
+        nodeExecutable: fakeAcpCodex.nodeExecutable,
+        env: { FAKE_ACP_MODE: 'dump_env_and_argv' },
+      },
+    });
+    const agyRes = await (
+      await agyAcp.startTurn(
+        {
+          runId: 'wp-a1-agy-env',
+          profileId: 'agy-env-test',
+          prompt: 'dump env',
+          workspaceDir: wpDir,
+          access: 'read',
+          target: {
+            kind: 'external',
+            backendId: 'acp:agy',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      )
+    ).done;
+    assert.equal(agyRes.status, 'completed', agyRes.error);
+    const agyDump = JSON.parse(agyRes.text ?? '{}') as {
+      env: Record<string, string | undefined>;
+    };
+    assert.equal(
+      hasEnvKeyCaseAware(agyDump.env, 'AGY_CUSTOM_TOKEN'),
+      true,
+      'acp:agy must receive AGY_* passthrough env vars',
+    );
+    assert.equal(
+      hasEnvKeyCaseAware(agyDump.env, 'GEMINI_API_KEY'),
+      true,
+      'acp:agy must receive GEMINI_API_KEY',
+    );
+    for (const forbiddenForAgy of [
+      'OPENAI_API_KEY',
+      'ANTHROPIC_API_KEY',
+      'OPENCODE_CONFIG_DIR',
+      'MINIMAX_API_KEY',
+      'TINY_BUNNY_DATA_DIR',
+    ]) {
+      assert.equal(
+        hasEnvKeyCaseAware(agyDump.env, forbiddenForAgy),
+        false,
+        `acp:agy child env MUST NOT contain ${forbiddenForAgy}`,
+      );
+    }
+
+    const opencodeAcp = new AcpWorkerAdapter({
+      backendId: 'acp:opencode',
+      processManager: pm,
+      commandOverride: {
+        command: fakeAcpCodex.command,
+        nodeExecutable: fakeAcpCodex.nodeExecutable,
+        env: { FAKE_ACP_MODE: 'dump_env_and_argv' },
+      },
+    });
+    const opencodeRes = await (
+      await opencodeAcp.startTurn(
+        {
+          runId: 'wp-a1-opencode-env',
+          profileId: 'opencode-env-test',
+          prompt: 'dump env',
+          workspaceDir: wpDir,
+          access: 'read',
+          target: {
+            kind: 'external',
+            backendId: 'acp:opencode',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      )
+    ).done;
+    assert.equal(opencodeRes.status, 'completed', opencodeRes.error);
+    const opencodeDump = JSON.parse(opencodeRes.text ?? '{}') as {
+      env: Record<string, string | undefined>;
+    };
+    assert.equal(
+      hasEnvKeyCaseAware(opencodeDump.env, 'OPENCODE_CONFIG_DIR'),
+      true,
+      'acp:opencode must receive OPENCODE_* passthrough env vars',
+    );
+    for (const forbiddenForOpenCode of [
+      'OPENAI_API_KEY',
+      'ANTHROPIC_API_KEY',
+      'GEMINI_API_KEY',
+      'AGY_CUSTOM_TOKEN',
+      'MINIMAX_API_KEY',
+      'TINY_BUNNY_DATA_DIR',
+    ]) {
+      assert.equal(
+        hasEnvKeyCaseAware(opencodeDump.env, forbiddenForOpenCode),
+        false,
+        `acp:opencode child env MUST NOT contain ${forbiddenForOpenCode}`,
+      );
+    }
+
+    // 8. Verify native adapters also declare their expected passthroughEnvKeys.
+    const codexNativeAdapter = new CodexAppServerAdapter({
+      processManager: pm,
+    });
+    assert.ok(
+      codexNativeAdapter.passthroughEnvKeys.includes('OPENAI_API_KEY') &&
+        codexNativeAdapter.passthroughEnvKeys.includes('CODEX_*'),
+      'CodexAppServerAdapter must declare OPENAI_API_KEY and CODEX_* passthrough keys',
+    );
+    const claudeNativeAdapter = new ClaudeBareAdapter({
+      processManager: pm,
+    });
+    assert.ok(
+      claudeNativeAdapter.passthroughEnvKeys.includes('ANTHROPIC_API_KEY') &&
+        claudeNativeAdapter.passthroughEnvKeys.includes('CLAUDE_CODE_USE_*') &&
+        !claudeNativeAdapter.passthroughEnvKeys.includes(
+          'CLAUDE_CODE_OAUTH_TOKEN',
+        ),
+      'ClaudeBareAdapter must declare BYOK + cloud-IAM keys without OAuth tokens',
+    );
   } finally {
     for (const [k, prev] of savedHostEnv.entries()) {
       if (prev === undefined) {

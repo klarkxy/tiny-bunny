@@ -144,8 +144,9 @@ export interface WorkerSettings {
     Record<string, WorkerBuiltinProfileOverride>
   >;
   /**
-   * Optional explicit base directory for isolated worker/swarm Git worktrees.
+   * Optional explicit absolute base directory for isolated worker/swarm Git worktrees.
    * Defaults to `<parent of dataDir>/<basename(dataDir)>-worktrees` outside `dataDir`.
+   * Applied on Core startup; changes take effect after restarting Core.
    */
   readonly worktreeRoot?: string;
 }

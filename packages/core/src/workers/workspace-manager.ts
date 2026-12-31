@@ -401,9 +401,17 @@ export function resolveDefaultWorktreeBaseRoot(safeDataDir: string): string {
   const parent = path.dirname(safeDataDir);
   const base = path.basename(safeDataDir);
   if (!base || parent === safeDataDir) {
-    return path.join(os.tmpdir(), 'tiny-bunny-worktrees');
+    const digest = createHash('sha256')
+      .update(normalizeAlreadyResolved(safeDataDir))
+      .digest('hex')
+      .slice(0, 12);
+    return path.join(os.tmpdir(), `tiny-bunny-worktrees-${digest}`);
   }
   return path.join(parent, `${base}-worktrees`);
+}
+
+function hasPathTraversalSegments(rawPath: string): boolean {
+  return rawPath.split(/[\\/]+/u).some((segment) => segment === '..');
 }
 
 export function resolveSafeWorktreeBaseRoot(
@@ -418,6 +426,17 @@ export function resolveSafeWorktreeBaseRoot(
       400,
       'FORBIDDEN_WORKTREE_ROOT',
       'Worktree root path must not contain null bytes.',
+    );
+  }
+  if (
+    explicitOverride &&
+    (!path.isAbsolute(explicitOverride) ||
+      hasPathTraversalSegments(explicitOverride))
+  ) {
+    throw new HttpError(
+      400,
+      'FORBIDDEN_WORKTREE_ROOT',
+      `Explicit worktree root "${explicitOverride}" must be an absolute path without ".." segments.`,
     );
   }
   const resolved = canonicalizePathWithExistingAncestor(candidate);
@@ -812,21 +831,19 @@ export class WorkspaceManager {
     options?: { readonly migrateLegacy?: boolean },
   ): TrackedRecordLookup {
     this.assertBaseRootUnchanged();
-    const primary = this.lookupTrackedRecordInRoot(
-      this.baseRoot,
-      worktreePath,
-      {
+    if (isResolvedPathStrictlyInside(worktreePath, this.baseRoot)) {
+      return this.lookupTrackedRecordInRoot(this.baseRoot, worktreePath, {
         migrateLegacyRegistry: options?.migrateLegacy,
-      },
-    );
-    if (primary.record || primary.metadataError) {
-      return primary;
+      });
     }
 
-    // Backwards-compatibility fallback for pre-WP-A1 `.worktree-meta` / `.worktrees-registry.json`
-    // stored under legacy `<dataDir>/worktrees`.
+    // Backwards-compatibility fallback for pre-WP-A1 worktrees & `.worktree-meta` /
+    // `.worktrees-registry.json` stored under legacy `<dataDir>/worktrees`.
     const legacyRoot = this.resolveSafeLegacyWorktreeRootIfPresent();
-    if (!legacyRoot) {
+    if (
+      !legacyRoot ||
+      !isResolvedPathStrictlyInside(worktreePath, legacyRoot)
+    ) {
       return {};
     }
     return this.lookupTrackedRecordInRoot(legacyRoot, worktreePath);
@@ -906,9 +923,12 @@ export class WorkspaceManager {
 
   private removeTrackedRecord(worktreePath: string): void {
     this.assertBaseRootUnchanged();
-    this.removeTrackedRecordInRoot(this.baseRoot, worktreePath);
+    if (isResolvedPathStrictlyInside(worktreePath, this.baseRoot)) {
+      this.removeTrackedRecordInRoot(this.baseRoot, worktreePath);
+      return;
+    }
     const legacyRoot = this.resolveSafeLegacyWorktreeRootIfPresent();
-    if (legacyRoot) {
+    if (legacyRoot && isResolvedPathStrictlyInside(worktreePath, legacyRoot)) {
       this.removeTrackedRecordInRoot(legacyRoot, worktreePath);
     }
   }
@@ -1675,7 +1695,12 @@ export class WorkspaceManager {
         }
       }
     }
-    const legacyRoot = this.resolveSafeLegacyWorktreeRootIfPresent();
+    let legacyRoot: string | undefined;
+    try {
+      legacyRoot = this.resolveSafeLegacyWorktreeRootIfPresent();
+    } catch {
+      legacyRoot = undefined;
+    }
     if (legacyRoot) {
       for (const entry of readdirSync(legacyRoot, { withFileTypes: true })) {
         if (entry.isDirectory() && entry.name !== WORKTREE_META_DIRNAME) {

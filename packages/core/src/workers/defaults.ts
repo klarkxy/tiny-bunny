@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type {
   AuthMode,
   BuiltinWorkerTargetSpec,
@@ -1043,6 +1044,16 @@ export function validateBuiltinProfileOverrides(
   return out;
 }
 
+function isSafeAbsoluteWorktreeRoot(candidate: string): boolean {
+  if (candidate.length > 512 || /[\r\n\0]/u.test(candidate)) {
+    return false;
+  }
+  if (!path.isAbsolute(candidate)) {
+    return false;
+  }
+  return !candidate.split(/[\\/]+/u).some((segment) => segment === '..');
+}
+
 function validateOptionalWorktreeRoot(raw: unknown): string | undefined {
   if (raw === undefined) return undefined;
   if (typeof raw !== 'string') {
@@ -1054,11 +1065,11 @@ function validateOptionalWorktreeRoot(raw: unknown): string | undefined {
   }
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  if (trimmed.length > 512 || /[\r\n\0]/u.test(trimmed)) {
+  if (!isSafeAbsoluteWorktreeRoot(trimmed)) {
     throw new HttpError(
       400,
       'VALIDATION_ERROR',
-      'workers.worktreeRoot must be a safe single-line path string (<= 512 chars).',
+      'workers.worktreeRoot must be an absolute single-line path without ".." segments (<= 512 chars).',
     );
   }
   return trimmed;
@@ -1248,7 +1259,7 @@ export function sanitizeStoredWorkerSettings(raw: unknown): WorkerSettings {
   let worktreeRoot: string | undefined;
   if (typeof raw.worktreeRoot === 'string') {
     const trimmed = raw.worktreeRoot.trim();
-    if (trimmed && trimmed.length <= 512 && !/[\r\n\0]/u.test(trimmed)) {
+    if (trimmed && isSafeAbsoluteWorktreeRoot(trimmed)) {
       worktreeRoot = trimmed;
     }
   }

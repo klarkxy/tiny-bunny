@@ -284,6 +284,7 @@ export const BASE_CHILD_ENV_WHITELIST_KEYS = [
   'TZ',
   'TERM',
   'SHELL',
+  'DO_NOT_TRACK',
   'USER',
   'USERNAME',
   'LOGNAME',

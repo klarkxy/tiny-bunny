@@ -1457,29 +1457,83 @@ const GEMINI_FORBIDDEN_EXTRA_FLAGS = new Set([
   '--approval-mode',
 ]);
 
-function isNonEmptyTomlArrayLiteral(rawVal: string): boolean {
+function parseTomlStringArrayLiteral(
+  rawVal: string,
+): readonly string[] | undefined {
   const trimmed = rawVal.trim();
   if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) {
-    return false;
+    return undefined;
   }
   const inner = trimmed.slice(1, -1).trim();
-  return inner.length > 0;
+  if (inner.length === 0) {
+    return [];
+  }
+  // Parse comma-separated quoted TOML strings strictly (rejects unquoted/malformed elements).
+  const items: string[] = [];
+  let i = 0;
+  while (i < inner.length) {
+    while (i < inner.length && /\s/u.test(inner[i] ?? '')) i += 1;
+    if (i >= inner.length) break;
+    const quote = inner[i];
+    if (quote !== '"' && quote !== "'") return undefined;
+    i += 1;
+    let value = '';
+    let closed = false;
+    while (i < inner.length) {
+      const ch = inner[i];
+      if (quote === '"' && ch === '\\') {
+        if (i + 1 >= inner.length) return undefined;
+        value += inner[i + 1] ?? '';
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        closed = true;
+        i += 1;
+        break;
+      }
+      value += ch;
+      i += 1;
+    }
+    if (!closed) return undefined;
+    items.push(value);
+    while (i < inner.length && /\s/u.test(inner[i] ?? '')) i += 1;
+    if (i < inner.length) {
+      if (inner[i] !== ',') return undefined;
+      i += 1;
+    }
+  }
+  return items;
 }
+
+const SAFE_EXACT_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 
 /**
  * Allows strictly tightening `shell_environment_policy.*` overrides while rejecting any
- * weakening or unverifiable table/injection overrides.
+ * weakening, wildcard widening, quoted/bracketed key syntax bypasses, or unverifiable table overrides.
  */
 function isForbiddenShellEnvironmentPolicyOverride(
   normalizedKey: string,
   rawVal: string | undefined,
 ): boolean {
-  // Reject bare/table assignment (`shell_environment_policy={...}`) because arbitrary inline TOML
-  // tables could weaken `inherit`, `ignore_default_excludes`, or inject variables via `set`.
   if (normalizedKey === 'shell_environment_policy') {
     return true;
   }
-  if (!normalizedKey.startsWith('shell_environment_policy.')) {
+  // Catch any variant targeting `shell_environment_policy` (including bracketed/quoted forms like
+  // `shell_environment_policy["inherit"]` or `shell_environment_policy."inherit"`).
+  if (
+    normalizedKey.startsWith('shell_environment_policy') &&
+    !/^[a-z0-9_]/u.test(
+      normalizedKey.slice(
+        'shell_environment_policy'.length,
+        'shell_environment_policy'.length + 1,
+      ),
+    )
+  ) {
+    if (!normalizedKey.startsWith('shell_environment_policy.')) {
+      return true;
+    }
+  } else {
     return false;
   }
   if (rawVal === undefined) {
@@ -1498,10 +1552,20 @@ function isForbiddenShellEnvironmentPolicyOverride(
   if (subKey === 'ignore_default_excludes') {
     return unquotedLower !== 'false';
   }
-  if (subKey === 'exclude' || subKey === 'include_only') {
-    return !isNonEmptyTomlArrayLiteral(rawVal);
+  if (subKey === 'exclude') {
+    const items = parseTomlStringArrayLiteral(rawVal);
+    return !items || items.length === 0 || items.some((s) => !s.trim());
   }
-  // Fail closed on `set.*`, `experimental_use_profile`, or any unknown subkey.
+  if (subKey === 'include_only') {
+    // Require explicit non-empty exact env var names (reject `[]`, `["*"]`, or wildcard widening).
+    const items = parseTomlStringArrayLiteral(rawVal);
+    return (
+      !items ||
+      items.length === 0 ||
+      items.some((s) => !SAFE_EXACT_ENV_NAME_RE.test(s))
+    );
+  }
+  // Fail closed on `set.*`, `experimental_use_profile`, quoted subkeys, or any unknown subkey.
   return true;
 }
 

@@ -1364,6 +1364,35 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
       err instanceof HttpError && err.code === 'FORBIDDEN_WORKTREE_ROOT',
     'Explicit worktreeBaseRoot inside dataDir must be rejected',
   );
+  assert.throws(
+    () =>
+      new WorkspaceManager({
+        dataDir,
+        worktreeBaseRoot: 'relative-worktrees',
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'FORBIDDEN_WORKTREE_ROOT',
+    'Relative explicit worktreeBaseRoot must be rejected',
+  );
+  assert.throws(
+    () =>
+      validateWorkerSettings({
+        ...createDefaultWorkerSettings(),
+        worktreeRoot: 'relative-worktrees',
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+    'Relative workers.worktreeRoot must be rejected by validateWorkerSettings',
+  );
+  const sanitizedRelWorktreeRoot = sanitizeStoredWorkerSettings({
+    ...createDefaultWorkerSettings(),
+    worktreeRoot: 'relative-worktrees',
+  });
+  assert.equal(
+    sanitizedRelWorktreeRoot.worktreeRoot,
+    undefined,
+    'sanitizeStoredWorkerSettings must drop relative workers.worktreeRoot',
+  );
 
   // Backward-compatible legacy `<dataDir>/worktrees/.worktree-meta` lookup & cleanup
   const legacyRootDir = path.join(dataDir, 'legacy-wt-compat');
@@ -1490,6 +1519,52 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
   assert.equal(legacyCleaned.removed, true);
   assert.equal(existsSync(legacyWtPath), false);
   assert.equal(existsSync(legacyMetaFile), false);
+
+  // Even if legacy `<dataDir>/worktrees` is replaced with a symlink/junction,
+  // creating/inspecting/cleaning a worktree under the NEW sibling baseRoot MUST succeed cleanly,
+  // while accessing a path under the symlinked legacy dir MUST fail closed!
+  rmSync(legacyWorktreesDir, { recursive: true, force: true });
+  const symlinkEscapeTarget = path.join(
+    legacyRootDir,
+    'outside-symlink-target',
+  );
+  mkdirSync(symlinkEscapeTarget, { recursive: true });
+  symlinkSync(
+    symlinkEscapeTarget,
+    legacyWorktreesDir,
+    process.platform === 'win32' ? 'junction' : 'dir',
+  );
+  const newRootWt = legacyWm.createWorktree({
+    ownerId: 'new-root-ok',
+    label: 'clean',
+    sourcePath: legacyRepoDir,
+  });
+  const newRootCleaned = legacyWm.cleanupWorktree({
+    kind: 'share',
+    path: newRootWt.path,
+    sourcePath: legacyRepoDir,
+    baseRevision: newRootWt.baseRevision,
+    branch: newRootWt.branch,
+    lifecycle: 'retained',
+    hasActiveOwner: false,
+  });
+  assert.equal(
+    newRootCleaned.removed,
+    true,
+    'Symlinked legacy <dataDir>/worktrees must not break cleanup of worktrees in the new baseRoot',
+  );
+  assert.throws(
+    () =>
+      legacyWm.inspectSafety({
+        kind: 'share',
+        path: path.join(legacyWorktreesDir, 'wt-escaped'),
+        lifecycle: 'retained',
+        hasActiveOwner: false,
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'FORBIDDEN_WORKTREE_METADATA',
+    'Inspecting a path under symlinked legacy <dataDir>/worktrees must fail closed',
+  );
 }
 
 async function testWindowsSafeProcessManager(dataDir: string): Promise<void> {
