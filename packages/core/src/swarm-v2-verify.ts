@@ -1969,13 +1969,13 @@ async function testReadOnlyUnavailableDriverAndExternalDriver(
   };
   const extMissingDriverProfile: WorkerProfile = {
     id: 'ext-codex-missing',
-    name: 'Codex ACP (Unwired)',
+    name: 'Codex Native (Unwired)',
     enabled: true,
     roleHint: 'worker',
     costTier: 'medium',
     target: {
       kind: 'external',
-      backendId: 'acp:codex',
+      backendId: 'native:codex-app-server',
       authMode: 'api-key',
       access: 'read-write',
       sandboxMode: 'workspace-write',
@@ -2000,7 +2000,7 @@ async function testReadOnlyUnavailableDriverAndExternalDriver(
         checkedAt: new Date().toISOString(),
       },
       {
-        backendId: 'acp:codex',
+        backendId: 'native:codex-app-server',
         available: true,
         healthy: true,
         authStatus: 'ready',
@@ -2012,10 +2012,10 @@ async function testReadOnlyUnavailableDriverAndExternalDriver(
   });
   await workerService.probeAdaptersPublic();
   // Remove stub adapters so missing-driver fail-closed test truly has ZERO driver/adapter!
-  workerService.unregisterExternalAdapter('acp:codex');
+  workerService.unregisterExternalAdapter('native:codex-app-server');
   workerService.unregisterExternalAdapter('acp:gemini');
   // Re-register probe-healthy external profiles via custom registry wrapper or re-register probes:
-  // Re-register adapters where acp:codex has NO driver via resolver (we unregister after probe, so instead keep probe healthy via custom externalDriverResolver!).
+  // Re-register adapters where native:codex-app-server has NO driver via resolver (we unregister after probe, so instead keep probe healthy via custom externalDriverResolver!).
   const stubGeminiAdapter: ExternalAgentAdapter = {
     backendId: 'acp:gemini',
     waitingSlotPolicy: 'release-llm-keep-process',
@@ -2035,11 +2035,11 @@ async function testReadOnlyUnavailableDriverAndExternalDriver(
     dispose: async () => undefined,
   };
   const stubCodexAdapter: ExternalAgentAdapter = {
-    backendId: 'acp:codex',
+    backendId: 'native:codex-app-server',
     waitingSlotPolicy: 'release-llm-keep-process',
     processOwnership: 'per-session',
     probe: async () => ({
-      backendId: 'acp:codex',
+      backendId: 'native:codex-app-server',
       available: true,
       healthy: true,
       authStatus: 'ready',
@@ -2742,13 +2742,13 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
     const dir4 = path.join(rootDir, 'suite11-switch-ext');
     const extClaude: WorkerProfile = {
       id: 'ext-claude-acp',
-      name: 'Claude ACP',
+      name: 'Agy ACP',
       enabled: true,
       roleHint: 'worker',
       costTier: 'medium',
       target: {
         kind: 'external',
-        backendId: 'acp:claude',
+        backendId: 'acp:agy',
         authMode: 'api-key',
         access: 'read-write',
         sandboxMode: 'workspace-write',
@@ -2756,14 +2756,14 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
       },
     };
     const extCodex: WorkerProfile = {
-      id: 'ext-codex-acp',
-      name: 'Codex ACP',
+      id: 'ext-gemini-acp',
+      name: 'Gemini ACP',
       enabled: true,
       roleHint: 'worker',
       costTier: 'medium',
       target: {
         kind: 'external',
-        backendId: 'acp:codex',
+        backendId: 'acp:gemini',
         authMode: 'api-key',
         access: 'read-write',
         sandboxMode: 'workspace-write',
@@ -2778,7 +2778,7 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
       workerSettings: settings4,
       externalProbes: [
         {
-          backendId: 'acp:claude',
+          backendId: 'acp:agy',
           available: true,
           healthy: true,
           authStatus: 'ready',
@@ -2787,7 +2787,7 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
           checkedAt: new Date().toISOString(),
         },
         {
-          backendId: 'acp:codex',
+          backendId: 'acp:gemini',
           available: true,
           healthy: true,
           authStatus: 'ready',
@@ -2857,14 +2857,14 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
       const team4 = swarm4.startSwarm({
         mode: 'team',
         title: 'Switch Race & Ext Reset',
-        goal: 'Test switch lock and acp:claude -> acp:codex session reset',
+        goal: 'Test switch lock and acp:agy -> acp:gemini session reset',
       });
       await swarm4.waitForIdle(3_000);
 
-      // Part 4a: acp:claude -> acp:codex (both external-acp) MUST reset runtimeSessionId!
+      // Part 4a: acp:agy -> acp:gemini (both external-acp) MUST reset runtimeSessionId!
       const extAdded = swarm4.addMembers(team4.swarm.id, {
         name: 'ext-dev',
-        brief: 'Run on claude',
+        brief: 'Run on agy',
         profileId: 'ext-claude-acp',
       });
       await swarm4.waitForIdle(3_000);
@@ -2872,19 +2872,19 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
       assert.ok(extDevId);
       assert.equal(
         swarm4.store.getMemberInternal(extDevId)?.runtimeSessionId,
-        'ext-sess-acp:claude',
+        'ext-sess-acp:agy',
       );
 
       const switchedExt = await swarm4.switchMemberModel(
         team4.swarm.id,
         extDevId,
-        { profileId: 'ext-codex-acp' },
+        { profileId: 'ext-gemini-acp' },
       );
-      assert.equal(switchedExt.profileId, 'ext-codex-acp');
+      assert.equal(switchedExt.profileId, 'ext-gemini-acp');
       assert.equal(
         switchedExt.runtimeSessionId,
         undefined,
-        'Switching acp:claude -> acp:codex MUST clear stale runtimeSessionId',
+        'Switching acp:agy -> acp:gemini MUST clear stale runtimeSessionId',
       );
 
       // Part 4b: Concurrent switchMemberModel while slow selectModel is in flight rejects 409 MEMBER_BUSY!

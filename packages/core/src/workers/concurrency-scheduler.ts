@@ -117,11 +117,12 @@ interface ActiveLeaseRecord {
   pendingResumePromise?: Promise<readonly string[]>;
 }
 
-export function classifyBackendKind(target: WorkerTargetSpec): string {
+export function classifyBackendKind(
+  target: WorkerTargetSpec,
+): 'builtin' | 'external-acp' | 'external-native' {
   if (target.kind === 'builtin') return 'builtin';
   if (target.backendId.startsWith('acp:')) return 'external-acp';
-  if (target.backendId.startsWith('native:')) return 'external-native';
-  return 'external-cli';
+  return 'external-native';
 }
 
 export function normalizeWorkspaceLockKey(workspaceDir: string): string {

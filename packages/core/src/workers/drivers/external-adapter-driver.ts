@@ -574,7 +574,7 @@ interface ActiveExternalTurn {
 /**
  * Unified `ExternalAgentWorkerDriver` (`kind: 'external'`):
  * - Dispatches external worker targets cleanly to registered `ExternalAgentAdapter` instances
- *   (`acp:*`, `native:codex-app-server`, `native:claude-sdk`, `cli-ndjson:*`).
+ *   (`acp:agy`, `acp:gemini`, `acp:opencode`, `native:codex-app-server`, `native:claude-sdk`).
  * - Enforces `wrapPermissionGate(effectiveAccess, hooks)` (read-only hard deny + single-source approval).
  * - Coordinates `waitingSlotPolicy` (`suspendForWaiting` / `resumeFromWaiting`) around human approval pauses.
  * - Throttles & truncates noisy `tool.output` payloads and sanitizes all `diff.updated` paths/secrets.

@@ -11,12 +11,6 @@ export {
   DEFAULT_CLAUDE_MAX_TURNS,
 } from './claude-bare-adapter.js';
 export {
-  CLI_NDJSON_DESCRIPTORS,
-  CliNdjsonAdapter,
-  type CliNdjsonAdapterOptions,
-  type CliNdjsonBackendId,
-} from './cli-ndjson-adapter.js';
-export {
   CodexAppServerAdapter,
   type CodexAppServerAdapterOptions,
   type CodexWorkerRunHandle,
@@ -40,8 +34,7 @@ export {
   CLAUDE_PASSTHROUGH_ENV_KEYS,
   CODEX_PASSTHROUGH_ENV_KEYS,
   createJsonRpcStdioBridge,
-  DEFAULT_ACP_INIT_COLD_TIMEOUT_MS,
-  DEFAULT_ACP_INIT_WARM_TIMEOUT_MS,
+  DEFAULT_ACP_INIT_TIMEOUT_MS,
   DEFAULT_DIAGNOSTIC_RING_BYTES,
   DEFAULT_PERMISSION_TIMEOUT_MS,
   DEFAULT_PROBE_VERSION_TIMEOUT_MS,
@@ -68,7 +61,6 @@ export {
   type ProbeExternalCommandOptions,
   probeExternalCommand,
   redactWorkerText,
-  resolveAdapterPassthroughEnvKeys,
   resolveAgyCommandCandidate,
   resolveEffectiveAccess,
   resolveEffectiveProcessEnv,
@@ -77,7 +69,6 @@ export {
 export {
   createDefaultExternalAdapters,
   DEFAULT_ACP_BACKEND_IDS,
-  DEFAULT_CLI_NDJSON_BACKEND_IDS,
   type DefaultExternalAdaptersOptions,
   type ExternalAdapterRegistrar,
   registerDefaultExternalAdapters,

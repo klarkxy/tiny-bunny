@@ -98,15 +98,15 @@ const VALID_APPROVAL_POLICIES = new Set<WorkerApprovalPolicy>([
 const VALID_EXTERNAL_BACKENDS = new Set<ExternalBackendId>([
   'acp:agy',
   'acp:gemini',
-  'acp:claude',
-  'acp:codex',
   'acp:opencode',
   'native:claude-sdk',
   'native:codex-app-server',
-  'cli-ndjson:agy',
-  'cli-ndjson:codex',
-  'cli-ndjson:claude',
-  'cli-ndjson:gemini',
+]);
+
+const VALID_BACKEND_KINDS = new Set([
+  'builtin',
+  'external-acp',
+  'external-native',
 ]);
 
 const VALID_SWARM_MODES = new Set<SwarmMode>(['direct-worker', 'team']);
@@ -304,6 +304,7 @@ function assertConcurrencyInt(
 function assertLimitRecord(
   value: unknown,
   field: string,
+  allowedKeys?: ReadonlySet<string>,
 ): Record<string, number | null> {
   if (!isPlainRecord(value)) {
     throw new Error(`Invalid ${field}: expected plain object.`);
@@ -319,9 +320,13 @@ function assertLimitRecord(
       !key ||
       key.length > 160 ||
       FORBIDDEN_RECORD_KEYS.has(key) ||
-      /[\r\n\0]/u.test(key)
+      /[\r\n\0]/u.test(key) ||
+      (allowedKeys && !allowedKeys.has(key))
     ) {
-      throw new Error(`Invalid ${field} key "${rawKey}".`);
+      const hint = allowedKeys
+        ? ` Allowed keys: ${Array.from(allowedKeys).join(', ')}.`
+        : '';
+      throw new Error(`Invalid ${field} key "${rawKey}".${hint}`);
     }
     const parsedVal =
       rawVal === null
@@ -390,10 +395,18 @@ export function assertWorkerConcurrencyUpdateInput(
     );
   }
   if (raw.backendLimits !== undefined) {
-    out.backendLimits = assertLimitRecord(raw.backendLimits, 'backendLimits');
+    out.backendLimits = assertLimitRecord(
+      raw.backendLimits,
+      'backendLimits',
+      VALID_BACKEND_KINDS,
+    );
   }
   if (raw.adapterLimits !== undefined) {
-    out.adapterLimits = assertLimitRecord(raw.adapterLimits, 'adapterLimits');
+    out.adapterLimits = assertLimitRecord(
+      raw.adapterLimits,
+      'adapterLimits',
+      VALID_EXTERNAL_BACKENDS,
+    );
   }
   if (raw.providerAuthLimits !== undefined) {
     out.providerAuthLimits = assertLimitRecord(

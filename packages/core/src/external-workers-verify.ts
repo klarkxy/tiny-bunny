@@ -27,7 +27,6 @@ import {
   type AdapterStreamEvent,
   assertSafeExtraArgsForBackend,
   ClaudeBareAdapter,
-  CliNdjsonAdapter,
   CodexAppServerAdapter,
   createDefaultWorkerConcurrencyConfig,
   createDefaultWorkerSettings,
@@ -36,10 +35,14 @@ import {
   ExternalAgentWorkerDriver,
   ExternalProcessPool,
   isMutatingToolRequest,
+  isValidExternalBackendId,
   type ManagedProcessHandle,
   normalizeSafeRelativePath,
+  sanitizeStoredWorkerSettings,
   synthesizeFallbackWorktreeDiff,
   toPublicExternalWorkerProbe,
+  validateWorkerConcurrencyConfig,
+  validateWorkerProfile,
   WindowsSafeProcessManager,
   WorkerConcurrencyScheduler,
   type WorkerDriverHooks,
@@ -260,7 +263,7 @@ if (process.env.FAKE_ACP_EMIT_BANNER === '1') {
 const app = agent({ name: 'fake-acp-server' });
 let currentModel = 'gemini-2.5-flash';
 let currentEffort = 'medium';
-let currentMode = mode === 'claude_auto_mode' ? 'auto' : 'workspace-write';
+let currentMode = 'workspace-write';
 let receivedClientCaps = null;
 let receivedMcpServers = [];
 const cancelledSessions = new Set();
@@ -289,22 +292,7 @@ app.onRequest(AGENT_METHODS.session_new, ({ params }) => {
   const configOptions =
     mode === 'no_config_32601'
       ? undefined
-      : mode === 'claude_auto_mode'
-        ? [
-            {
-              id: 'mode',
-              name: 'Mode',
-              type: 'select',
-              category: 'mode',
-              currentValue: currentMode,
-              options: [
-                { value: 'auto', name: 'Auto' },
-                { value: 'default', name: 'Default' },
-                { value: 'https://agentclientprotocol.com/protocol/session-modes#plan', name: 'Plan' },
-              ],
-            },
-          ]
-        : [
+      : [
             {
               id: 'model',
               name: 'Model',
@@ -770,6 +758,24 @@ rl.on('line', (line) => {
       return;
     }
 
+    if (promptText.includes('DUMP_ENV_AND_ARGV')) {
+      send({
+        jsonrpc: '2.0',
+        method: 'item/agentMessage/delta',
+        params: {
+          threadId,
+          turnId,
+          delta: JSON.stringify({ argv, env: process.env }),
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'turn/completed',
+        params: { threadId, turn: { id: turnId, status: 'completed' } },
+      });
+      return;
+    }
+
     if (promptText.includes('IGNORE_INTERRUPT')) {
       const state = { threadId, turnId, ignoreInterrupt: true, done: false };
       activeTurns.set(turnId, state);
@@ -901,6 +907,20 @@ rl.on('line', async (line) => {
     handledInitial = true;
     emit({ type: 'system', subtype: 'init', session_id: 'claude-sess-1', model: 'claude-sonnet-4-6' });
 
+    if (mode === 'dump_env') {
+      const payload = JSON.stringify({ argv, env: process.env });
+      emit({ type: 'stream_event', event: { delta: { type: 'text_delta', text: payload } } });
+      emit({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: payload,
+        total_cost_usd: 0.0,
+      });
+      process.exit(0);
+      return;
+    }
+
     if (mode === 'circuit_breaker') {
       for (let i = 1; i <= 8; i += 1) {
         emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'turn-' + i + ' ' }] } });
@@ -953,38 +973,6 @@ rl.on('line', async (line) => {
     });
     process.exit(0);
   }
-});
-`;
-}
-
-function createFakeCliNdjsonScript(): string {
-  return `
-const argv = process.argv.slice(2);
-if (argv.includes('--version')) {
-  process.stdout.write('fake-cli 1.0.0\\n');
-  process.exit(0);
-}
-
-const mode = process.env.FAKE_CLI_MODE || 'normal';
-let stdinData = '';
-let stdinEnded = false;
-
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk) => {
-  stdinData += chunk;
-});
-process.stdin.on('end', () => {
-  stdinEnded = true;
-  if (mode === 'hang_for_cancel') {
-    process.stdout.write(JSON.stringify({ type: 'text.delta', text: 'running...' }) + '\\n');
-    setInterval(() => {}, 1000);
-    return;
-  }
-  process.stdout.write('ignored non-json line\\n');
-  process.stdout.write(JSON.stringify({ type: 'system', session_id: 'ndjson-1' }) + '\\n');
-  process.stdout.write(JSON.stringify({ type: 'text.delta', text: 'EOF=' + stdinEnded + ';PROMPT=' + stdinData.trim() + ';BARE=' + argv.includes('--bare') + ';ARGV=' + JSON.stringify(argv) }) + '\\n');
-  process.stdout.write(JSON.stringify({ type: 'usage', input_tokens: 40, output_tokens: 15 }) + '\\n');
-  process.exit(0);
 });
 `;
 }
@@ -1397,43 +1385,7 @@ async function testAcpWorkerAdapterEndToEnd(
     assert.equal(scheduler.getOccupancySnapshot().globalActive, 0);
     assert.equal(scheduler.getOccupancySnapshot().waitingCount, 0);
 
-    // 1g. Compliance check on `acp:claude`: HARD REJECT `local-cli-session`!
-    const claudeAcpAdapter = new AcpWorkerAdapter({
-      backendId: 'acp:claude',
-      processManager,
-      commandOverride: {
-        command: fakeBin.command,
-        baseArgs: fakeBin.baseArgs,
-        nodeExecutable: fakeBin.nodeExecutable,
-      },
-    });
-    await assert.rejects(
-      () =>
-        claudeAcpAdapter.startTurn(
-          {
-            runId: 'acp-claude-oauth-reject',
-            profileId: 'claude-bad',
-            prompt: 'Should reject',
-            workspaceDir: workDir,
-            access: 'read',
-            target: {
-              kind: 'external',
-              backendId: 'acp:claude',
-              authMode: 'local-cli-session',
-              access: 'read',
-              sandboxMode: 'read-only',
-              approvalPolicy: 'read-only',
-            },
-          },
-          { requestPermission: async () => 'deny' },
-        ),
-      (err: unknown) =>
-        err instanceof HttpError &&
-        err.status === 403 &&
-        err.code === 'CLAUDE_CONSUMER_OAUTH_FORBIDDEN',
-    );
-
-    // 1h. Non-billable probe through .cmd shim returns version without leaking path in public DTO!
+    // 1g. Non-billable probe through .cmd shim returns version without leaking path in public DTO!
     const rawProbe = await adapter.probe();
     assert.equal(rawProbe.available, true);
     assert.equal(rawProbe.healthy, true);
@@ -1441,7 +1393,7 @@ async function testAcpWorkerAdapterEndToEnd(
     const pubProbe = toPublicExternalWorkerProbe(rawProbe);
     assert.equal('resolvedExecutable' in pubProbe, false);
 
-    // 1i. ADE benchmark defenses (#343):
+    // 1h. ADE benchmark defenses (#343):
     //   - `session/load` replay suppression + mixed grouped/ungrouped `config_option_update` normalization
     const loadAdapter = new AcpWorkerAdapter({
       backendId: 'acp:agy',
@@ -1483,49 +1435,6 @@ async function testAcpWorkerAdapterEndToEnd(
       loadRes.effectiveModel?.modelId,
       'gemini-2.5-pro',
       'Normalized mixed grouped/ungrouped config_option_update must update effectiveModel cleanly',
-    );
-
-    //   - `acp:claude` overrides silent `auto` default mode to `default` when `host-interactive`
-    const claudeAutoAdapter = new AcpWorkerAdapter({
-      backendId: 'acp:claude',
-      processManager,
-      commandOverride: {
-        command: fakeBin.command,
-        baseArgs: fakeBin.baseArgs,
-        nodeExecutable: fakeBin.nodeExecutable,
-        env: {
-          FAKE_ACP_MODE: 'claude_auto_mode',
-          ANTHROPIC_API_KEY: 'sk-ant-valid-byok-key-9876543210',
-        },
-      },
-    });
-    const claudeAutoHandle = await claudeAutoAdapter.startTurn(
-      {
-        runId: 'acp-claude-default-mode',
-        profileId: 'claude-safe',
-        prompt: 'Verify default mode override',
-        workspaceDir: workDir,
-        access: 'read-write',
-        target: {
-          kind: 'external',
-          backendId: 'acp:claude',
-          authMode: 'api-key',
-          access: 'read-write',
-          sandboxMode: 'workspace-write',
-          approvalPolicy: 'host-interactive',
-        },
-      },
-      { requestPermission: async () => 'deny' },
-    );
-    const claudeAutoRes = await claudeAutoHandle.done;
-    assert.equal(
-      claudeAutoRes.status,
-      'completed',
-      `claude auto-mode test failed: ${claudeAutoRes.error}`,
-    );
-    assert.ok(
-      claudeAutoRes.text?.includes(':default:'),
-      `claude-agent-acp must switch out of auto -> default under host-interactive, got: ${claudeAutoRes.text}`,
     );
 
     //   - `acp:gemini` JSON-RPC 401 -> AUTH_REQUIRED & 429 -> rate_limited
@@ -1632,7 +1541,6 @@ async function testAcpWorkerAdapterEndToEnd(
       processManager,
       commandOverride: {
         command: ideShimPath,
-        runVersionProbe: false,
       },
     });
     const ideShimProbe = await ideShimAdapter.probe();
@@ -2092,7 +2000,7 @@ async function testClaudeBareComplianceAndCircuitBreaker(
       profileId: 'codex-1',
       target: {
         kind: 'external',
-        backendId: 'acp:codex',
+        backendId: 'native:codex-app-server',
         authMode: 'api-key',
         access: 'read',
         sandboxMode: 'read-only',
@@ -2109,127 +2017,6 @@ async function testClaudeBareComplianceAndCircuitBreaker(
     scheduler.dispose();
   } finally {
     await processManager.disposeAll('test_claude_done');
-  }
-}
-
-async function testCliNdjsonOneShotAndCancel(tempRoot: string): Promise<void> {
-  const workDir = path.join(tempRoot, 'cli-ndjson-test');
-  const binDir = path.join(tempRoot, 'cli-ndjson-bins');
-  mkdirSync(workDir, { recursive: true });
-  mkdirSync(binDir, { recursive: true });
-
-  const processManager = new WindowsSafeProcessManager({
-    dataDir: path.join(tempRoot, 'cli-ndjson-data'),
-  });
-  const fakeCli = writeFakeExecutable(
-    binDir,
-    'fake-cli',
-    createFakeCliNdjsonScript(),
-    { wrapCmdShimOnWin: true },
-  );
-
-  try {
-    // 1. One-shot prompt with immediate stdin EOF + `--bare` compliance on `cli-ndjson:claude`
-    const claudeNdjson = new CliNdjsonAdapter({
-      backendId: 'cli-ndjson:claude',
-      processManager,
-      commandOverride: {
-        command: fakeCli.command,
-        baseArgs: fakeCli.baseArgs,
-        nodeExecutable: fakeCli.nodeExecutable,
-        env: { ANTHROPIC_API_KEY: 'sk-ant-valid-byok-key-9876543210' },
-      },
-    });
-    await assert.rejects(
-      () =>
-        claudeNdjson.startTurn(
-          {
-            runId: 'cli-claude-oauth-reject',
-            profileId: 'cli-claude-bad',
-            prompt: 'Reject oauth',
-            workspaceDir: workDir,
-            access: 'read',
-            target: {
-              kind: 'external',
-              backendId: 'cli-ndjson:claude',
-              authMode: 'local-cli-session',
-              access: 'read',
-              sandboxMode: 'read-only',
-              approvalPolicy: 'read-only',
-            },
-          },
-          { requestPermission: async () => 'deny' },
-        ),
-      (err: unknown) =>
-        err instanceof HttpError &&
-        err.status === 403 &&
-        err.code === 'CLAUDE_CONSUMER_OAUTH_FORBIDDEN',
-    );
-
-    const h1 = await claudeNdjson.startTurn(
-      {
-        runId: 'cli-claude-ok',
-        profileId: 'cli-claude',
-        prompt: 'hello one-shot',
-        workspaceDir: workDir,
-        access: 'read-write',
-        target: {
-          kind: 'external',
-          backendId: 'cli-ndjson:claude',
-          authMode: 'api-key',
-          access: 'read-write',
-          sandboxMode: 'workspace-write',
-          approvalPolicy: 'host-interactive',
-        },
-      },
-      { requestPermission: async () => 'deny' },
-    );
-    const res1 = await h1.done;
-    assert.equal(res1.status, 'completed', `CLI NDJSON failed: ${res1.error}`);
-    assert.ok(
-      res1.text?.startsWith('EOF=true;PROMPT=hello one-shot;BARE=true;ARGV='),
-      `Unexpected CLI NDJSON output: ${res1.text}`,
-    );
-    assert.equal(res1.usage?.inputTokens, 40);
-    assert.equal(res1.usage?.outputTokens, 15);
-
-    // 2. Cancel triggers confirmed tree kill
-    const hangCli = new CliNdjsonAdapter({
-      backendId: 'cli-ndjson:gemini',
-      processManager,
-      cancelGraceMs: 250,
-      commandOverride: {
-        command: fakeCli.command,
-        baseArgs: fakeCli.baseArgs,
-        nodeExecutable: fakeCli.nodeExecutable,
-        env: { FAKE_CLI_MODE: 'hang_for_cancel' },
-      },
-    });
-    const h2 = await hangCli.startTurn(
-      {
-        runId: 'cli-gemini-cancel',
-        profileId: 'cli-gemini',
-        prompt: 'hang',
-        workspaceDir: workDir,
-        access: 'read',
-        target: {
-          kind: 'external',
-          backendId: 'cli-ndjson:gemini',
-          authMode: 'api-key',
-          access: 'read',
-          sandboxMode: 'read-only',
-          approvalPolicy: 'read-only',
-        },
-      },
-      { requestPermission: async () => 'deny' },
-    );
-    await new Promise((r) => setTimeout(r, 80));
-    const cancelRes = await h2.cancel('stop_cli');
-    assert.equal(cancelRes.confirmed, true);
-    const res2 = await h2.done;
-    assert.equal(res2.status, 'aborted');
-  } finally {
-    await processManager.disposeAll('test_cli_ndjson_done');
   }
 }
 
@@ -2254,21 +2041,20 @@ async function testDriverFallbackDiffRedactionAndLeakChecks(
   // Synthetic adapter that writes workspace files (including secrets, binary, oversized)
   // and emits noisy tool output, WITHOUT emitting any explicit `diff.updated`.
   const syntheticWriterAdapter: ExternalAgentAdapter = {
-    backendId: 'acp:codex',
+    backendId: 'native:codex-app-server',
     waitingSlotPolicy: 'release-llm-keep-process',
-    processOwnership: 'per-session',
+    processOwnership: 'pooled-daemon',
     probe: async () => ({
-      backendId: 'acp:codex',
+      backendId: 'native:codex-app-server',
       available: true,
       healthy: true,
       authStatus: 'ready',
       supportsDynamicModel: true,
       supportsEffort: true,
       checkedAt: new Date().toISOString(),
-      resolvedExecutable:
-        'C:\\Users\\alice\\AppData\\Roaming\\npm\\codex-acp.cmd',
+      resolvedExecutable: 'C:\\Users\\alice\\AppData\\Roaming\\npm\\codex.cmd',
       reason:
-        'Spawn warning at C:\\Users\\alice\\AppData\\Roaming\\npm\\codex-acp.cmd',
+        'Spawn warning at C:\\Users\\alice\\AppData\\Roaming\\npm\\codex.cmd',
     }),
     startTurn: async (req, hooks) => {
       const done = (async () => {
@@ -2343,7 +2129,7 @@ async function testDriverFallbackDiffRedactionAndLeakChecks(
 
   const driver = new ExternalAgentWorkerDriver({
     getAdapter: (id) =>
-      id === 'acp:codex' ? syntheticWriterAdapter : undefined,
+      id === 'native:codex-app-server' ? syntheticWriterAdapter : undefined,
     toolOutputThrottleMs: 10,
     maxToolOutputBytesPerEvent: 512,
     maxToolOutputBytesPerTool: 1024,
@@ -2360,7 +2146,7 @@ async function testDriverFallbackDiffRedactionAndLeakChecks(
       access: 'read-write',
       target: {
         kind: 'external',
-        backendId: 'acp:codex',
+        backendId: 'native:codex-app-server',
         authMode: 'api-key',
         access: 'read-write',
         sandboxMode: 'workspace-write',
@@ -2505,30 +2291,22 @@ async function testWorkerServiceDefaultAdaptersAndProbeSmoke(
   };
 
   // Use an empty PATH override per adapter so probe() is fast, 100% deterministic,
-  // non-billable, and tests real read-only probe wiring across all 11 registered adapters.
+  // non-billable, and tests real read-only probe wiring across all 5 registered adapters.
   const emptyBinDir = path.join(tempRoot, 'empty-path');
   mkdirSync(emptyBinDir, { recursive: true });
   const expectedBackends: readonly ExternalBackendId[] = [
     'acp:agy',
-    'acp:claude',
-    'acp:codex',
     'acp:gemini',
     'acp:opencode',
-    'cli-ndjson:agy',
-    'cli-ndjson:claude',
-    'cli-ndjson:codex',
-    'cli-ndjson:gemini',
     'native:claude-sdk',
     'native:codex-app-server',
   ];
-  const commandOverrides: Record<
-    string,
-    { env: Record<string, string>; runVersionProbe: boolean }
+  const commandOverrides: Partial<
+    Record<ExternalBackendId, { env: Record<string, string> }>
   > = {};
   for (const id of expectedBackends) {
     commandOverrides[id] = {
       env: { PATH: emptyBinDir, Path: emptyBinDir },
-      runVersionProbe: false,
     };
   }
 
@@ -2556,10 +2334,11 @@ async function testWorkerServiceDefaultAdaptersAndProbeSmoke(
     const registeredIds = service
       .listExternalAdapters()
       .map((a) => a.backendId);
+    assert.equal(registeredIds.length, 5);
     assert.deepEqual(registeredIds, expectedBackends);
 
     const probes = await service.probeAdaptersPublic();
-    assert.equal(probes.length, 11);
+    assert.equal(probes.length, 5);
     for (const probe of probes) {
       assert.equal('resolvedExecutable' in probe, false);
       const json = JSON.stringify(probe);
@@ -2567,11 +2346,7 @@ async function testWorkerServiceDefaultAdaptersAndProbeSmoke(
         !json.includes(emptyBinDir),
         `Probe DTO must not leak temp/host paths: ${json}`,
       );
-      if (
-        probe.backendId === 'acp:claude' ||
-        probe.backendId === 'native:claude-sdk' ||
-        probe.backendId === 'cli-ndjson:claude'
-      ) {
+      if (probe.backendId === 'native:claude-sdk') {
         assert.equal(
           probe.authStatus,
           'unauthenticated',
@@ -2579,6 +2354,153 @@ async function testWorkerServiceDefaultAdaptersAndProbeSmoke(
         );
       }
     }
+
+    // WP-G: deleted backend IDs & 'external-cli' must be rejected by validation and sanitized cleanly on load.
+    const deletedBackends = [
+      'acp:claude',
+      'acp:codex',
+      'cli-ndjson:agy',
+      'cli-ndjson:codex',
+      'cli-ndjson:claude',
+      'cli-ndjson:gemini',
+    ] as const;
+    for (const deletedId of deletedBackends) {
+      assert.equal(
+        isValidExternalBackendId(deletedId),
+        false,
+        `Deleted backend "${deletedId}" must fail isValidExternalBackendId`,
+      );
+      assert.throws(
+        () =>
+          validateWorkerProfile({
+            id: 'legacy-removed',
+            name: 'Legacy Removed',
+            enabled: true,
+            roleHint: 'worker',
+            costTier: 'low',
+            target: {
+              kind: 'external',
+              backendId: deletedId,
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          }),
+        (err: unknown) =>
+          err instanceof HttpError &&
+          err.status === 400 &&
+          err.code === 'VALIDATION_ERROR',
+        `Deleted backend "${deletedId}" must be rejected by validateWorkerProfile`,
+      );
+      assert.throws(
+        () =>
+          validateWorkerConcurrencyConfig({
+            adapterLimits: { [deletedId]: 2 },
+          }),
+        (err: unknown) =>
+          err instanceof HttpError &&
+          err.status === 400 &&
+          err.code === 'VALIDATION_ERROR',
+        `Deleted backend "${deletedId}" must be rejected in adapterLimits`,
+      );
+    }
+    assert.throws(
+      () =>
+        validateWorkerConcurrencyConfig({
+          backendLimits: { 'external-cli': 2 },
+        }),
+      (err: unknown) =>
+        err instanceof HttpError &&
+        err.status === 400 &&
+        err.code === 'VALIDATION_ERROR',
+      'Removed backend kind "external-cli" must be rejected in backendLimits',
+    );
+
+    const sanitizedLegacy = sanitizeStoredWorkerSettings({
+      routingPolicy: { mode: 'profiles-only', autoFallback: false },
+      concurrency: {
+        globalMaxConcurrent: 4,
+        backendLimits: {
+          builtin: 4,
+          'external-acp': 2,
+          'external-native': 2,
+          'external-cli': 2,
+        },
+        adapterLimits: {
+          'acp:gemini': 3,
+          'acp:claude': 2,
+          'acp:codex': 2,
+          'cli-ndjson:gemini': 1,
+          'native:claude-sdk': 2,
+        },
+        providerAuthLimits: { '*:api-key': 4 },
+        modelLimits: {},
+        profileLimits: {},
+        externalPoolMaxProcesses: 4,
+        externalPoolIdleTtlMs: 300_000,
+      },
+      customProfiles: [
+        {
+          id: 'legacy-acp-codex',
+          name: 'Legacy Codex ACP',
+          enabled: true,
+          roleHint: 'worker',
+          costTier: 'medium',
+          target: {
+            kind: 'external',
+            backendId: 'acp:codex',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        {
+          id: 'legacy-cli-claude',
+          name: 'Legacy Claude CLI',
+          enabled: true,
+          roleHint: 'worker',
+          costTier: 'medium',
+          target: {
+            kind: 'external',
+            backendId: 'cli-ndjson:claude',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        {
+          id: 'valid-gemini',
+          name: 'Valid Gemini',
+          enabled: true,
+          roleHint: 'worker',
+          costTier: 'low',
+          target: {
+            kind: 'external',
+            backendId: 'acp:gemini',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+      ],
+    });
+    assert.deepEqual(sanitizedLegacy.concurrency.backendLimits, {
+      builtin: 4,
+      'external-acp': 2,
+      'external-native': 2,
+    });
+    assert.deepEqual(sanitizedLegacy.concurrency.adapterLimits, {
+      'acp:gemini': 3,
+      'native:claude-sdk': 2,
+    });
+    assert.deepEqual(
+      sanitizedLegacy.customProfiles.map((p) => p.id),
+      ['valid-gemini'],
+    );
   } finally {
     await service.close();
   }
@@ -3053,7 +2975,7 @@ async function testQaAuditRegressions(tempRoot: string): Promise<void> {
     );
   }
 
-  // Regression #5: `extraArgs` privilege/sandbox override blocking + `cli-ndjson:codex` trailing `'-'` order!
+  // Regression #5: `extraArgs` privilege/sandbox override blocking!
   {
     const claudeForbiddenCases = [
       ['--permission-mode=bypassPermissions'],
@@ -3084,85 +3006,15 @@ async function testQaAuditRegressions(tempRoot: string): Promise<void> {
       ['-c', 'sandbox_mode=danger-full-access'],
       ['--config=approval_policy=never'],
     ];
-    for (const backendId of [
-      'acp:codex',
-      'native:codex-app-server',
-      'cli-ndjson:codex',
-    ] as const) {
-      for (const args of codexForbiddenCases) {
-        assert.throws(
-          () => assertSafeExtraArgsForBackend(backendId, args),
-          (err: unknown) =>
-            err instanceof HttpError &&
-            err.status === 403 &&
-            err.code === 'FORBIDDEN_EXTRA_ARG',
-          `${backendId} must reject extraArgs ${JSON.stringify(args)}`,
-        );
-      }
-    }
-
-    // Verify `cli-ndjson:codex` places safe `extraArgs` BEFORE trailing `'-'`!
-    const pm = new WindowsSafeProcessManager({
-      dataDir: path.join(regDir, 'cli-codex-data'),
-    });
-    const fakeCli = writeFakeExecutable(
-      binDir,
-      'fake-codex-cli',
-      createFakeCliNdjsonScript(),
-      { wrapCmdShimOnWin: true },
-    );
-    try {
-      const codexCli = new CliNdjsonAdapter({
-        backendId: 'cli-ndjson:codex',
-        processManager: pm,
-        commandOverride: {
-          command: fakeCli.command,
-          baseArgs: fakeCli.baseArgs,
-          nodeExecutable: fakeCli.nodeExecutable,
-        },
-      });
-      const res = await (
-        await codexCli.startTurn(
-          {
-            runId: 'cli-codex-order',
-            profileId: 'codex-cli',
-            prompt: 'check argv',
-            workspaceDir: regDir,
-            access: 'read',
-            target: {
-              kind: 'external',
-              backendId: 'cli-ndjson:codex',
-              authMode: 'api-key',
-              access: 'read',
-              sandboxMode: 'read-only',
-              approvalPolicy: 'read-only',
-              extraArgs: ['--color', 'never'],
-            },
-          },
-          { requestPermission: async () => 'deny' },
-        )
-      ).done;
-      assert.equal(
-        res.status,
-        'completed',
-        `cli-ndjson:codex failed: ${res.error}`,
+    for (const args of codexForbiddenCases) {
+      assert.throws(
+        () => assertSafeExtraArgsForBackend('native:codex-app-server', args),
+        (err: unknown) =>
+          err instanceof HttpError &&
+          err.status === 403 &&
+          err.code === 'FORBIDDEN_EXTRA_ARG',
+        `native:codex-app-server must reject extraArgs ${JSON.stringify(args)}`,
       );
-      const argvIdx = res.text?.indexOf('ARGV=') ?? -1;
-      assert.ok(argvIdx >= 0);
-      const parsedArgv = JSON.parse(
-        (res.text ?? '').slice(argvIdx + 'ARGV='.length),
-      ) as string[];
-      assert.equal(
-        parsedArgv[parsedArgv.length - 1],
-        '-',
-        `Positional '-' MUST be placed strictly AFTER extraArgs, got: ${JSON.stringify(parsedArgv)}`,
-      );
-      assert.ok(
-        parsedArgv.indexOf('--color') < parsedArgv.length - 1,
-        'extraArgs must precede trailing stdin marker -',
-      );
-    } finally {
-      await pm.disposeAll('reg_cli_codex_done');
     }
   }
 
@@ -3270,12 +3122,6 @@ async function testMargoPolishRegressions(
     binDir,
     'fake-claude-polish',
     createFakeClaudeBareScript(),
-    { wrapCmdShimOnWin: true },
-  );
-  const fakeCli = writeFakeExecutable(
-    binDir,
-    'fake-cli-polish',
-    createFakeCliNdjsonScript(),
     { wrapCmdShimOnWin: true },
   );
   const fakeAcp = writeFakeExecutable(
@@ -3387,113 +3233,7 @@ async function testMargoPolishRegressions(
     );
     assert.equal(claudeRoPayload.argv[resumeIdx + 1], 'claude-sess-prev_42');
 
-    // Polish #2: `cli-ndjson` read-only enforcement across agy, codex, gemini, claude
-    const agyCli = new CliNdjsonAdapter({
-      backendId: 'cli-ndjson:agy',
-      processManager: pm,
-      commandOverride: {
-        command: fakeCli.command,
-        baseArgs: fakeCli.baseArgs,
-        nodeExecutable: fakeCli.nodeExecutable,
-      },
-    });
-    await assert.rejects(
-      () =>
-        agyCli.startTurn(
-          {
-            runId: 'cli-agy-ro-reject',
-            profileId: 'agy-cli',
-            prompt: 'reject ro',
-            workspaceDir: polishDir,
-            access: 'read',
-            target: {
-              kind: 'external',
-              backendId: 'cli-ndjson:agy',
-              authMode: 'api-key',
-              access: 'read',
-              sandboxMode: 'read-only',
-              approvalPolicy: 'read-only',
-            },
-          },
-          { requestPermission: async () => 'deny' },
-        ),
-      (err: unknown) =>
-        err instanceof HttpError &&
-        err.status === 400 &&
-        err.code === 'READONLY_UNSUPPORTED_FOR_CLI_NDJSON',
-    );
-
-    const codexCli = new CliNdjsonAdapter({
-      backendId: 'cli-ndjson:codex',
-      processManager: pm,
-      commandOverride: {
-        command: fakeCli.command,
-        baseArgs: fakeCli.baseArgs,
-        nodeExecutable: fakeCli.nodeExecutable,
-      },
-    });
-    const codexCliRes = await (
-      await codexCli.startTurn(
-        {
-          runId: 'cli-codex-approval-ro',
-          profileId: 'codex-cli',
-          prompt: 'approval ro',
-          workspaceDir: polishDir,
-          access: 'read-write',
-          target: {
-            kind: 'external',
-            backendId: 'cli-ndjson:codex',
-            authMode: 'api-key',
-            access: 'read-write',
-            sandboxMode: 'workspace-write',
-            approvalPolicy: 'read-only',
-          },
-        },
-        { requestPermission: async () => 'deny' },
-      )
-    ).done;
-    assert.equal(codexCliRes.status, 'completed', codexCliRes.error);
-    assert.ok(
-      codexCliRes.text?.includes('"--sandbox","read-only"'),
-      `cli-ndjson:codex must map approvalPolicy=read-only to --sandbox read-only, got: ${codexCliRes.text}`,
-    );
-
-    const geminiCli = new CliNdjsonAdapter({
-      backendId: 'cli-ndjson:gemini',
-      processManager: pm,
-      commandOverride: {
-        command: fakeCli.command,
-        baseArgs: fakeCli.baseArgs,
-        nodeExecutable: fakeCli.nodeExecutable,
-      },
-    });
-    const geminiCliRes = await (
-      await geminiCli.startTurn(
-        {
-          runId: 'cli-gemini-ro',
-          profileId: 'gemini-cli',
-          prompt: 'gemini ro',
-          workspaceDir: polishDir,
-          access: 'read',
-          target: {
-            kind: 'external',
-            backendId: 'cli-ndjson:gemini',
-            authMode: 'api-key',
-            access: 'read',
-            sandboxMode: 'read-only',
-            approvalPolicy: 'read-only',
-          },
-        },
-        { requestPermission: async () => 'deny' },
-      )
-    ).done;
-    assert.equal(geminiCliRes.status, 'completed', geminiCliRes.error);
-    assert.ok(
-      geminiCliRes.text?.includes('"--approval-mode","plan"'),
-      `cli-ndjson:gemini must pass --approval-mode plan under read-only, got: ${geminiCliRes.text}`,
-    );
-
-    // Polish #3 + #4 + #5: Cross-chunk tool.output redaction, tool.started/finished summary redaction,
+    // Polish #2 + #3 + #4 + #5: Cross-chunk tool.output redaction, tool.started/finished summary redaction,
     // post-startTurn abort re-check, and UNCONFIRMED_PROCESS_EXIT non-cancel SlotLease retention!
     {
       const splitWorkspace = path.join(polishDir, 'redact-ws');
@@ -3503,11 +3243,11 @@ async function testMargoPolishRegressions(
       const wsPart2 = splitWorkspace.slice(wsMid);
 
       const redactAdapter: ExternalAgentAdapter = {
-        backendId: 'acp:codex',
+        backendId: 'acp:gemini',
         waitingSlotPolicy: 'release-llm-keep-process',
         processOwnership: 'per-session',
         probe: async () => ({
-          backendId: 'acp:codex',
+          backendId: 'acp:gemini',
           available: true,
           healthy: true,
           authStatus: 'ready',
@@ -3561,20 +3301,20 @@ async function testMargoPolishRegressions(
         dispose: async () => undefined,
       };
       const redactDriver = new ExternalAgentWorkerDriver({
-        getAdapter: (id) => (id === 'acp:codex' ? redactAdapter : undefined),
+        getAdapter: (id) => (id === 'acp:gemini' ? redactAdapter : undefined),
         toolOutputThrottleMs: 50,
       });
       const redactEvents: AdapterStreamEvent[] = [];
       const rh = await redactDriver.startTurn(
         {
           runId: 'polish-redact-1',
-          profileId: 'codex-r',
+          profileId: 'gemini-r',
           prompt: 'test redaction',
           workspaceDir: splitWorkspace,
           access: 'read',
           target: {
             kind: 'external',
-            backendId: 'acp:codex',
+            backendId: 'acp:gemini',
             authMode: 'api-key',
             access: 'read',
             sandboxMode: 'read-only',
@@ -4014,10 +3754,22 @@ process.stdin.on('end', () => {
     envDumpCliScript,
     { wrapCmdShimOnWin: true },
   );
-  const fakeAcpCodex = writeFakeExecutable(
+  const fakeAcpEnv = writeFakeExecutable(
     binDir,
-    'fake-acp-codex',
+    'fake-acp-env',
     createFakeAcpServerScript(acpSdkUrl),
+    { wrapCmdShimOnWin: true },
+  );
+  const fakeCodexEnv = writeFakeExecutable(
+    binDir,
+    'fake-codex-env',
+    createFakeCodexAppServerScript(),
+    { wrapCmdShimOnWin: true },
+  );
+  const fakeClaudeEnv = writeFakeExecutable(
+    binDir,
+    'fake-claude-env',
+    createFakeClaudeBareScript(),
     { wrapCmdShimOnWin: true },
   );
 
@@ -4050,21 +3802,22 @@ process.stdin.on('end', () => {
   };
 
   try {
-    // 1. Fake adapter (`cli-ndjson:gemini`) dumps child process.env:
+    // 1. Fake adapter (`acp:gemini`) dumps child process.env:
     //    - PATH & HTTP_PROXY & GEMINI_API_KEY (declared passthrough) MUST be present
     //    - MINIMAX_API_KEY, TINY_BUNNY_DATA_DIR, MAVIS_*, MCODE_*, ELECTRON_*, NODE_OPTIONS, npm_*,
     //      OPENAI_API_KEY (not declared for gemini), ANTHROPIC_API_KEY, UNLISTED_HOST_SECRET MUST be absent!
-    const geminiCli = new CliNdjsonAdapter({
-      backendId: 'cli-ndjson:gemini',
+    const geminiAcp = new AcpWorkerAdapter({
+      backendId: 'acp:gemini',
       processManager: pm,
       commandOverride: {
-        command: fakeEnvCli.command,
-        baseArgs: fakeEnvCli.baseArgs,
-        nodeExecutable: fakeEnvCli.nodeExecutable,
+        command: fakeAcpEnv.command,
+        baseArgs: fakeAcpEnv.baseArgs,
+        nodeExecutable: fakeAcpEnv.nodeExecutable,
+        env: { FAKE_ACP_MODE: 'dump_env_and_argv' },
       },
     });
     const geminiRes = await (
-      await geminiCli.startTurn(
+      await geminiAcp.startTurn(
         {
           runId: 'wp-a1-env-gemini',
           profileId: 'gemini-env-test',
@@ -4073,7 +3826,7 @@ process.stdin.on('end', () => {
           access: 'read',
           target: {
             kind: 'external',
-            backendId: 'cli-ndjson:gemini',
+            backendId: 'acp:gemini',
             authMode: 'api-key',
             access: 'read',
             sandboxMode: 'read-only',
@@ -4123,34 +3876,32 @@ process.stdin.on('end', () => {
       assert.equal(
         hasEnvKeyCaseAware(geminiDump.env, forbiddenKey),
         false,
-        `Child env for cli-ndjson:gemini MUST NOT contain ${forbiddenKey}`,
+        `Child env for acp:gemini MUST NOT contain ${forbiddenKey}`,
       );
     }
 
-    // 2. `acp:codex` MUST NOT inject `shell_environment_policy.inherit=all` or `include_only=[]`,
-    //    MUST default to `shell_environment_policy.inherit=core`, AND must receive OPENAI_API_KEY
-    //    while NOT receiving MINIMAX_API_KEY / TINY_BUNNY_DATA_DIR / ANTHROPIC_API_KEY / GEMINI_API_KEY.
-    const codexAcp = new AcpWorkerAdapter({
-      backendId: 'acp:codex',
+    // 2. `native:codex-app-server` forwards tightening `shell_environment_policy` extraArgs
+    //    AND receives OPENAI_API_KEY while NOT receiving MINIMAX_API_KEY / TINY_BUNNY_DATA_DIR /
+    //    ANTHROPIC_API_KEY / GEMINI_API_KEY.
+    const codexNative = new CodexAppServerAdapter({
       processManager: pm,
       commandOverride: {
-        // Omit `baseArgs` so the real `acp:codex` spawnArgs builder executes!
-        command: fakeAcpCodex.command,
-        nodeExecutable: fakeAcpCodex.nodeExecutable,
-        env: { FAKE_ACP_MODE: 'dump_env_and_argv' },
+        command: fakeCodexEnv.command,
+        baseArgs: fakeCodexEnv.baseArgs,
+        nodeExecutable: fakeCodexEnv.nodeExecutable,
       },
     });
     const codexRes = await (
-      await codexAcp.startTurn(
+      await codexNative.startTurn(
         {
-          runId: 'wp-a1-codex-acp-policy',
-          profileId: 'codex-acp-test',
-          prompt: 'dump argv and env',
+          runId: 'wp-a1-codex-native-policy',
+          profileId: 'codex-native-test',
+          prompt: 'DUMP_ENV_AND_ARGV',
           workspaceDir: wpDir,
           access: 'read',
           target: {
             kind: 'external',
-            backendId: 'acp:codex',
+            backendId: 'native:codex-app-server',
             authMode: 'api-key',
             access: 'read',
             sandboxMode: 'read-only',
@@ -4169,17 +3920,7 @@ process.stdin.on('end', () => {
     assert.equal(
       codexDump.argv.includes('shell_environment_policy.inherit=all'),
       false,
-      `acp:codex MUST NOT pass shell_environment_policy.inherit=all, got: ${JSON.stringify(codexDump.argv)}`,
-    );
-    assert.equal(
-      codexDump.argv.includes('shell_environment_policy.include_only=[]'),
-      false,
-      `acp:codex MUST NOT pass shell_environment_policy.include_only=[], got: ${JSON.stringify(codexDump.argv)}`,
-    );
-    assert.equal(
-      codexDump.argv.includes('shell_environment_policy.inherit=core'),
-      true,
-      `acp:codex must pass shell_environment_policy.inherit=core, got: ${JSON.stringify(codexDump.argv)}`,
+      `native:codex-app-server MUST NOT pass shell_environment_policy.inherit=all, got: ${JSON.stringify(codexDump.argv)}`,
     );
     assert.equal(
       codexDump.argv.includes('shell_environment_policy.inherit=none'),
@@ -4191,21 +3932,19 @@ process.stdin.on('end', () => {
       true,
       'Codex adapter must receive declared passthrough key OPENAI_API_KEY',
     );
-    assert.equal(
-      hasEnvKeyCaseAware(codexDump.env, 'ANTHROPIC_API_KEY'),
-      false,
-      'Codex adapter must NOT receive ANTHROPIC_API_KEY',
-    );
-    assert.equal(
-      hasEnvKeyCaseAware(codexDump.env, 'MINIMAX_API_KEY'),
-      false,
-      'Codex adapter must NOT receive MINIMAX_API_KEY',
-    );
-    assert.equal(
-      hasEnvKeyCaseAware(codexDump.env, 'TINY_BUNNY_DATA_DIR'),
-      false,
-      'Codex adapter must NOT receive TINY_BUNNY_DATA_DIR',
-    );
+    for (const forbiddenForCodex of [
+      'ANTHROPIC_API_KEY',
+      'GEMINI_API_KEY',
+      'MINIMAX_API_KEY',
+      'TINY_BUNNY_DATA_DIR',
+    ]) {
+      assert.equal(
+        hasEnvKeyCaseAware(codexDump.env, forbiddenForCodex),
+        false,
+        `Codex adapter must NOT receive ${forbiddenForCodex}`,
+      );
+    }
+    await codexNative.dispose();
 
     // 3. `shell_environment_policy` extraArgs validation: allow tightening, block weakening!
     const allowedTighteningCases = [
@@ -4218,7 +3957,7 @@ process.stdin.on('end', () => {
     ];
     for (const args of allowedTighteningCases) {
       assert.doesNotThrow(
-        () => assertSafeExtraArgsForBackend('acp:codex', args),
+        () => assertSafeExtraArgsForBackend('native:codex-app-server', args),
         `Expected shell_environment_policy tightening ${JSON.stringify(args)} to be allowed`,
       );
     }
@@ -4238,7 +3977,7 @@ process.stdin.on('end', () => {
     ];
     for (const args of forbiddenWeakeningCases) {
       assert.throws(
-        () => assertSafeExtraArgsForBackend('acp:codex', args),
+        () => assertSafeExtraArgsForBackend('native:codex-app-server', args),
         (err: unknown) =>
           err instanceof HttpError &&
           err.status === 403 &&
@@ -4313,19 +4052,19 @@ process.stdin.on('end', () => {
       );
     }
 
-    // 5. Claude BYOK adapter passes ANTHROPIC_API_KEY while stripping unrelated provider/cloud/Core keys!
+    // 5. Claude BYOK adapter (`native:claude-sdk`) passes ANTHROPIC_API_KEY while stripping unrelated provider/cloud/Core keys!
     savedHostEnv.set(
       'AWS_SECRET_ACCESS_KEY',
       process.env.AWS_SECRET_ACCESS_KEY,
     );
     process.env.AWS_SECRET_ACCESS_KEY = 'aws-secret-must-not-leak-to-byok';
-    const claudeEnvDump = new CliNdjsonAdapter({
-      backendId: 'cli-ndjson:claude',
+    const claudeEnvDump = new ClaudeBareAdapter({
       processManager: pm,
       commandOverride: {
-        command: fakeEnvCli.command,
-        baseArgs: fakeEnvCli.baseArgs,
-        nodeExecutable: fakeEnvCli.nodeExecutable,
+        command: fakeClaudeEnv.command,
+        baseArgs: fakeClaudeEnv.baseArgs,
+        nodeExecutable: fakeClaudeEnv.nodeExecutable,
+        env: { FAKE_CLAUDE_MODE: 'dump_env' },
       },
     });
     const claudeRes = await (
@@ -4338,7 +4077,7 @@ process.stdin.on('end', () => {
           access: 'read',
           target: {
             kind: 'external',
-            backendId: 'cli-ndjson:claude',
+            backendId: 'native:claude-sdk',
             authMode: 'api-key',
             access: 'read',
             sandboxMode: 'read-only',
@@ -4389,7 +4128,7 @@ process.stdin.on('end', () => {
           access: 'read',
           target: {
             kind: 'external',
-            backendId: 'cli-ndjson:claude',
+            backendId: 'native:claude-sdk',
             authMode: 'cloud-iam',
             access: 'read',
             sandboxMode: 'read-only',
@@ -4437,8 +4176,9 @@ process.stdin.on('end', () => {
       backendId: 'acp:agy',
       processManager: pm,
       commandOverride: {
-        command: fakeAcpCodex.command,
-        nodeExecutable: fakeAcpCodex.nodeExecutable,
+        command: fakeAcpEnv.command,
+        baseArgs: fakeAcpEnv.baseArgs,
+        nodeExecutable: fakeAcpEnv.nodeExecutable,
         env: { FAKE_ACP_MODE: 'dump_env_and_argv' },
       },
     });
@@ -4494,8 +4234,9 @@ process.stdin.on('end', () => {
       backendId: 'acp:opencode',
       processManager: pm,
       commandOverride: {
-        command: fakeAcpCodex.command,
-        nodeExecutable: fakeAcpCodex.nodeExecutable,
+        command: fakeAcpEnv.command,
+        baseArgs: fakeAcpEnv.baseArgs,
+        nodeExecutable: fakeAcpEnv.nodeExecutable,
         env: { FAKE_ACP_MODE: 'dump_env_and_argv' },
       },
     });
@@ -4592,46 +4333,41 @@ async function main(): Promise<void> {
   try {
     await testAcpWorkerAdapterEndToEnd(tempRoot, acpSdkUrl);
     console.log(
-      '[verify:external-workers] 1/8 PASS: AcpWorkerAdapter (@agentclientprotocol/sdk, .cmd shim, banner pre-filter, set_config_option + -32601 degrade, -32000 auth, permissions + timeout + waitingSlotPolicy, session/cancel confirmed exit, Claude OAuth rejection)',
+      '[verify:external-workers] 1/7 PASS: AcpWorkerAdapter (@agentclientprotocol/sdk, .cmd shim, banner pre-filter, set_config_option + -32601 degrade, -32000 auth, permissions + timeout + waitingSlotPolicy, session/cancel confirmed exit)',
     );
 
     await testCodexAppServerPooledDaemon(tempRoot);
     console.log(
-      '[verify:external-workers] 2/8 PASS: CodexAppServerAdapter (pooled-daemon reuse, turn/steer, turn/interrupt preserves shared daemon PID, sandbox/approval mapping, idle TTL eviction)',
+      '[verify:external-workers] 2/7 PASS: CodexAppServerAdapter (pooled-daemon reuse, turn/steer, turn/interrupt preserves shared daemon PID, sandbox/approval mapping, idle TTL eviction)',
     );
 
     await testClaudeBareComplianceAndCircuitBreaker(tempRoot);
     console.log(
-      '[verify:external-workers] 3/8 PASS: ClaudeBareAdapter (--bare mandatory, hard reject local-cli-session, BYOK & cloud IAM, control_request, turn-count circuit breaker, isolated 429 bucket cooldown)',
-    );
-
-    await testCliNdjsonOneShotAndCancel(tempRoot);
-    console.log(
-      '[verify:external-workers] 4/8 PASS: CliNdjsonAdapter (immediate stdin EOF, NDJSON normalization, Claude --bare/OAuth guard, per-run tree-kill cancel)',
+      '[verify:external-workers] 3/7 PASS: ClaudeBareAdapter (--bare mandatory, hard reject local-cli-session, BYOK & cloud IAM, control_request, turn-count circuit breaker, isolated 429 bucket cooldown)',
     );
 
     await testDriverFallbackDiffRedactionAndLeakChecks(tempRoot);
     await testWorkerServiceDefaultAdaptersAndProbeSmoke(tempRoot);
     console.log(
-      '[verify:external-workers] 5/8 PASS: ExternalAgentWorkerDriver (tool output throttle/truncation, fallback worktree git diff + path confinement + secret redaction, binary/oversized skip, DTO leak checks, 11-adapter WorkerService wiring & read-only probe smoke)',
+      '[verify:external-workers] 4/7 PASS: ExternalAgentWorkerDriver (tool output throttle/truncation, fallback worktree git diff + path confinement + secret redaction, binary/oversized skip, DTO leak checks, 5-adapter WorkerService wiring, WP-G validation/sanitization & read-only probe smoke)',
     );
 
     await testQaAuditRegressions(tempRoot);
     console.log(
-      '[verify:external-workers] 6/8 PASS: QA audit regressions (unconfirmed cancel lease retention, Codex stdin-close crash recovery + tombstone + cross-turn approval isolation, permission timeout/concurrent lease resume, symlink diff containment, extraArgs privilege blocking + codex trailing -, pool capacity race & neutral CWD)',
+      '[verify:external-workers] 5/7 PASS: QA audit regressions (unconfirmed cancel lease retention, Codex stdin-close crash recovery + tombstone + cross-turn approval isolation, permission timeout/concurrent lease resume, symlink diff containment, extraArgs privilege blocking, pool capacity race & neutral CWD)',
     );
 
     await testMargoPolishRegressions(tempRoot, acpSdkUrl);
     console.log(
-      '[verify:external-workers] 7/8 PASS: Margo P2/P3 polish regressions (NotebookEdit/MultiEdit/TodoWrite read-only + --resume validation, cli-ndjson read-only guards, cross-chunk + summary redaction, post-start abort & non-cancel unconfirmed-exit lease retention, Codex bounded interrupt timeout & ambiguous threadId fail-closed, concurrent probeAdaptersPublic, unapplied effectiveModel omission)',
+      '[verify:external-workers] 6/7 PASS: Margo P2/P3 polish regressions (NotebookEdit/MultiEdit/TodoWrite read-only + --resume validation, cross-chunk + summary redaction, post-start abort & non-cancel unconfirmed-exit lease retention, Codex bounded interrupt timeout & ambiguous threadId fail-closed, concurrent probeAdaptersPublic, unapplied effectiveModel omission)',
     );
 
     await testWpA1EnvWhitelistAndCodexShellEnvPolicy(tempRoot, acpSdkUrl);
     console.log(
-      '[verify:external-workers] 8/8 PASS: WP-A1 child env whitelist, hard denylist, per-adapter passthroughEnvKeys & acp:codex shell_environment_policy tightening',
+      '[verify:external-workers] 7/7 PASS: WP-A1 child env whitelist, hard denylist, per-adapter passthroughEnvKeys & Codex shell_environment_policy tightening',
     );
 
-    console.log('[verify:external-workers] ALL CHECKS PASSED (8/8)');
+    console.log('[verify:external-workers] ALL CHECKS PASSED (7/7)');
   } finally {
     try {
       rmSync(tempRoot, {

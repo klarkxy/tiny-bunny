@@ -30,17 +30,17 @@ import {
   BoundedLineSplitter,
   buildChildEnvHygienePatch,
   buildTimeoutAbortSignal,
-  DEFAULT_ACP_INIT_WARM_TIMEOUT_MS,
+  DEFAULT_ACP_INIT_TIMEOUT_MS,
   DEFAULT_DIAGNOSTIC_RING_BYTES,
   DEFAULT_PERMISSION_TIMEOUT_MS,
   detectRateLimitInfo,
   type ExternalCommandOverride,
+  getDefaultPassthroughEnvKeysForBackend,
   isMutatingToolRequest,
   mergeAdapterEnv,
   normalizeSafeRelativePath,
   probeExternalCommand,
   redactWorkerText,
-  resolveAdapterPassthroughEnvKeys,
   resolveEffectiveAccess,
 } from './common.js';
 
@@ -727,9 +727,8 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
   constructor(options: CodexAppServerAdapterOptions) {
     this.processManager = options.processManager;
     this.commandOverride = options.commandOverride;
-    this.passthroughEnvKeys = resolveAdapterPassthroughEnvKeys(
+    this.passthroughEnvKeys = getDefaultPassthroughEnvKeysForBackend(
       this.backendId,
-      options.commandOverride?.passthroughEnvKeys,
     );
     this.cancelGraceMs = options.cancelGraceMs ?? 3_000;
     this.permissionTimeoutMs =
@@ -753,9 +752,6 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
       supportsEffort: true,
       env: this.commandOverride?.env,
       nodeExecutable: this.commandOverride?.nodeExecutable,
-      runVersionProbe: this.commandOverride?.runVersionProbe,
-      versionProbeArgs: this.commandOverride?.versionProbeArgs,
-      versionProbeTimeoutMs: this.commandOverride?.versionProbeTimeoutMs,
       signal,
     });
   }
@@ -839,7 +835,7 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
 
         const initGuard = buildTimeoutAbortSignal(
           undefined,
-          DEFAULT_ACP_INIT_WARM_TIMEOUT_MS,
+          DEFAULT_ACP_INIT_TIMEOUT_MS,
         );
         try {
           await Promise.race([

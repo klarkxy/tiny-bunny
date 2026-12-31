@@ -89,15 +89,15 @@ const VALID_APPROVAL_POLICIES = new Set<WorkerApprovalPolicy>([
 const VALID_EXTERNAL_BACKENDS = new Set<ExternalBackendId>([
   'acp:agy',
   'acp:gemini',
-  'acp:claude',
-  'acp:codex',
   'acp:opencode',
   'native:claude-sdk',
   'native:codex-app-server',
-  'cli-ndjson:agy',
-  'cli-ndjson:codex',
-  'cli-ndjson:claude',
-  'cli-ndjson:gemini',
+]);
+
+const VALID_BACKEND_KINDS = new Set([
+  'builtin',
+  'external-acp',
+  'external-native',
 ]);
 
 const PROFILE_ID_PATTERN = /^[a-z0-9][a-z0-9:._-]{0,63}$/u;
@@ -128,13 +128,10 @@ export function createDefaultWorkerConcurrencyConfig(): WorkerConcurrencyConfig 
       builtin: 4,
       'external-acp': 2,
       'external-native': 2,
-      'external-cli': 2,
     },
     adapterLimits: {
       'acp:agy': 2,
       'acp:gemini': 2,
-      'acp:claude': 2,
-      'acp:codex': 2,
       'acp:opencode': 2,
       'native:claude-sdk': 2,
       'native:codex-app-server': 2,
@@ -174,23 +171,10 @@ export function normalizeWorkerProviderId(providerId: string): string {
 }
 
 export function inferExternalProviderKey(backendId: ExternalBackendId): string {
-  if (backendId === 'acp:agy' || backendId === 'cli-ndjson:agy') return 'agy';
-  if (backendId === 'acp:gemini' || backendId === 'cli-ndjson:gemini')
-    return 'gemini';
-  if (
-    backendId === 'acp:claude' ||
-    backendId === 'native:claude-sdk' ||
-    backendId === 'cli-ndjson:claude'
-  ) {
-    return 'anthropic';
-  }
-  if (
-    backendId === 'acp:codex' ||
-    backendId === 'native:codex-app-server' ||
-    backendId === 'cli-ndjson:codex'
-  ) {
-    return 'openai';
-  }
+  if (backendId === 'acp:agy') return 'agy';
+  if (backendId === 'acp:gemini') return 'gemini';
+  if (backendId === 'native:claude-sdk') return 'anthropic';
+  if (backendId === 'native:codex-app-server') return 'openai';
   return 'opencode';
 }
 
@@ -300,6 +284,7 @@ function mergeValidatedLimitRecord(
   base: Readonly<Record<string, number>>,
   field: string,
   normalizeKey?: (rawKey: string) => string,
+  allowedKeys?: ReadonlySet<string>,
 ): Record<string, number> {
   if (raw === undefined) return { ...base };
   if (!isPlainRecord(raw)) {
@@ -308,7 +293,7 @@ function mergeValidatedLimitRecord(
   const out: Record<string, number> = {};
   for (const [baseKey, baseVal] of Object.entries(base)) {
     const key = normalizeKey ? normalizeKey(baseKey.trim()) : baseKey.trim();
-    if (key) {
+    if (key && (!allowedKeys || allowedKeys.has(key))) {
       out[key] = baseVal;
     }
   }
@@ -316,11 +301,19 @@ function mergeValidatedLimitRecord(
   for (const [rawKey, val] of Object.entries(raw)) {
     const trimmed = rawKey.trim();
     const key = normalizeKey ? normalizeKey(trimmed) : trimmed;
-    if (!key || FORBIDDEN_KEYS.has(key) || key.length > 160) {
+    if (
+      !key ||
+      FORBIDDEN_KEYS.has(key) ||
+      key.length > 160 ||
+      (allowedKeys && !allowedKeys.has(key))
+    ) {
+      const hint = allowedKeys
+        ? ` Allowed keys: ${Array.from(allowedKeys).join(', ')}.`
+        : '';
       throw new HttpError(
         400,
         'VALIDATION_ERROR',
-        `Invalid key "${rawKey}" in ${field}.`,
+        `Invalid key "${rawKey}" in ${field}.${hint}`,
       );
     }
     if (val === null) {
@@ -353,6 +346,7 @@ function sanitizeLimitRecord(
   raw: unknown,
   fallback: Readonly<Record<string, number>>,
   normalizeKey?: (rawKey: string) => string,
+  isAllowedKey?: (key: string) => boolean,
 ): Record<string, number> {
   if (!isPlainRecord(raw)) {
     return { ...fallback };
@@ -363,6 +357,7 @@ function sanitizeLimitRecord(
     const trimmed = rawKey.trim();
     const key = normalizeKey ? normalizeKey(trimmed) : trimmed;
     if (!key || FORBIDDEN_KEYS.has(key) || key.length > 160) continue;
+    if (isAllowedKey && !isAllowedKey(key)) continue;
     if (
       typeof val === 'number' &&
       Number.isInteger(val) &&
@@ -476,6 +471,8 @@ export function validateWorkerConcurrencyConfig(
           raw.backendLimits,
           mergeRecordWithBase ? defaults.backendLimits : {},
           'concurrency.backendLimits',
+          undefined,
+          VALID_BACKEND_KINDS,
         )
       : { ...defaults.backendLimits };
 
@@ -485,6 +482,8 @@ export function validateWorkerConcurrencyConfig(
           raw.adapterLimits,
           mergeRecordWithBase ? defaults.adapterLimits : {},
           'concurrency.adapterLimits',
+          undefined,
+          VALID_EXTERNAL_BACKENDS,
         )
       : { ...defaults.adapterLimits };
 
@@ -1199,10 +1198,14 @@ export function sanitizeStoredWorkerSettings(raw: unknown): WorkerSettings {
         backendLimits: sanitizeLimitRecord(
           rawConc.backendLimits,
           defaults.concurrency.backendLimits,
+          undefined,
+          (key) => VALID_BACKEND_KINDS.has(key),
         ),
         adapterLimits: sanitizeLimitRecord(
           rawConc.adapterLimits,
           defaults.concurrency.adapterLimits,
+          undefined,
+          isValidExternalBackendId,
         ),
         providerAuthLimits: sanitizeLimitRecord(
           rawConc.providerAuthLimits,

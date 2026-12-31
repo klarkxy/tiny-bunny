@@ -22,8 +22,7 @@ import {
 
 export const DEFAULT_PERMISSION_TIMEOUT_MS = 5 * 60 * 1000;
 export const DEFAULT_PROBE_VERSION_TIMEOUT_MS = 2_500;
-export const DEFAULT_ACP_INIT_WARM_TIMEOUT_MS = 30_000;
-export const DEFAULT_ACP_INIT_COLD_TIMEOUT_MS = 120_000;
+export const DEFAULT_ACP_INIT_TIMEOUT_MS = 30_000;
 export const MAX_JSON_RPC_LINE_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_DIAGNOSTIC_RING_BYTES = 64 * 1024;
 
@@ -125,35 +124,19 @@ export function getDefaultPassthroughEnvKeysForBackend(
     }
     return CLAUDE_PASSTHROUGH_ENV_KEYS;
   }
-  if (
-    backendId === 'acp:codex' ||
-    backendId === 'native:codex-app-server' ||
-    backendId === 'cli-ndjson:codex'
-  ) {
+  if (backendId === 'native:codex-app-server') {
     return CODEX_PASSTHROUGH_ENV_KEYS;
   }
-  if (backendId === 'acp:gemini' || backendId === 'cli-ndjson:gemini') {
+  if (backendId === 'acp:gemini') {
     return GEMINI_PASSTHROUGH_ENV_KEYS;
   }
-  if (backendId === 'acp:agy' || backendId === 'cli-ndjson:agy') {
+  if (backendId === 'acp:agy') {
     return AGY_PASSTHROUGH_ENV_KEYS;
   }
   if (backendId === 'acp:opencode') {
     return OPENCODE_PASSTHROUGH_ENV_KEYS;
   }
   return [];
-}
-
-export function resolveAdapterPassthroughEnvKeys(
-  backendId: ExternalBackendId,
-  overrideKeys?: readonly string[],
-  authMode?: AuthMode,
-): readonly string[] {
-  const defaults = getDefaultPassthroughEnvKeysForBackend(backendId, authMode);
-  if (!overrideKeys || overrideKeys.length === 0) {
-    return defaults;
-  }
-  return [...new Set([...defaults, ...overrideKeys])];
 }
 
 export const MUTATING_TOOL_NAME_RE =
@@ -175,19 +158,11 @@ export interface ExternalCommandOverride {
   readonly command?: string;
   readonly baseArgs?: readonly string[];
   readonly env?: Readonly<Record<string, string | undefined>>;
-  readonly passthroughEnvKeys?: readonly string[];
   readonly nodeExecutable?: string;
-  readonly runVersionProbe?: boolean;
-  readonly versionProbeArgs?: readonly string[];
-  readonly versionProbeTimeoutMs?: number;
 }
 
 export function isClaudeBackendId(backendId: ExternalBackendId): boolean {
-  return (
-    backendId === 'acp:claude' ||
-    backendId === 'native:claude-sdk' ||
-    backendId === 'cli-ndjson:claude'
-  );
+  return backendId === 'native:claude-sdk';
 }
 
 export function getEnvCaseInsensitive(
@@ -261,8 +236,7 @@ export function hasClaudeByokApiKey(
 }
 
 /**
- * Enforces the Anthropic Feb 2026 ToS compliance red line across all Claude Code backends
- * (`acp:claude`, `native:claude-sdk`, `cli-ndjson:claude`):
+ * Enforces the Anthropic Feb 2026 ToS compliance red line for Claude Code (`native:claude-sdk`):
  * - Hard-rejects `authMode === 'local-cli-session'` (consumer Pro/Max OAuth).
  * - Requires BYOK `ANTHROPIC_API_KEY` (`authMode === 'api-key'`) or explicit cloud IAM
  *   (`CLAUDE_CODE_USE_BEDROCK=1` | `CLAUDE_CODE_USE_VERTEX=1` | `CLAUDE_CODE_USE_FOUNDRY=1`).
@@ -342,16 +316,12 @@ export function inferProbeAuthStatus(
         'Claude worker requires BYOK ANTHROPIC_API_KEY or cloud IAM (Bedrock/Vertex/Foundry); consumer OAuth is disallowed.',
     };
   }
-  if (
-    backendId === 'acp:codex' ||
-    backendId === 'native:codex-app-server' ||
-    backendId === 'cli-ndjson:codex'
-  ) {
+  if (backendId === 'native:codex-app-server') {
     return getEnvCaseInsensitive(effectiveEnv, 'OPENAI_API_KEY')?.trim()
       ? { authStatus: 'ready' }
       : { authStatus: 'unknown' };
   }
-  if (backendId === 'acp:gemini' || backendId === 'cli-ndjson:gemini') {
+  if (backendId === 'acp:gemini') {
     const hasKey =
       Boolean(getEnvCaseInsensitive(effectiveEnv, 'GEMINI_API_KEY')?.trim()) ||
       Boolean(getEnvCaseInsensitive(effectiveEnv, 'GOOGLE_API_KEY')?.trim()) ||
@@ -363,7 +333,7 @@ export function inferProbeAuthStatus(
       );
     return hasKey ? { authStatus: 'ready' } : { authStatus: 'unknown' };
   }
-  if (backendId === 'acp:agy' || backendId === 'cli-ndjson:agy') {
+  if (backendId === 'acp:agy') {
     return getEnvCaseInsensitive(effectiveEnv, 'GEMINI_API_KEY')?.trim()
       ? { authStatus: 'ready' }
       : { authStatus: 'unknown' };
@@ -476,17 +446,13 @@ export interface ProbeExternalCommandOptions {
   readonly supportsDynamicModel: boolean;
   readonly supportsEffort: boolean;
   readonly env?: Readonly<Record<string, string | undefined>>;
-  readonly passthroughEnvKeys?: readonly string[];
   readonly nodeExecutable?: string;
   readonly cwd?: string;
-  readonly runVersionProbe?: boolean;
-  readonly versionProbeArgs?: readonly string[];
-  readonly versionProbeTimeoutMs?: number;
   readonly signal?: AbortSignal;
 }
 
 /**
- * Non-billable read-only probe checking executable availability (and optional `--version`)
+ * Non-billable read-only probe checking executable availability and `--version`
  * via `WindowsSafeProcessManager` without ever invoking paid LLM prompts or leaking host paths.
  */
 export async function probeExternalCommand(
@@ -511,13 +477,10 @@ export async function probeExternalCommand(
 
   let resolvedExecutable: string | undefined;
   const effectiveCommand =
-    options.backendId === 'acp:agy' || options.backendId === 'cli-ndjson:agy'
+    options.backendId === 'acp:agy'
       ? resolveAgyCommandCandidate(options.command, effectiveEnv)
       : options.command;
-  if (
-    options.backendId === 'acp:agy' ||
-    options.backendId === 'cli-ndjson:agy'
-  ) {
+  if (options.backendId === 'acp:agy') {
     const ideShimHit = detectAgyIdeShimCandidate(
       effectiveCommand,
       effectiveEnv,
@@ -561,8 +524,7 @@ export async function probeExternalCommand(
       };
     }
     if (
-      (options.backendId === 'acp:agy' ||
-        options.backendId === 'cli-ndjson:agy') &&
+      options.backendId === 'acp:agy' &&
       isAgyIdeShimFile(resolved.resolvedExecutable)
     ) {
       return {
@@ -593,97 +555,91 @@ export async function probeExternalCommand(
   }
 
   let version: string | undefined;
-  if (options.runVersionProbe !== false) {
-    const probeRunId = `probe-${options.backendId.replace(/[^a-z0-9_-]/giu, '-')}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const stdoutRing = new BoundedByteRingBuffer(8 * 1024);
-    const timeoutMs =
-      options.versionProbeTimeoutMs ?? DEFAULT_PROBE_VERSION_TIMEOUT_MS;
-    let handle: ManagedProcessHandle | undefined;
-    let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const onAbort = () => {
-      void handle?.cancel('probe_aborted');
-    };
-    options.signal?.addEventListener('abort', onAbort, { once: true });
+  const probeRunId = `probe-${options.backendId.replace(/[^a-z0-9_-]/giu, '-')}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const stdoutRing = new BoundedByteRingBuffer(8 * 1024);
+  const timeoutMs = DEFAULT_PROBE_VERSION_TIMEOUT_MS;
+  let handle: ManagedProcessHandle | undefined;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const onAbort = () => {
+    void handle?.cancel('probe_aborted');
+  };
+  options.signal?.addEventListener('abort', onAbort, { once: true });
 
-    try {
-      handle = await options.processManager.spawnManaged({
-        runId: probeRunId,
-        command: effectiveCommand,
-        args: options.versionProbeArgs ?? ['--version'],
-        cwd: options.cwd ?? process.cwd(),
-        env: mergeAdapterEnv(buildChildEnvHygienePatch(), options.env),
-        ...(options.passthroughEnvKeys
-          ? { passthroughEnvKeys: options.passthroughEnvKeys }
-          : {}),
-        ownership: 'per-run',
-        closeStdinImmediately: true,
-        cancelGraceMs: 300,
-        nodeExecutable: options.nodeExecutable,
-        onStdout: (chunk) => stdoutRing.append(chunk),
-      });
+  try {
+    handle = await options.processManager.spawnManaged({
+      runId: probeRunId,
+      command: effectiveCommand,
+      args: ['--version'],
+      cwd: options.cwd ?? process.cwd(),
+      env: mergeAdapterEnv(buildChildEnvHygienePatch(), options.env),
+      ownership: 'per-run',
+      closeStdinImmediately: true,
+      cancelGraceMs: 300,
+      nodeExecutable: options.nodeExecutable,
+      onStdout: (chunk) => stdoutRing.append(chunk),
+    });
 
-      const exit = await Promise.race([
-        handle.exit,
-        new Promise<null>((resolve) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            resolve(null);
-          }, timeoutMs);
-          timer.unref?.();
-        }),
-      ]);
+    const exit = await Promise.race([
+      handle.exit,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve(null);
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
 
-      if (timedOut || exit === null) {
-        await handle.cancel('probe_timeout').catch(() => undefined);
-        return {
-          backendId: options.backendId,
-          available: true,
-          healthy: false,
-          authStatus: authInfo.authStatus,
-          supportsDynamicModel: options.supportsDynamicModel,
-          supportsEffort: options.supportsEffort,
-          reason: 'External adapter probe timed out.',
-          checkedAt,
-          resolvedExecutable,
-        };
-      }
-
-      const combined = `${stdoutRing.toString()}\n${exit.stderrTail}`;
-      version = extractVersionFromOutput(combined);
-      if (exit.code !== 0 && !version) {
-        return {
-          backendId: options.backendId,
-          available: true,
-          healthy: false,
-          authStatus: authInfo.authStatus,
-          supportsDynamicModel: options.supportsDynamicModel,
-          supportsEffort: options.supportsEffort,
-          reason:
-            sanitizePublicProbeReason(
-              `Version probe exited with status ${String(exit.code ?? 'null')}.`,
-              resolvedExecutable,
-            ) ?? 'External adapter probe failed.',
-          checkedAt,
-          resolvedExecutable,
-        };
-      }
-    } catch (error) {
+    if (timedOut || exit === null) {
+      await handle.cancel('probe_timeout').catch(() => undefined);
       return {
         backendId: options.backendId,
-        available: false,
+        available: true,
         healthy: false,
         authStatus: authInfo.authStatus,
         supportsDynamicModel: options.supportsDynamicModel,
         supportsEffort: options.supportsEffort,
-        reason: classifyPublicProbeErrorReason(error),
+        reason: 'External adapter probe timed out.',
         checkedAt,
         resolvedExecutable,
       };
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      options.signal?.removeEventListener('abort', onAbort);
     }
+
+    const combined = `${stdoutRing.toString()}\n${exit.stderrTail}`;
+    version = extractVersionFromOutput(combined);
+    if (exit.code !== 0 && !version) {
+      return {
+        backendId: options.backendId,
+        available: true,
+        healthy: false,
+        authStatus: authInfo.authStatus,
+        supportsDynamicModel: options.supportsDynamicModel,
+        supportsEffort: options.supportsEffort,
+        reason:
+          sanitizePublicProbeReason(
+            `Version probe exited with status ${String(exit.code ?? 'null')}.`,
+            resolvedExecutable,
+          ) ?? 'External adapter probe failed.',
+        checkedAt,
+        resolvedExecutable,
+      };
+    }
+  } catch (error) {
+    return {
+      backendId: options.backendId,
+      available: false,
+      healthy: false,
+      authStatus: authInfo.authStatus,
+      supportsDynamicModel: options.supportsDynamicModel,
+      supportsEffort: options.supportsEffort,
+      reason: classifyPublicProbeErrorReason(error),
+      checkedAt,
+      resolvedExecutable,
+    };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onAbort);
   }
 
   return {
@@ -1597,12 +1553,8 @@ export function assertSafeExtraArgsForBackend(
   extraArgs: readonly string[] | undefined,
 ): readonly string[] {
   const isClaude = isClaudeBackendId(backendId);
-  const isCodex =
-    backendId === 'acp:codex' ||
-    backendId === 'native:codex-app-server' ||
-    backendId === 'cli-ndjson:codex';
-  const isGemini =
-    backendId === 'acp:gemini' || backendId === 'cli-ndjson:gemini';
+  const isCodex = backendId === 'native:codex-app-server';
+  const isGemini = backendId === 'acp:gemini';
 
   const forbiddenFlags = isClaude
     ? CLAUDE_FORBIDDEN_EXTRA_FLAGS
