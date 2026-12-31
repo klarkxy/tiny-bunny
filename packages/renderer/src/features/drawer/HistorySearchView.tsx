@@ -361,9 +361,43 @@ export const HistorySearchView = memo(function HistorySearchView({
         if (locateState.status !== 'idle' && locateState.entryId === targetId) {
           locateSeqRef.current += 1;
           setLocateState({ status: 'idle' });
+        } else if (locateState.status === 'ok') {
+          setLocateState((prev) =>
+            prev.status === 'ok'
+              ? {
+                  ...prev,
+                  context: {
+                    ...prev.context,
+                    before: prev.context.before.filter(
+                      (item) => item.id !== targetId,
+                    ),
+                    after: prev.context.after.filter(
+                      (item) => item.id !== targetId,
+                    ),
+                  },
+                }
+              : prev,
+          );
         }
         if (archivedSegmentView?.context.entry.id === targetId) {
           setArchivedSegmentView(null);
+        } else if (archivedSegmentView) {
+          setArchivedSegmentView((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  context: {
+                    ...prev.context,
+                    before: prev.context.before.filter(
+                      (item) => item.id !== targetId,
+                    ),
+                    after: prev.context.after.filter(
+                      (item) => item.id !== targetId,
+                    ),
+                  },
+                }
+              : null,
+          );
         }
         setHideTargetEntry(null);
         const latest = latestFiltersRef.current;

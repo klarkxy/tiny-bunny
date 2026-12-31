@@ -95,8 +95,8 @@ export const TasksScreen = memo(function TasksScreen({
     fallbackRef: containerRef,
     resolveTrigger: () => {
       const taskId = lastSelectedTaskIdRef.current;
-      if (!taskId || typeof document === 'undefined') return null;
-      return document.querySelector<HTMLElement>(
+      if (!taskId || !containerRef.current) return null;
+      return containerRef.current.querySelector<HTMLElement>(
         `[data-task-id="${escapeCssAttrValue(taskId)}"]`,
       );
     },
@@ -145,6 +145,7 @@ export const TasksScreen = memo(function TasksScreen({
       board={board}
       pendingCards={pendingCards}
       swarms={swarms}
+      asideRef={containerRef}
       onSelectTask={(taskId, trigger) => {
         if (trigger) captureTaskTrigger(trigger);
         onSelectTask(taskId);

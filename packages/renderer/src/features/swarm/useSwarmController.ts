@@ -676,16 +676,18 @@ export function useSwarmController({
       );
       if (!mountedRef.current) return;
       if (selectedSwarmIdRef.current === targetSwarmId) {
-        setSnapshot((prev) =>
-          prev && prev.swarm.id === targetSwarmId
-            ? {
-                ...prev,
-                members: prev.members.map((m) =>
-                  m.id === updatedMember.id ? updatedMember : m,
-                ),
-              }
-            : prev,
-        );
+        getSwarmSeqRef.current += 1;
+        setLoadingDetail(false);
+        setSnapshot((prev) => {
+          if (!prev || prev.swarm.id !== targetSwarmId) return prev;
+          loadedSwarmIdRef.current = targetSwarmId;
+          return {
+            ...prev,
+            members: prev.members.map((m) =>
+              m.id === updatedMember.id ? updatedMember : m,
+            ),
+          };
+        });
       }
       onNotify?.(`已停止成员 @${member.name}`);
       void refreshSwarmList();

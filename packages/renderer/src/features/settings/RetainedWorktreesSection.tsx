@@ -73,7 +73,11 @@ export function RetainedWorktreesSection({
     record: RetainedWorktreeRecord,
     force: boolean,
   ) => {
-    if (!bridge.cleanupRetainedWorktree || busyId) return;
+    if (!bridge.cleanupRetainedWorktree) return;
+    if (busyId) {
+      onNotify?.('另一条工作树正在清理中，请稍候再试');
+      return;
+    }
     setBusyId(record.id);
     setError(null);
     try {
@@ -150,8 +154,9 @@ export function RetainedWorktreesSection({
           {worktrees.map((record) => {
             const needsForce = requiresForceCleanup(record);
             const isBusy = busyId === record.id;
+            const anyBusy = busyId !== null;
             const disabled =
-              isBusy ||
+              anyBusy ||
               record.hasActiveOwner ||
               !bridge.cleanupRetainedWorktree;
             return (

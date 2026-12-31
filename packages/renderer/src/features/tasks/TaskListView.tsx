@@ -19,6 +19,7 @@ export interface TaskListViewProps {
   readonly board: BoardData;
   readonly pendingCards: readonly InlineCard[];
   readonly swarms: readonly SwarmSummary[];
+  readonly asideRef?: React.RefObject<HTMLElement | null>;
   readonly onSelectTask: (taskId: string, trigger?: HTMLElement) => void;
   readonly onOpenSwarm: (swarmId?: string) => void;
   readonly onOpenDrawer?: () => void;
@@ -29,13 +30,15 @@ export const TaskListView = memo(function TaskListView({
   board,
   pendingCards,
   swarms,
+  asideRef: externalAsideRef,
   onSelectTask,
   onOpenSwarm,
   onOpenDrawer,
   onClose,
 }: TaskListViewProps) {
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null);
-  const asideRef = useRef<HTMLElement | null>(null);
+  const localAsideRef = useRef<HTMLElement | null>(null);
+  const asideRef = externalAsideRef ?? localAsideRef;
 
   const spaceFilters = useMemo(() => {
     const nameById = new Map<string, string>();

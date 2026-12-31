@@ -289,10 +289,12 @@ export function createNavigationStore(): NavigationStore {
     },
 
     openSettings(section, options) {
+      const currentAppId = getActiveAppId(store.getState().route);
       setRoute({
         kind: 'settings',
         section: section ?? 'account',
         ...(options?.advancedTab ? { advancedTab: options.advancedTab } : {}),
+        ...(currentAppId ? { returnAppId: currentAppId } : {}),
       });
     },
 

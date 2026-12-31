@@ -17,8 +17,12 @@ import { App } from '../App';
 import { Feed } from '../Chat';
 import { PortalContainerProvider } from '../components/ui/portal-container';
 import { WorkersConfigPanel } from '../components/WorkersConfigPanel';
+import { HistorySearchView } from '../features/drawer/HistorySearchView';
+import { RetainedWorktreesSection } from '../features/settings/RetainedWorktreesSection';
 import { SwarmDetailView } from '../features/swarm/SwarmDetailView';
 import { MotionRoot } from '../lib/motion';
+import { TasksScreen } from '../screens/TasksScreen';
+import { createNavigationStore, getActiveAppId } from '../stores';
 
 // Lightweight synthetic DOM compatible with Radix Portal / DropdownMenu / AlertDialog / Select.
 class TestNode {
@@ -278,6 +282,9 @@ class TestElement extends TestNode {
   hasAttribute(name: string): boolean {
     return this.attributes.has(name);
   }
+  getAttributeNames(): string[] {
+    return [...this.attributes.keys()];
+  }
   removeAttribute(name: string): void {
     this.attributes.delete(name);
     if (name === 'disabled') this.disabled = false;
@@ -353,6 +360,7 @@ class TestDocument extends TestNode {
     this.documentElement = new TestElement('html', this);
     this.head = new TestElement('head', this);
     this.body = new TestElement('body', this);
+    this.appendChild(this.documentElement);
     this.documentElement.appendChild(this.head);
     this.documentElement.appendChild(this.body);
     this.activeElement = this.body;
@@ -1546,6 +1554,308 @@ describe('WP-UI-2: Information Architecture, Settings Navigation, WP-C10/C11, WP
 
     act(() => {
       root.unmount();
+    });
+  });
+
+  it('fixes Margo P2 regressions: Settings preserves MiniApp returnAppId across section switches, TasksScreen restores focus when selected task disappears, RetainedWorktrees disables sibling buttons while busy, and HistorySearchView prunes hidden neighbors from open context', async () => {
+    // 1. Settings section switching preserves returnAppId from MiniApp
+    const nav = createNavigationStore();
+    nav.openMiniApp('notes');
+    nav.openUsageDrawer();
+    expect(nav.getState().route).toEqual({
+      kind: 'settings',
+      section: 'look',
+      returnAppId: 'notes',
+    });
+    expect(getActiveAppId(nav.getState().route)).toBe('notes');
+
+    nav.openSettings('account');
+    expect(nav.getState().route).toEqual({
+      kind: 'settings',
+      section: 'account',
+      returnAppId: 'notes',
+    });
+    expect(getActiveAppId(nav.getState().route)).toBe('notes');
+
+    nav.openSettings('advanced', { advancedTab: 'workers' });
+    expect(nav.getState().route).toEqual({
+      kind: 'settings',
+      section: 'advanced',
+      advancedTab: 'workers',
+      returnAppId: 'notes',
+    });
+    nav.closePanel();
+    expect(nav.getState().route).toEqual({
+      kind: 'miniapp',
+      appId: 'notes',
+      preview: false,
+    });
+
+    // 2. TasksScreen restores focus to task list <aside> when selected task is removed
+    const taskBoard = {
+      tasks: [
+        {
+          id: 'task-vanish',
+          title: '临时任务',
+          label: '进行中',
+          state: 'running' as const,
+          updatedAt: '2026-12-31T10:00:00.000Z',
+          artifacts: [],
+        },
+      ],
+      library: [],
+      miniapps: [],
+    };
+    const tasksHost = doc.createElement('div');
+    container.appendChild(tasksHost);
+    const tasksRoot = createRoot(tasksHost as unknown as Element);
+    act(() => {
+      tasksRoot.render(
+        <TasksScreen
+          board={taskBoard}
+          pendingCards={[]}
+          swarms={[]}
+          selectedTaskId="task-vanish"
+          isSwarmView={false}
+          enter={() => {}}
+          onSelectTask={() => {}}
+          onOpenSwarm={() => {}}
+          onBackToTasksList={() => {}}
+          onOpenDrawer={() => {}}
+          onOpenWorkersSettings={() => {}}
+          onSwarmsUpdated={() => {}}
+          onClose={() => {}}
+        />,
+      );
+    });
+    act(() => {
+      tasksRoot.render(
+        <TasksScreen
+          board={{ tasks: [], library: [], miniapps: [] }}
+          pendingCards={[]}
+          swarms={[]}
+          selectedTaskId="task-vanish"
+          isSwarmView={false}
+          enter={() => {}}
+          onSelectTask={() => {}}
+          onOpenSwarm={() => {}}
+          onBackToTasksList={() => {}}
+          onOpenDrawer={() => {}}
+          onOpenWorkersSettings={() => {}}
+          onSwarmsUpdated={() => {}}
+          onClose={() => {}}
+        />,
+      );
+    });
+    const tasksListAside = must(
+      findAll(
+        tasksHost,
+        (el) => el.getAttribute('data-testid') === 'tasks-list-view',
+      )[0],
+      'tasksListAside',
+    );
+    expect(doc.activeElement).toBe(tasksListAside);
+
+    // 3. RetainedWorktreesSection disables sibling row buttons while one cleanup is in-flight
+    let resolveCleanup!: (v: {
+      id: string;
+      worktreePath: string;
+      cleaned: boolean;
+      forced: boolean;
+    }) => void;
+    const wtA: RetainedWorktreeRecord = {
+      id: 'wt-a',
+      swarmId: 'sw-1',
+      swarmTitle: '蜂群 A',
+      memberId: 'm-a',
+      memberName: 'dev-a',
+      sourceWorkspacePath: '/repo',
+      worktreePath: '/wt/a',
+      branch: 'worker/a',
+      reason: 'member-killed',
+      retainedAt: '2026-12-31T10:00:00.000Z',
+      existsOnDisk: true,
+      hasActiveOwner: false,
+      dirty: false,
+      unmergedCommits: 0,
+      inspectionFailed: false,
+    };
+    const wtB: RetainedWorktreeRecord = {
+      ...wtA,
+      id: 'wt-b',
+      memberId: 'm-b',
+      memberName: 'dev-b',
+      worktreePath: '/wt/b',
+      branch: 'worker/b',
+    };
+    const wtHost = doc.createElement('div');
+    container.appendChild(wtHost);
+    const wtRoot = createRoot(wtHost as unknown as Element);
+    await act(async () => {
+      wtRoot.render(
+        <RetainedWorktreesSection
+          bridge={{
+            listRetainedWorktrees: vi.fn().mockResolvedValue([wtA, wtB]),
+            cleanupRetainedWorktree: vi.fn(
+              () =>
+                new Promise<{
+                  id: string;
+                  worktreePath: string;
+                  cleaned: boolean;
+                  forced: boolean;
+                }>((res) => {
+                  resolveCleanup = res;
+                }),
+            ),
+          }}
+          visible
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const btnA = must(
+      findAll(
+        wtHost,
+        (el) => el.getAttribute('data-testid') === 'cleanup-worktree-wt-a',
+      )[0],
+      'btnA',
+    );
+    const btnB = must(
+      findAll(
+        wtHost,
+        (el) => el.getAttribute('data-testid') === 'cleanup-worktree-wt-b',
+      )[0],
+      'btnB',
+    );
+    act(() => {
+      btnA.click();
+    });
+    expect(btnA.disabled).toBe(true);
+    expect(btnB.disabled).toBe(true);
+    await act(async () => {
+      resolveCleanup({
+        id: 'wt-a',
+        worktreePath: '/wt/a',
+        cleaned: true,
+        forced: false,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 4. HistorySearchView prunes hidden entry A from open neighbor context B
+    const entryA: HistoryEntry = {
+      id: 'hist-a',
+      at: '2026-12-31T10:00:00.000Z',
+      role: 'user',
+      entryKind: 'user',
+      source: { kind: 'bunny' },
+      segmentId: 'seg-1',
+      text: 'SECRET_ENTRY_A',
+      artifacts: [],
+    };
+    const entryB: HistoryEntry = {
+      id: 'hist-b',
+      at: '2026-12-31T10:01:00.000Z',
+      role: 'assistant',
+      phase: 'final',
+      entryKind: 'reply',
+      source: { kind: 'bunny' },
+      segmentId: 'seg-1',
+      text: 'NEIGHBOR_ENTRY_B',
+      artifacts: [],
+    };
+    const portalLayer = doc.createElement('div');
+    container.appendChild(portalLayer);
+    const histHost = doc.createElement('div');
+    container.appendChild(histHost);
+    const histRoot = createRoot(histHost as unknown as Element);
+    await act(async () => {
+      histRoot.render(
+        <PortalContainerProvider
+          container={portalLayer as unknown as HTMLElement}
+        >
+          <HistorySearchView
+            board={{ tasks: [], library: [], miniapps: [] }}
+            history={[]}
+            historyPage={{
+              items: [entryA, entryB],
+              hasMore: false,
+              totalMatched: 2,
+            }}
+            enter={() => {}}
+            onQueryHistory={() => {}}
+            onLocateHistory={vi.fn().mockResolvedValue({
+              status: 'ok',
+              context: {
+                entry: entryB,
+                before: [entryA],
+                after: [],
+                location: {
+                  entryId: entryB.id,
+                  source: { kind: 'bunny' },
+                  segmentId: 'seg-1',
+                },
+              },
+            })}
+            onDeleteHistoryEntry={vi.fn().mockResolvedValue(true)}
+            onBack={() => {}}
+            onClose={() => {}}
+          />
+        </PortalContainerProvider>,
+      );
+      await Promise.resolve();
+    });
+    const entryBBtn = must(
+      findAll(
+        histHost,
+        (el) =>
+          el.tagName === 'BUTTON' &&
+          el.textContent.includes('NEIGHBOR_ENTRY_B'),
+      )[0],
+      'entryBBtn',
+    );
+    await act(async () => {
+      entryBBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const ctxPanel = must(
+      findAll(histHost, (el) => el.id === 'history-context-hist-b')[0],
+      'ctxPanel',
+    );
+    expect(ctxPanel.textContent).toContain('SECRET_ENTRY_A');
+
+    const hideABtn = must(
+      findAll(
+        histHost,
+        (el) => el.getAttribute('data-testid') === 'history-hide-hist-a',
+      )[0],
+      'hideABtn',
+    );
+    await act(async () => {
+      hideABtn.click();
+      await Promise.resolve();
+    });
+    const confirmHide = must(
+      findAll(
+        portalLayer,
+        (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '确认隐藏',
+      )[0],
+      'confirmHide',
+    );
+    await act(async () => {
+      confirmHide.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(ctxPanel.textContent).not.toContain('SECRET_ENTRY_A');
+
+    act(() => {
+      histRoot.unmount();
+      wtRoot.unmount();
+      tasksRoot.unmount();
     });
   });
 });
