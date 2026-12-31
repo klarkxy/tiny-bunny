@@ -40,6 +40,7 @@ import {
   type ManagedProcessHandle,
   normalizeSafeRelativePath,
   redactWorkerText,
+  sanitizeRedactedStderrTail,
   sanitizeStoredWorkerSettings,
   synthesizeFallbackWorktreeDiff,
   toPublicExternalWorkerProbe,
@@ -247,8 +248,10 @@ const argv = process.argv.slice(2);
 const mode = process.env.FAKE_ACP_MODE || 'normal';
 if (argv.includes('--version')) {
   if (mode === 'probe_fail_with_secret') {
-    const pad = 'P'.repeat(175);
-    process.stderr.write(pad + ' sk-ant-probesecret1111222233334444 ' + (process.env.FAKE_SECRET_EXTRA || '') + '\\n');
+    // 34-char prefix ("Version probe exited with status 1: ") + 190 P's + 1 space = 225,
+    // so the 32-char FAKE_SECRET_EXTRA spans 225..257, straddling the 240-char cap!
+    const pad = 'P'.repeat(190);
+    process.stderr.write(pad + ' ' + (process.env.FAKE_SECRET_EXTRA || '') + '\\n');
     process.exit(1);
   }
   process.stdout.write('fake-acp 1.4.2\\n');
@@ -260,13 +263,10 @@ if (mode === 'crash_on_init') {
   process.exit(42);
 }
 if (mode === 'crash_on_init_with_secret') {
-  const pad = 'X'.repeat(160);
-  process.stderr.write(
-    pad +
-      ' sk-ant-boundarysecret99999988887777 ' +
-      (process.env.FAKE_SECRET_EXTRA || '') +
-      '\\n',
-  );
+  // 53-char prefix ("ACP subprocess exited during initialize (code=42): ") + 170 X's + 1 space = 224,
+  // so the 32-char FAKE_SECRET_EXTRA spans 224..256, straddling the 240-char cap!
+  const pad = 'X'.repeat(170);
+  process.stderr.write(pad + ' ' + (process.env.FAKE_SECRET_EXTRA || '') + '\\n');
   process.exit(42);
 }
 
@@ -4788,6 +4788,42 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
         ignoredWriteRes.error?.includes('READ_ONLY_VIOLATION'),
         `Expected READ_ONLY_VIOLATION on ignored file mutation, got: ${ignoredWriteRes.error}`,
       );
+      // 2c-ii. Even when an ignored directory overflows MAX_READONLY_IGNORED_WALK_ENTRIES (>1000 files),
+      //        creating/modifying tracked or untracked Git files MUST STILL fail with READ_ONLY_VIOLATION!
+      mkdirSync(path.join(roRepo, 'dist'), { recursive: true });
+      for (let i = 0; i < 1_010; i += 1) {
+        writeFileSync(path.join(roRepo, 'dist', `f-${i}.txt`), 'x', 'utf8');
+      }
+      const overflowWriteRes = await (
+        await roDriver.startTurn(
+          {
+            runId: 'wp-a2-ro-ignored-overflow-new-file',
+            profileId: 'ro-p',
+            prompt: 'WRITE_NEW_FILE',
+            workspaceDir: roRepo,
+            access: 'read',
+            target: {
+              kind: 'external',
+              backendId: 'acp:agy',
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        )
+      ).done;
+      assert.equal(
+        overflowWriteRes.status,
+        'failed',
+        'Ignored walk overflow MUST NOT blind Git tracked/untracked READ_ONLY_VIOLATION detection',
+      );
+      assert.ok(
+        overflowWriteRes.error?.includes('READ_ONLY_VIOLATION'),
+        `Expected READ_ONLY_VIOLATION despite ignored walk overflow, got: ${overflowWriteRes.error}`,
+      );
+      rmSync(path.join(roRepo, 'sneaky.txt'), { force: true });
       rmSync(path.join(roRepo, 'dist'), { recursive: true, force: true });
 
       // 2d. Concurrent authorized read-write turn in the same shared workspace must NOT cause
@@ -5371,9 +5407,11 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
       assert.ok(sampleRedacted.includes('<data-dir>'));
       assert.ok(sampleRedacted.includes('<workspace>'));
 
-      // Path-boundary preservation: `/home/dev` MUST NOT corrupt `/home/development/app.ts`!
+      // Path-boundary preservation + shell operators: `/home/dev` MUST NOT corrupt
+      // `/home/development/app.ts` or `/home/dev-2`, while still redacting `cd /home/dev&& ...`,
+      // `ls /home/dev|wc -l`, and `rm -rf /home/dev*`!
       const boundaryPreserved = redactWorkerText(
-        'reading /home/development/app.ts and /home/dev/secret.txt',
+        'reading /home/development/app.ts /home/dev-2/x and /home/dev/secret.txt; cd /home/dev&& ls /home/dev|wc -l; rm -rf /home/dev*',
         { homeDir: '/home/dev' },
       );
       assert.ok(
@@ -5381,8 +5419,40 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
         `Path prefix sibling must NOT be corrupted by home redaction, got: ${boundaryPreserved}`,
       );
       assert.ok(
-        boundaryPreserved.includes('<home>/secret.txt'),
-        `Exact home path must still be redacted, got: ${boundaryPreserved}`,
+        boundaryPreserved.includes('/home/dev-2/x'),
+        `Hyphenated path sibling must NOT be corrupted by home redaction, got: ${boundaryPreserved}`,
+      );
+      assert.ok(
+        boundaryPreserved.includes('<home>/secret.txt') &&
+          boundaryPreserved.includes('cd <home>&& ls <home>|wc -l') &&
+          boundaryPreserved.includes('rm -rf <home>*'),
+        `Exact home path and shell-operator variants must be redacted, got: ${boundaryPreserved}`,
+      );
+
+      // Direct unit check for pre-truncation redaction right across the 240-char boundary:
+      // 220 'A's + ' ' + 32-char customSecret spans indices 221..253 (straddling 240!).
+      const directBoundaryTail = sanitizeRedactedStderrTail(
+        `${'A'.repeat(220)} ${customSecret}`,
+        { extraSecrets: [customSecret] },
+      );
+      assert.ok(
+        directBoundaryTail?.includes('[REDACTED]'),
+        `sanitizeRedactedStderrTail must replace 240-boundary extraSecret with [REDACTED], got: ${directBoundaryTail}`,
+      );
+      assert.ok(
+        !directBoundaryTail?.includes('CUSTOM_PROVIDER'),
+        `sanitizeRedactedStderrTail must not leak prefix of boundary-straddling extraSecret, got: ${directBoundaryTail}`,
+      );
+      const directBearerTail = sanitizeRedactedStderrTail(
+        `${'B'.repeat(215)} Bearer myBoundarySecretToken1234567890`,
+      );
+      assert.ok(
+        directBearerTail?.includes('Bearer [REDACTED]'),
+        `sanitizeRedactedStderrTail must replace 240-boundary Bearer token BEFORE truncation, got: ${directBearerTail}`,
+      );
+      assert.ok(
+        !directBearerTail?.includes('myBoundary'),
+        `sanitizeRedactedStderrTail must not leak Bearer token prefix across 240-char boundary, got: ${directBearerTail}`,
       );
 
       const leakyAdapter: ExternalAgentAdapter = {
@@ -5540,20 +5610,12 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
       ).done;
       assert.equal(initCrashRes.status, 'failed');
       assert.ok(
-        initCrashRes.error?.includes('[REDACTED_ANTHROPIC_KEY]'),
-        `Init stderr must actively replace boundary-straddling secret with [REDACTED_ANTHROPIC_KEY] BEFORE truncation, got: ${initCrashRes.error}`,
+        initCrashRes.error?.includes('[REDACTED]'),
+        `Init stderr must actively replace boundary-straddling extraSecret with [REDACTED] BEFORE truncation, got: ${initCrashRes.error}`,
       );
       assert.ok(
-        !initCrashRes.error?.includes('sk-ant-'),
-        `Init stderr must redact boundary-straddling secret BEFORE truncation, got: ${initCrashRes.error}`,
-      );
-      assert.ok(
-        !initCrashRes.error?.includes('boundarysecret'),
-        `Init stderr must not leak secret fragment, got: ${initCrashRes.error}`,
-      );
-      assert.ok(
-        !initCrashRes.error?.includes(customSecret),
-        `Init stderr must not leak extraSecret, got: ${initCrashRes.error}`,
+        !initCrashRes.error?.includes('CUSTOM_PROVIDER'),
+        `Init stderr must not leak prefix of boundary-straddling extraSecret, got: ${initCrashRes.error}`,
       );
 
       const probeSecretAdapter = new AcpWorkerAdapter({
@@ -5574,20 +5636,12 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
       const probeFailRes = await probeSecretAdapter.probe();
       assert.equal(probeFailRes.healthy, false);
       assert.ok(
-        probeFailRes.reason?.includes('[REDACTED_ANTHROPIC_KEY]'),
-        `Probe stderr must actively replace boundary-straddling secret with [REDACTED_ANTHROPIC_KEY] BEFORE truncation, got: ${probeFailRes.reason}`,
+        probeFailRes.reason?.includes('[REDACTED]'),
+        `Probe stderr must actively replace boundary-straddling extraSecret with [REDACTED] BEFORE truncation, got: ${probeFailRes.reason}`,
       );
       assert.ok(
-        !probeFailRes.reason?.includes('sk-ant-'),
-        `Probe stderr must redact secret BEFORE truncation, got: ${probeFailRes.reason}`,
-      );
-      assert.ok(
-        !probeFailRes.reason?.includes('probesecret'),
-        `Probe stderr must not leak secret fragment, got: ${probeFailRes.reason}`,
-      );
-      assert.ok(
-        !probeFailRes.reason?.includes(customSecret),
-        `Probe stderr must not leak extraSecret, got: ${probeFailRes.reason}`,
+        !probeFailRes.reason?.includes('CUSTOM_PROVIDER'),
+        `Probe stderr must not leak prefix of boundary-straddling extraSecret, got: ${probeFailRes.reason}`,
       );
 
       // 6c. WorkerService wires dataDir + getExtraSecrets into ExternalAgentWorkerDriver automatically!

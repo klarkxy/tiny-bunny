@@ -443,8 +443,11 @@ const MAX_READONLY_IGNORED_WALK_ENTRIES = 1_000;
 
 interface ReadOnlyWorkspaceSnapshot {
   readonly isGit: boolean;
-  readonly fingerprints: ReadonlyMap<string, string>;
-  readonly complete: boolean;
+  /** Always-complete map of Git `HEAD` + tracked/untracked/deleted/staged status fingerprints. */
+  readonly gitStatusFingerprints: ReadonlyMap<string, string>;
+  /** Bounded directory walk fingerprints (git-ignored entries or non-Git directory trees). */
+  readonly walkFingerprints: ReadonlyMap<string, string>;
+  readonly walkComplete: boolean;
 }
 
 function fingerprintFileForReadOnlyCheck(
@@ -524,11 +527,15 @@ function captureReadOnlyWorkspaceSnapshot(
   workspaceAbs: string,
 ): ReadOnlyWorkspaceSnapshot {
   const wsInfo = inspectGitWorkspace(workspaceAbs);
-  const fingerprints = new Map<string, string>();
+  const gitStatusFingerprints = new Map<string, string>();
+  const walkFingerprints = new Map<string, string>();
 
   if (wsInfo.isGit) {
     const headRes = runGitSafe(workspaceAbs, ['rev-parse', '--verify', 'HEAD']);
-    fingerprints.set('\0HEAD', headRes.ok ? headRes.stdout.trim() : 'no-head');
+    gitStatusFingerprints.set(
+      '\0HEAD',
+      headRes.ok ? headRes.stdout.trim() : 'no-head',
+    );
 
     // Include `--ignored=traditional` so writes to `.gitignore`d files/dirs (e.g. `.env`, `dist/`)
     // are caught while collapsing huge ignored directories like `node_modules/` into a single entry.
@@ -549,16 +556,17 @@ function captureReadOnlyWorkspaceSnapshot(
         const absFile = path.resolve(workspaceAbs, rel);
         if (entry.ignored) {
           const baseName = path.posix.basename(rel);
-          if (baseName === 'node_modules' || baseName === '.git') {
+          if (baseName === '.git') {
             continue;
           }
           const fp = fingerprintFileForReadOnlyCheck(absFile, true);
-          fingerprints.set(rel, `ignored:${fp}`);
-          if (fp.startsWith('dir:')) {
+          walkFingerprints.set(rel, `ignored:${fp}`);
+          // Collapse `node_modules/` to its top-level directory fingerprint instead of recursing.
+          if (baseName !== 'node_modules' && fp.startsWith('dir:')) {
             walkDirectoryFingerprints(
               absFile,
               rel,
-              fingerprints,
+              walkFingerprints,
               MAX_READONLY_IGNORED_WALK_ENTRIES,
               ignoredWalkCounter,
             );
@@ -569,7 +577,7 @@ function captureReadOnlyWorkspaceSnapshot(
           entry.kind === 'deleted'
             ? 'deleted'
             : fingerprintFileForReadOnlyCheck(absFile, true);
-        fingerprints.set(
+        gitStatusFingerprints.set(
           rel,
           `${entry.kind}:${entry.untracked ? 'u' : 't'}:${contentFp}`,
         );
@@ -577,8 +585,9 @@ function captureReadOnlyWorkspaceSnapshot(
     }
     return {
       isGit: true,
-      fingerprints,
-      complete: !ignoredWalkCounter.exceeded,
+      gitStatusFingerprints,
+      walkFingerprints,
+      walkComplete: !ignoredWalkCounter.exceeded,
     };
   }
 
@@ -588,51 +597,69 @@ function captureReadOnlyWorkspaceSnapshot(
   walkDirectoryFingerprints(
     workspaceAbs,
     '',
-    fingerprints,
+    walkFingerprints,
     MAX_READONLY_NONGIT_WALK_ENTRIES,
     counter,
   );
   return {
     isGit: false,
-    fingerprints,
-    complete: !counter.exceeded,
+    gitStatusFingerprints,
+    walkFingerprints,
+    walkComplete: !counter.exceeded,
   };
 }
 
 function diffReadOnlyWorkspaceSnapshots(
+  workspaceAbs: string,
   before: ReadOnlyWorkspaceSnapshot,
   after: ReadOnlyWorkspaceSnapshot,
   fallbackDiffFiles: readonly SynthesizedDiffFile[],
 ): readonly string[] {
   const changed = new Set<string>();
-  if (before.complete && after.complete) {
-    for (const [key, val] of after.fingerprints.entries()) {
-      if (before.fingerprints.get(key) !== val) {
+
+  // 1. Always perform FULL bidirectional comparison on Git HEAD + tracked/untracked/deleted entries,
+  //    completely independent of any ignored-directory walk overflow.
+  if (before.isGit && after.isGit) {
+    for (const [key, val] of after.gitStatusFingerprints.entries()) {
+      if (before.gitStatusFingerprints.get(key) !== val) {
         changed.add(key === '\0HEAD' ? 'HEAD' : key);
       }
     }
-    for (const key of before.fingerprints.keys()) {
-      if (!after.fingerprints.has(key)) {
-        changed.add(key === '\0HEAD' ? 'HEAD' : key);
-      }
-    }
-  } else {
-    // Partial snapshot fallback (when an oversized tree hit walk cap): still detect any
-    // modification or deletion of previously fingerprinted entries, plus newly added keys.
-    for (const [key, beforeVal] of before.fingerprints.entries()) {
-      const afterVal = after.fingerprints.get(key);
-      if (afterVal !== undefined && afterVal !== beforeVal) {
-        changed.add(key === '\0HEAD' ? 'HEAD' : key);
-      }
-    }
-    for (const [key, afterVal] of after.fingerprints.entries()) {
-      const beforeVal = before.fingerprints.get(key);
-      if (beforeVal !== undefined && beforeVal !== afterVal) {
+    for (const key of before.gitStatusFingerprints.keys()) {
+      if (!after.gitStatusFingerprints.has(key)) {
         changed.add(key === '\0HEAD' ? 'HEAD' : key);
       }
     }
   }
-  if (before.isGit && before.fingerprints.size <= 1) {
+
+  // 2. Compare walked entries (git-ignored files/dirs or non-Git directory trees).
+  if (before.walkComplete && after.walkComplete) {
+    for (const [key, val] of after.walkFingerprints.entries()) {
+      if (before.walkFingerprints.get(key) !== val) {
+        changed.add(key);
+      }
+    }
+    for (const key of before.walkFingerprints.keys()) {
+      if (!after.walkFingerprints.has(key)) {
+        changed.add(key);
+      }
+    }
+  } else {
+    // Partial walk fallback (oversized ignored/non-Git tree): detect any modification of
+    // common entries AND any deletion of previously fingerprinted entries from disk.
+    for (const [key, beforeVal] of before.walkFingerprints.entries()) {
+      const afterVal = after.walkFingerprints.get(key);
+      if (afterVal !== undefined) {
+        if (afterVal !== beforeVal) {
+          changed.add(key);
+        }
+      } else if (!existsSync(path.resolve(workspaceAbs, key))) {
+        changed.add(key);
+      }
+    }
+  }
+
+  if (before.isGit && before.gitStatusFingerprints.size <= 1) {
     for (const file of fallbackDiffFiles) {
       changed.add(file.relativePath);
     }
@@ -1423,6 +1450,7 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
             });
             const postSnapshot = captureReadOnlyWorkspaceSnapshot(workspaceAbs);
             changedPaths = diffReadOnlyWorkspaceSnapshots(
+              workspaceAbs,
               preReadOnlySnapshot,
               postSnapshot,
               fallbackDiffFiles,

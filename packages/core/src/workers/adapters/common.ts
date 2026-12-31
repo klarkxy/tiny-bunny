@@ -1351,10 +1351,11 @@ export function redactWorkerText(
   const isWin = process.platform === 'win32';
   for (const { variant, token } of pathReplacements) {
     const escaped = escapeRegExpLiteral(variant);
-    // Require path-segment boundaries so `/home/dev` does NOT corrupt `/home/development/app.ts`
-    // and `C:\Users\Bob` does NOT corrupt `C:\Users\Bobbie\file.txt`.
+    // Require path-segment boundaries (disallow trailing `[A-Za-z0-9_-]`) so `/home/dev` does NOT
+    // corrupt `/home/development/app.ts` or `/home/dev-2`, while still redacting shell operators
+    // like `cd /home/dev&& ...`, `ls /home/dev|wc -l`, and `rm -rf /home/dev*`.
     const pattern = new RegExp(
-      `(?<![A-Za-z0-9_])${escaped}(?=$|[\\\\/\\s'"\`.,:;()\\[\\]{}<>?#])`,
+      `(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_-])`,
       isWin ? 'giu' : 'gu',
     );
     if (
