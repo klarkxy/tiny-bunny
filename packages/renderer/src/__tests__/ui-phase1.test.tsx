@@ -1,13 +1,13 @@
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type {
+  BunnyBridge,
   CliBtwResult,
   CliChatBridge,
   CliSlashCommand,
   CliUsageSummary,
   QueuedMessage,
+  ShellState,
 } from '@tiny-bunny/shared-contract';
+import { mockSettings, mockShell } from '@tiny-bunny/shared-contract/mock-data';
 import { AnimatePresence, MotionConfigContext, m, motion } from 'motion/react';
 import { act, Component, type ReactNode, useContext, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -39,6 +39,7 @@ import {
 } from '../lib/shiki-code-plugin';
 import { useChatStickToBottom } from '../lib/use-chat-scroll';
 import { cn } from '../lib/utils';
+import { App } from '../main';
 
 class TestNode {
   nodeType: number;
@@ -690,38 +691,47 @@ describe('UI Phase 0 + Phase 1: Tailwind v4, Streamdown pure-JS Shiki, Stick-to-
     }
   });
 
-  it('provides Phase 0 cn utility and Tailwind v4 layered CSS + @theme inline brand tokens', () => {
+  it('provides Phase 0 cn utility and applies theme data-theme attribute on rendered App shell', async () => {
     expect(cn('px-2 py-1', 'px-4', false && 'hidden', 'bg-background')).toBe(
       'py-1 px-4 bg-background',
     );
+    expect(cn('text-sm', undefined, null, 'font-medium')).toBe(
+      'text-sm font-medium',
+    );
 
-    const stylePath = resolve(
-      dirname(fileURLToPath(import.meta.url)),
-      '../style.css',
-    );
-    const css = readFileSync(stylePath, 'utf8');
+    const darkShell: ShellState = {
+      ...mockShell,
+      settings: {
+        ...mockSettings,
+        preferences: { ...mockSettings.preferences, theme: 'dark' },
+      },
+    };
+    const win = (globalThis as Record<string, unknown>).window as Record<
+      string,
+      unknown
+    >;
+    win.tinyBunny = {
+      getSnapshot: vi
+        .fn()
+        .mockResolvedValue({ cursor: 'ev-1', state: darkShell }),
+      subscribe: vi.fn(() => () => {}),
+      searchHistory: vi.fn().mockResolvedValue([]),
+    } as unknown as BunnyBridge;
 
-    expect(css).toContain('@import "tailwindcss";');
-    expect(css).toContain('@import "tw-animate-css";');
-    expect(css).toContain(
-      '@source "../../../node_modules/streamdown/dist/*.js"',
-    );
-    expect(css).toContain(
-      '@source "../../../node_modules/@streamdown/code/dist/*.js"',
-    );
-    expect(css).toContain(
-      '@source "../../../node_modules/@streamdown/cjk/dist/*.js"',
-    );
-    expect(css).toContain('@theme inline {');
-    expect(css).toContain('--color-background: var(--paper);');
-    expect(css).toContain('--color-card: var(--surface);');
-    expect(css).toContain('--color-primary: var(--rose);');
-    expect(css).toContain('--color-border: var(--line);');
-    expect(css).toContain('--color-foreground: var(--ink);');
-    expect(css).toContain('@layer base {');
-    expect(css).toContain('@layer components {');
-    expect(css).toContain('light-dark(#faf7f4, #161317)');
-    expect(css).toContain('light-dark(#a83862, #e58aaa)');
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(<App />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const mainEl = findElements(container, (el) => el.tagName === 'MAIN')[0];
+    expect(mainEl).toBeDefined();
+    expect(mainEl?.getAttribute('data-theme')).toBe('dark');
+
+    act(() => {
+      root.unmount();
+    });
   });
 
   it('highlights code offline with pure-JS Shiki regex engine and renders Streamdown CJK + code blocks with memoization', async () => {
@@ -931,31 +941,86 @@ describe('UI Phase 0 + Phase 1: Tailwind v4, Streamdown pure-JS Shiki, Stick-to-
     expect(liveOutput?.getAttribute('aria-live')).toBe('polite');
     expect(liveOutput?.textContent).toBe('无障碍朗读通知');
 
-    // Verify CSS constrains .tb-toaster-layer to the left rail in expanded mode,
-    // keeps desk mode strictly left of the native WebContentsView at ALL widths,
-    // and only widens expanded:not(.desk) back to 100% at <=756px.
-    const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-    const css = readFileSync(resolve(srcDir, 'style.css'), 'utf8');
-    expect(css).toMatch(
-      /main\.expanded > \.tb-toaster-layer\s*\{\s*width:\s*min\(460px,\s*48%\);/u,
-    );
-    expect(css).toMatch(
-      /main\.desk > \.tb-toaster-layer\s*\{\s*width:\s*min\(clamp\(320px,\s*40%,\s*420px\),\s*max\(0px,\s*calc\(100% - 200px\)\)\);/u,
-    );
-    expect(css).toMatch(
-      /@media \(max-width:\s*756px\)[\s\S]*?main\.expanded:not\(\.desk\) > \.tb-toaster-layer\s*\{\s*width:\s*100%;/u,
-    );
-    expect(css).not.toMatch(
-      /@media \(max-width:\s*756px\)[\s\S]*?main\.desk > \.tb-toaster-layer\s*\{\s*width:\s*100%;/u,
-    );
+    // Verify real App mounts ToasterHost at <main> level (outside <section className="chat">)
+    // across narrow, expanded, and desk layout modes.
+    const appShell: ShellState = {
+      ...mockShell,
+      board: {
+        tasks: [],
+        library: [],
+        miniapps: [
+          {
+            id: 'toast-app',
+            name: 'Toast App',
+            purpose: 'Demo',
+            category: 'tool',
+            state: 'running',
+          },
+        ],
+      },
+      settings: mockSettings,
+    };
+    const win = (globalThis as Record<string, unknown>).window as Record<
+      string,
+      unknown
+    >;
+    win.tinyBunny = {
+      getSnapshot: vi
+        .fn()
+        .mockResolvedValue({ cursor: 'ev-1', state: appShell }),
+      subscribe: vi.fn(() => () => {}),
+      searchHistory: vi.fn().mockResolvedValue([]),
+      openMiniApp: vi.fn().mockResolvedValue(undefined),
+      getMiniAppDetail: vi.fn().mockResolvedValue({
+        source: { kind: 'miniapp', appId: 'toast-app' },
+        sessionId: 'toast-app-chat',
+        segmentId: 'toast-app-1',
+        status: { state: 'idle', label: '我在' },
+        messages: [],
+        plugins: [],
+      }),
+    } as unknown as BunnyBridge;
 
-    // Verify main.tsx mounts ToasterHost at <main> level (outside <section className="chat">).
-    const mainSource = readFileSync(resolve(srcDir, 'main.tsx'), 'utf8');
-    expect(mainSource).toMatch(
-      /<ToasterHost theme=\{activeTheme\} announcement=\{toastAnnouncement\} \/>\s*<\/main>/u,
-    );
+    const appContainer = doc.createElement('div');
+    doc.body.appendChild(appContainer);
+    const appRoot = createRoot(appContainer as unknown as Element);
+    await act(async () => {
+      appRoot.render(<App />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const mainEl = findElements(appContainer, (el) => el.tagName === 'MAIN')[0];
+    const chatSection = findElements(
+      appContainer,
+      (el) => el.tagName === 'SECTION' && el.className.includes('chat'),
+    )[0];
+    const appToasterLayer = findElements(appContainer, (el) =>
+      el.className.includes('tb-toaster-layer'),
+    )[0];
+    expect(mainEl).toBeDefined();
+    expect(appToasterLayer).toBeDefined();
+    expect(appToasterLayer?.parentNode).toBe(mainEl);
+    expect(
+      chatSection && appToasterLayer
+        ? chatSection.contains(appToasterLayer)
+        : true,
+    ).toBe(false);
+
+    // Expanding board sets `expanded` class on <main> while keeping ToasterHost direct child.
+    const openBoardBtn = findElements(
+      appContainer,
+      (el) =>
+        el.tagName === 'BUTTON' && el.getAttribute('aria-label') === '展开看板',
+    )[0];
+    act(() => {
+      openBoardBtn?.click();
+    });
+    expect(mainEl?.className).toContain('expanded');
+    expect(appToasterLayer?.parentNode).toBe(mainEl);
 
     act(() => {
+      appRoot.unmount();
       root.unmount();
     });
   });

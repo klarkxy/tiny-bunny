@@ -51,6 +51,7 @@ import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { WorkersConfigPanel } from '@/components/WorkersConfigPanel';
+import { useOptionalBridge } from '@/context/BridgeContext';
 import {
   MOTION_CARD_ANIMATE,
   MOTION_CARD_EXIT,
@@ -60,11 +61,12 @@ import {
   resolveTransition,
 } from '@/lib/motion';
 import { cn } from '@/lib/utils';
+import { useOptionalAppStores } from '@/stores';
 
 export type SwarmPanelTab = 'members' | 'board' | 'decisions' | 'workers';
 
 export interface SwarmPanelProps {
-  readonly bridge: BunnyBridge;
+  readonly bridge?: BunnyBridge;
   readonly swarms: readonly SwarmSummary[];
   readonly initialSwarmId?: string | null;
   readonly initialTab?: SwarmPanelTab;
@@ -224,12 +226,12 @@ function snapshotToSwarmSummary(snap: SwarmSnapshot): SwarmSummary {
  * - Strict `requestSeq` anti-race guards on every async fetch
  */
 export const SwarmPanel = memo(function SwarmPanel({
-  bridge,
+  bridge: bridgeProp,
   swarms,
   initialSwarmId,
   initialTab,
   navSeq,
-  subscribeSwarmEvents,
+  subscribeSwarmEvents: subscribeSwarmEventsProp,
   liveOccupancy,
   providers,
   onSwarmsUpdated,
@@ -237,6 +239,11 @@ export const SwarmPanel = memo(function SwarmPanel({
   onClose,
   onNotify,
 }: SwarmPanelProps) {
+  const contextBridge = useOptionalBridge();
+  const appStores = useOptionalAppStores();
+  const bridge = bridgeProp ?? contextBridge ?? ({} as BunnyBridge);
+  const subscribeSwarmEvents =
+    subscribeSwarmEventsProp ?? appStores?.swarm.subscribeEvents;
   const mountedRef = useRef(true);
   const listSwarmsSeqRef = useRef(0);
   const getSwarmSeqRef = useRef(0);
@@ -320,6 +327,26 @@ export const SwarmPanel = memo(function SwarmPanel({
       setActiveTab(initialTab);
     }
   }, [initialTab, navSeq]);
+
+  // Subscribe directly to navigationStore swarm route updates so main.tsx does
+  // not have to drill imperative `navSeq` counter props.
+  useEffect(() => {
+    const navStore = appStores?.navigation;
+    if (!navStore || navSeq !== undefined) return;
+    let lastSwarmNavVersion = navStore.getState().swarmNavVersion;
+    return navStore.subscribe((nextState) => {
+      if (nextState.swarmNavVersion === lastSwarmNavVersion) return;
+      lastSwarmNavVersion = nextState.swarmNavVersion;
+      if (nextState.route.kind === 'tasks' && nextState.route.tab === 'swarm') {
+        if (nextState.route.swarmId) {
+          setSelectedSwarmId(nextState.route.swarmId);
+        }
+        if (nextState.route.swarmTab) {
+          setActiveTab(nextState.route.swarmTab);
+        }
+      }
+    });
+  }, [appStores, navSeq]);
 
   // Keep a valid selectedSwarmId when the list updates, without wiping a freshly
   // launched Swarm whose snapshot is already active locally before the parent list catches up.

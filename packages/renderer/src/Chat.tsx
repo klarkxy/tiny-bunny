@@ -50,6 +50,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from './components/ui/dropdown-menu';
+import { useLatestRequest } from './hooks/useLatestRequest';
 import { shouldPrefillSlashCommand } from './lib/btw';
 import {
   MOTION_EASE_OUT,
@@ -67,6 +68,7 @@ import {
   parseSlashDraft,
   SlashMenu,
 } from './SlashMenu';
+import { type ConversationKey, useOptionalAppStores } from './stores';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '';
@@ -397,6 +399,7 @@ export interface ComposerProps {
     token: string,
     args: string,
   ) => Promise<void> | void;
+  readonly conversationKey?: ConversationKey;
   readonly inputFocusSeq?: number;
   readonly onConsumeInputFocus?: (seq: number) => void;
   readonly turnOverTriggerSeq?: number;
@@ -440,11 +443,13 @@ export const Composer = memo(function Composer({
   onSlashMenuOpen,
   onExecuteSlashCommand,
   onUnmatchedSlashCommand,
+  conversationKey,
   inputFocusSeq = 0,
   onConsumeInputFocus,
   turnOverTriggerSeq = 0,
   lifecycleBusyExternal = false,
 }: ComposerProps) {
+  const appStores = useOptionalAppStores();
   const [drag, highlight] = useState(false);
   const [stopMenuOpen, setStopMenuOpen] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -479,7 +484,7 @@ export const Composer = memo(function Composer({
       compactInputRef.current?.focus();
     }
   }, [inlinePanel]);
-  const panelOpSeqRef = useRef(0);
+  const panelOpGuard = useLatestRequest();
   const onCancelTurnOverRef = useRef(onCancelTurnOver);
   onCancelTurnOverRef.current = onCancelTurnOver;
 
@@ -599,7 +604,7 @@ export const Composer = memo(function Composer({
 
   function closeInlinePanel() {
     if (lifecycleBusy) return;
-    panelOpSeqRef.current += 1;
+    panelOpGuard.invalidate();
     if (inlinePanel === 'turnover') {
       onCancelTurnOver?.();
     }
@@ -608,7 +613,7 @@ export const Composer = memo(function Composer({
 
   function toggleCompactPanel() {
     if (lifecycleBusy) return;
-    panelOpSeqRef.current += 1;
+    panelOpGuard.invalidate();
     if (inlinePanel === 'turnover') {
       onCancelTurnOver?.();
     }
@@ -617,11 +622,11 @@ export const Composer = memo(function Composer({
 
   async function submitCompact() {
     if (!onCompact || lifecycleBusy) return;
-    const opSeq = ++panelOpSeqRef.current;
+    const token = panelOpGuard.next();
     setCompacting(true);
     try {
       await onCompact(compactNote.trim() || undefined);
-      if (opSeq === panelOpSeqRef.current) {
+      if (token.isCurrent()) {
         setCompactNote('');
         setInlinePanel(null);
       }
@@ -640,11 +645,11 @@ export const Composer = memo(function Composer({
       closeInlinePanel();
       return;
     }
-    const opSeq = ++panelOpSeqRef.current;
+    const token = panelOpGuard.next();
     setPreparingTurnOver(true);
     try {
       const confirmation = await onPrepareTurnOver();
-      if (opSeq === panelOpSeqRef.current && confirmation) {
+      if (token.isCurrent() && confirmation) {
         setInlinePanel('turnover');
       }
     } finally {
@@ -660,11 +665,11 @@ export const Composer = memo(function Composer({
       onCancelTurnOver?.();
       return;
     }
-    const opSeq = ++panelOpSeqRef.current;
+    const token = panelOpGuard.next();
     setTurningOver(true);
     try {
       await onConfirmTurnOver(bound);
-      if (opSeq === panelOpSeqRef.current) {
+      if (token.isCurrent()) {
         setInlinePanel(null);
       }
     } finally {
@@ -681,6 +686,29 @@ export const Composer = memo(function Composer({
       void openTurnOverRef.current();
     }
   }, [turnOverTriggerSeq]);
+
+  useEffect(() => {
+    const navStore = appStores?.navigation;
+    if (!navStore) return;
+    const processCommands = () => {
+      const navState = navStore.getState();
+      const focusReq = navState.pendingComposerFocus;
+      if (
+        focusReq &&
+        (!conversationKey || focusReq.conversationKey === conversationKey)
+      ) {
+        textareaRef.current?.focus();
+        navStore.consumeComposerFocus(focusReq.id);
+      }
+      if (navState.pendingTurnOverId !== null) {
+        const id = navState.pendingTurnOverId;
+        navStore.consumeTurnOver(id);
+        void openTurnOverRef.current();
+      }
+    };
+    processCommands();
+    return navStore.subscribe(processCommands);
+  }, [appStores, conversationKey]);
 
   const dropHandlerRef = useRef<(list: FileList | null) => void>(() => {});
   dropHandlerRef.current = (list: FileList | null) => {
