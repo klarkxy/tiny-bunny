@@ -65,10 +65,14 @@ export interface WorkspaceManagerOptions {
   readonly dataDir: string;
   /** Optional explicit override for worktree base directory (still checked against forbidden paths and dataDir). */
   readonly worktreeBaseRoot?: string;
+  /** Optional source repository roots that managed worktrees must never be placed inside. */
+  readonly excludedRepoRoots?: readonly string[];
+  /** Optional suffix generator used on name/branch collisions (defaults to 6 random hex chars). */
+  readonly generateSuffix?: () => string;
 }
 
-const MAIN_REPO_FORBIDDEN_WIN = 'H:\\Code\\tiny-bunny';
 const VALID_GIT_HEX_REV_PATTERN = /^[0-9a-f]{7,64}$/iu;
+const MAX_WORKTREE_COLLISION_ATTEMPTS = 16;
 const MANAGED_WORKTREE_BRANCH_PATTERN =
   /^worker\/[a-z0-9][a-z0-9_-]*\/[a-z0-9][a-z0-9_-]*$/u;
 const WORKTREE_META_DIRNAME = '.worktree-meta';
@@ -379,17 +383,45 @@ function assertNoPathTraversalToken(raw: string, field: string): string {
   return trimmed;
 }
 
-function sanitizeSlug(raw: string, maxLen: number): string {
+export function sanitizeSlug(raw: string, maxLen: number): string {
+  const effectiveMax = Math.max(1, Math.floor(maxLen));
   const slug = raw
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/gu, '-')
     .replace(/^[-_]+|[-_]+$/gu, '')
-    .slice(0, maxLen)
+    .slice(0, effectiveMax)
     .replace(/^[-_]+|[-_]+$/gu, '');
   if (!slug || !/^[a-z0-9]/u.test(slug)) {
-    return 'worker';
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return 'worker'.slice(0, effectiveMax);
+    }
+    const hash = createHash('sha256').update(trimmed).digest('hex').slice(0, 8);
+    if (effectiveMax <= 2) {
+      return hash.slice(0, effectiveMax);
+    }
+    return `w-${hash.slice(0, Math.min(8, effectiveMax - 2))}`;
   }
   return slug;
+}
+
+/**
+ * Walks upward from `dirPath` to detect whether it resides inside any Git repository
+ * working tree (directory or file `.git` marker). Returns the enclosing repository root
+ * if found, or `undefined` otherwise.
+ */
+export function findEnclosingGitRepoRoot(dirPath: string): string | undefined {
+  let current = canonicalizePathWithExistingAncestor(dirPath);
+  for (;;) {
+    if (existsSync(path.join(current, '.git'))) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return undefined;
+    }
+    current = parent;
+  }
 }
 
 /**
@@ -463,15 +495,25 @@ export function resolveSafeWorktreeBaseRoot(
       );
     }
   }
-  if (
-    process.platform === 'win32' &&
-    isSameOrSubpath(resolved, MAIN_REPO_FORBIDDEN_WIN)
-  ) {
+  const enclosingGitRepo = findEnclosingGitRepoRoot(resolved);
+  if (enclosingGitRepo) {
     throw new HttpError(
       400,
       'FORBIDDEN_WORKTREE_ROOT',
-      `Refusing to place managed worktrees inside ${MAIN_REPO_FORBIDDEN_WIN} (${resolved}).`,
+      `Refusing to place managed worktrees inside Git repository "${enclosingGitRepo}" (${resolved}).`,
     );
+  }
+  for (const rawExcluded of options.excludedRepoRoots ?? []) {
+    const excluded = rawExcluded.trim();
+    if (!excluded) continue;
+    const resolvedExcluded = canonicalizePathWithExistingAncestor(excluded);
+    if (isSameOrSubpath(resolved, resolvedExcluded)) {
+      throw new HttpError(
+        400,
+        'FORBIDDEN_WORKTREE_ROOT',
+        `Refusing to place managed worktrees inside excluded repository root "${resolvedExcluded}" (${resolved}).`,
+      );
+    }
   }
   return resolved;
 }
@@ -1170,31 +1212,54 @@ export class WorkspaceManager {
     this.assertSafeMetaDir();
     mkdirSync(this.baseRoot, { recursive: true });
 
+    const repoRoot = git.repoRoot;
     const shortOwner = sanitizeSlug(ownerToken, 12);
     const shortLabel = sanitizeSlug(labelToken, 20);
+    const isCandidateOccupied = (dir: string, branch: string): boolean => {
+      if (existsSync(dir)) return true;
+      const branchCheck = runGit(repoRoot, [
+        'show-ref',
+        '--verify',
+        '--quiet',
+        `refs/heads/${branch}`,
+      ]);
+      return branchCheck.ok;
+    };
+
     let candidateDir = path.join(
       this.baseRoot,
       `wt-${shortOwner}-${shortLabel}`,
     );
     let branchName = `worker/${shortOwner}/${shortLabel}`;
 
-    if (existsSync(candidateDir)) {
-      const suffix = randomBytes(3).toString('hex');
-      candidateDir = path.join(
-        this.baseRoot,
-        `wt-${shortOwner}-${shortLabel}-${suffix}`,
-      );
-      branchName = `worker/${shortOwner}/${shortLabel}-${suffix}`;
-    } else {
-      const branchCheck = runGit(git.repoRoot, [
-        'show-ref',
-        '--verify',
-        '--quiet',
-        `refs/heads/${branchName}`,
-      ]);
-      if (branchCheck.ok) {
-        const suffix = randomBytes(3).toString('hex');
-        branchName = `worker/${shortOwner}/${shortLabel}-${suffix}`;
+    if (isCandidateOccupied(candidateDir, branchName)) {
+      const nextSuffix =
+        this.options.generateSuffix ?? (() => randomBytes(3).toString('hex'));
+      let resolvedUnique = false;
+      for (
+        let attempt = 0;
+        attempt < MAX_WORKTREE_COLLISION_ATTEMPTS;
+        attempt += 1
+      ) {
+        const suffix = sanitizeSlug(nextSuffix(), 12);
+        const nextDir = path.join(
+          this.baseRoot,
+          `wt-${shortOwner}-${shortLabel}-${suffix}`,
+        );
+        const nextBranch = `worker/${shortOwner}/${shortLabel}-${suffix}`;
+        if (!isCandidateOccupied(nextDir, nextBranch)) {
+          candidateDir = nextDir;
+          branchName = nextBranch;
+          resolvedUnique = true;
+          break;
+        }
+      }
+      if (!resolvedUnique) {
+        throw new HttpError(
+          409,
+          'WORKTREE_NAME_COLLISION',
+          `Failed to allocate a unique worktree directory/branch after ${MAX_WORKTREE_COLLISION_ATTEMPTS} attempts for "${labelToken}".`,
+        );
       }
     }
 
@@ -1207,16 +1272,6 @@ export class WorkspaceManager {
         400,
         'FORBIDDEN_WORKTREE_LOCATION',
         `Refusing to create worktree "${resolvedTarget}" inside source repository "${git.repoRoot}".`,
-      );
-    }
-    if (
-      process.platform === 'win32' &&
-      isSameOrSubpath(resolvedTarget, MAIN_REPO_FORBIDDEN_WIN)
-    ) {
-      throw new HttpError(
-        400,
-        'FORBIDDEN_WORKTREE_LOCATION',
-        `Refusing to create worktree inside ${MAIN_REPO_FORBIDDEN_WIN}.`,
       );
     }
 

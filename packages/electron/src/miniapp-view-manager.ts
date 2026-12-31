@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type {
   MiniAppAgentAnswerGatewayRequest,
   MiniAppAgentCreateGatewayRequest,
@@ -28,6 +28,12 @@ import {
 
 import { MINIAPP_IPC_CHANNELS, type ShellLayoutMode } from './channels.js';
 import { CoreHttpError, type CoreManager } from './core-manager.js';
+import {
+  buildMiniAppPartition,
+  clearMiniAppPartitionStorage,
+} from './miniapp-partition.js';
+
+export { buildMiniAppPartition, clearMiniAppPartitionStorage };
 
 const MAX_MESSAGE_APPEND_LENGTH = 100_000;
 const MIN_WINDOW_DIM = 200;
@@ -166,23 +172,6 @@ function isLoadAbortedError(error: unknown): boolean {
     typeof candidate.message === 'string' &&
     candidate.message.includes('ERR_ABORTED')
   );
-}
-
-function sanitizePartitionId(appId: string): string {
-  const trimmed = appId.trim();
-  const prefix = (trimmed.replace(/[^a-zA-Z0-9._-]/gu, '_') || 'unknown').slice(
-    0,
-    48,
-  );
-  const digest = createHash('sha256')
-    .update(trimmed)
-    .digest('hex')
-    .slice(0, 12);
-  return `${prefix}-${digest}`;
-}
-
-export function buildMiniAppPartition(appId: string): string {
-  return `persist:miniapp-${sanitizePartitionId(appId)}`;
 }
 
 function parseExactLoopbackOrigin(
@@ -537,6 +526,9 @@ export class MiniAppViewManager {
     if (this.disposed) return;
     if (signal.kind === 'close') {
       await this.closeMiniApp(signal.appId);
+      if (signal.clearStorage === true) {
+        await this.clearMiniAppStorage(signal.appId).catch(() => undefined);
+      }
       return;
     }
     if (signal.kind === 'generation.changed') {
@@ -591,6 +583,17 @@ export class MiniAppViewManager {
       return;
     }
     await this.disposeSurface(surface);
+  }
+
+  /**
+   * Closes any active surface and wipes all persisted Electron session storage data
+   * (`persist:miniapp-<id>`) when uninstalling or deleting a MiniApp.
+   */
+  async clearMiniAppStorage(appId: string): Promise<void> {
+    await this.closeMiniApp(appId);
+    await clearMiniAppPartitionStorage(appId, (partition) =>
+      session.fromPartition(partition),
+    );
   }
 
   private cancelAllSurfaceAgentRuns(surface: ManagedMiniAppSurface): void {

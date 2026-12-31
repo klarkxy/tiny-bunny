@@ -51,7 +51,6 @@ import {
   validateCompactionInput,
   validateConfirmTurnOverInput,
   validateDeleteQueuedMessageInput,
-  validateDetailTurnOver,
   validateFolderGrantInput,
   validateHostHeader,
   validateMiniAppAgentAnswerRequest,
@@ -651,12 +650,6 @@ export function createCoreHttpServer(
       return;
     }
 
-    if (method === 'POST' && pathname === '/v1/turn-over') {
-      await engine.turnOverBunny('manual');
-      sendNoContent(res);
-      return;
-    }
-
     if (method === 'POST' && pathname === '/v1/stop') {
       await engine.stopAll();
       sendNoContent(res);
@@ -1050,17 +1043,6 @@ export function createCoreHttpServer(
     if (match && method === 'GET') {
       const id = decodeSegment(match[1]);
       sendJson(res, 200, engine.getMiniAppDetail(id));
-      return;
-    }
-
-    match = /^\/v1\/miniapps\/([^/]+)\/turn-over$/u.exec(pathname);
-    if (match && method === 'POST') {
-      const id = decodeSegment(match[1]);
-      const body = validateDetailTurnOver(
-        await readJsonBody(req, { optional: true }),
-      );
-      await engine.turnOverMiniApp(id, body, 'manual');
-      sendNoContent(res);
       return;
     }
 

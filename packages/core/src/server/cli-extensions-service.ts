@@ -172,7 +172,10 @@ export interface CliExtensionsServiceDeps {
     conversationId: string,
   ) => Promise<VisibleConversationSessionContext | undefined>;
   readonly stopMiniAppIfRunning: (appId: string) => Promise<void>;
-  readonly removeMiniAppFromBoard: (appId: string) => void;
+  readonly removeMiniAppFromBoard: (
+    appId: string,
+    options?: { readonly clearStorage?: boolean },
+  ) => void;
   readonly refreshRuntimeCapabilities: () => Promise<void>;
   readonly onSkillsChanged?: () => void;
   readonly remoteSkillDnsLookup?: RemoteSkillDnsLookup;
@@ -3068,7 +3071,7 @@ export class CliExtensionsService {
         throw mapRuntimeError(error, `卸载插件 "${trimmedId}" 失败。`);
       }
 
-      this.deps.removeMiniAppFromBoard(trimmedId);
+      this.deps.removeMiniAppFromBoard(trimmedId, { clearStorage: true });
       this.removeFromPluginConnectionsProjection(trimmedId);
       await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
       // Re-sync the full projection under the new epoch so no concurrent plugin toggle is lost.

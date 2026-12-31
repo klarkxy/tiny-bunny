@@ -32,9 +32,15 @@ export interface ActiveRunRecord {
   readonly processStartTimeMs: number;
   /** Origin of `processStartTimeMs`: only `'os'`-verified timestamps authorize automatic orphan kills. */
   readonly processStartTimeSource?: 'os' | 'fallback';
+  /** Raw Linux `/proc/<pid>/stat` field-22 start ticks (jiffies since boot) for exact drift-free matching. */
+  readonly processStartTicks?: number;
+  /** Linux kernel boot UUID (`/proc/sys/kernel/random/boot_id`) scoping `processStartTicks`/`ownerStartTicks` to one boot. */
+  readonly linuxBootId?: string;
   /** PID of the Core instance that spawned this process (prevents concurrent Core instances killing live siblings). */
   readonly ownerPid?: number;
   readonly ownerStartTimeMs?: number;
+  /** Raw Linux `/proc/<pid>/stat` field-22 start ticks for `ownerPid`. */
+  readonly ownerStartTicks?: number;
   /** Unique in-process instance ID so two managers inside the same Node process never kill each other's live runs. */
   readonly ownerInstanceId?: string;
   readonly ownership: ProcessOwnership;
@@ -136,6 +142,12 @@ export interface WindowsSafeProcessManagerOptions {
   readonly queryProcessStartTimeMs?: (
     pid: number,
   ) => Promise<number | undefined>;
+  /** Optional override for deterministic Linux raw start-ticks (`/proc/<pid>/stat` field 22) tests. */
+  readonly queryLinuxProcessStartTicks?: (
+    pid: number,
+  ) => Promise<number | undefined> | number | undefined;
+  /** Optional override for deterministic Linux boot ID (`/proc/sys/kernel/random/boot_id`) tests. */
+  readonly queryLinuxBootId?: () => string | undefined;
   /** Optional override for checking whether a PID currently exists. */
   readonly isPidAlive?: (pid: number) => boolean;
   /** Optional override for killing a process tree (defaults to real OS tree kill). */
@@ -1075,6 +1087,7 @@ export function defaultIsPidAlive(pid: number): boolean {
 }
 
 let cachedLinuxBootTimeSec: number | undefined;
+let cachedLinuxBootId: string | null | undefined;
 
 function readLinuxBootTimeSec(): number | undefined {
   if (cachedLinuxBootTimeSec !== undefined) return cachedLinuxBootTimeSec;
@@ -1092,6 +1105,69 @@ function readLinuxBootTimeSec(): number | undefined {
 }
 
 /**
+ * Reads the Linux kernel boot UUID (`/proc/sys/kernel/random/boot_id`) so raw
+ * `/proc/<pid>/stat` start ticks are strictly scoped to a single boot epoch and
+ * can never match an unrelated process after a host reboot.
+ */
+export function defaultQueryLinuxBootId(): string | undefined {
+  if (process.platform !== 'linux') return undefined;
+  if (cachedLinuxBootId !== undefined) {
+    return cachedLinuxBootId ?? undefined;
+  }
+  try {
+    const raw = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    if (raw) {
+      cachedLinuxBootId = raw;
+      return raw;
+    }
+  } catch {
+    // ignore
+  }
+  cachedLinuxBootId = null;
+  return undefined;
+}
+
+/**
+ * Parses field 22 (process start time in clock ticks since system boot) from a
+ * Linux `/proc/<pid>/stat` line. Anchors on the last `)` delimiter so arbitrary
+ * `comm` names containing spaces or parentheses are parsed safely.
+ */
+export function parseLinuxProcStatStartTicks(
+  statLine: string,
+): number | undefined {
+  const closeParen = statLine.lastIndexOf(')');
+  if (closeParen < 0) return undefined;
+  const fields = statLine
+    .slice(closeParen + 1)
+    .trim()
+    .split(/\s+/u);
+  // Field 22 in `/proc/<pid>/stat` is index 19 after the comm `)` delimiter.
+  const startTicksRaw = fields[19];
+  if (!startTicksRaw || !/^\d+$/u.test(startTicksRaw)) return undefined;
+  const startTicks = Number.parseInt(startTicksRaw, 10);
+  return Number.isSafeInteger(startTicks) && startTicks >= 0
+    ? startTicks
+    : undefined;
+}
+
+/**
+ * Reads raw Linux `/proc/<pid>/stat` start ticks for exact drift-free PID-reuse detection.
+ * Returns `undefined` on non-Linux platforms or when the PID cannot be inspected.
+ */
+export function defaultQueryLinuxProcessStartTicks(
+  pid: number,
+): number | undefined {
+  if (process.platform !== 'linux') return undefined;
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  try {
+    const statLine = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return parseLinuxProcStatStartTicks(statLine);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Queries the OS-level process creation timestamp in epoch milliseconds for PID-reuse validation.
  * Returns `undefined` if the process does not exist or its creation time cannot be confirmed.
  */
@@ -1101,27 +1177,13 @@ export async function defaultQueryProcessStartTimeMs(
   if (!Number.isInteger(pid) || pid <= 0) return undefined;
 
   if (process.platform === 'linux') {
-    try {
-      const statLine = readFileSync(`/proc/${pid}/stat`, 'utf8');
-      const closeParen = statLine.lastIndexOf(')');
-      if (closeParen < 0) return undefined;
-      const fields = statLine
-        .slice(closeParen + 1)
-        .trim()
-        .split(/\s+/u);
-      // Field 22 in `/proc/<pid>/stat` is index 19 after the comm `)` delimiter.
-      const startTicksRaw = fields[19];
-      if (!startTicksRaw) return undefined;
-      const startTicks = Number.parseInt(startTicksRaw, 10);
-      const bootSec = readLinuxBootTimeSec();
-      if (!Number.isFinite(startTicks) || bootSec === undefined) {
-        return undefined;
-      }
-      // Linux USER_HZ is 100 ticks/sec across x86_64/arm64.
-      return Math.trunc((bootSec + startTicks / 100) * 1_000);
-    } catch {
+    const startTicks = defaultQueryLinuxProcessStartTicks(pid);
+    const bootSec = readLinuxBootTimeSec();
+    if (startTicks === undefined || bootSec === undefined) {
       return undefined;
     }
+    // Linux USER_HZ is 100 ticks/sec across x86_64/arm64.
+    return Math.trunc((bootSec + startTicks / 100) * 1_000);
   }
 
   if (process.platform === 'win32') {
@@ -1236,6 +1298,10 @@ export class WindowsSafeProcessManager {
   readonly activeRunsPath: string;
   private readonly pidStartTimeToleranceMs: number;
   private readonly queryStartTime: (pid: number) => Promise<number | undefined>;
+  private readonly queryStartTicks: (
+    pid: number,
+  ) => Promise<number | undefined>;
+  private readonly queryBootId: () => string | undefined;
   private readonly checkPidAlive: (pid: number) => boolean;
   private readonly killTree: (pid: number) => Promise<void>;
   private readonly instanceId = randomUUID();
@@ -1248,6 +1314,8 @@ export class WindowsSafeProcessManager {
   >();
   private cachedOwnerStartTimeMs: number | undefined;
   private ownerStartTimeInFlight: Promise<number | undefined> | undefined;
+  private cachedOwnerStartTicks: number | undefined;
+  private ownerStartTicksInFlight: Promise<number | undefined> | undefined;
   private disposed = false;
 
   constructor(options: WindowsSafeProcessManagerOptions) {
@@ -1260,6 +1328,10 @@ export class WindowsSafeProcessManager {
       options.pidStartTimeToleranceMs ?? DEFAULT_PID_START_TIME_TOLERANCE_MS;
     this.queryStartTime =
       options.queryProcessStartTimeMs ?? defaultQueryProcessStartTimeMs;
+    const rawTickQuery =
+      options.queryLinuxProcessStartTicks ?? defaultQueryLinuxProcessStartTicks;
+    this.queryStartTicks = (pid) => Promise.resolve(rawTickQuery(pid));
+    this.queryBootId = options.queryLinuxBootId ?? defaultQueryLinuxBootId;
     this.checkPidAlive = options.isPidAlive ?? defaultIsPidAlive;
     this.killTree = options.killProcessTree ?? defaultKillProcessTree;
     liveProcessManagerInstanceIds.add(this.instanceId);
@@ -1379,6 +1451,34 @@ export class WindowsSafeProcessManager {
     return this.ownerStartTimeInFlight;
   }
 
+  private async getOwnerStartTicks(): Promise<number | undefined> {
+    if (this.cachedOwnerStartTicks !== undefined) {
+      return this.cachedOwnerStartTicks;
+    }
+    if (!this.ownerStartTicksInFlight) {
+      const pending = this.queryStartTicks(process.pid)
+        .then((ticks) => {
+          if (
+            typeof ticks === 'number' &&
+            Number.isSafeInteger(ticks) &&
+            ticks >= 0
+          ) {
+            this.cachedOwnerStartTicks = ticks;
+            return ticks;
+          }
+          return undefined;
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (this.ownerStartTicksInFlight === pending) {
+            this.ownerStartTicksInFlight = undefined;
+          }
+        });
+      this.ownerStartTicksInFlight = pending;
+    }
+    return this.ownerStartTicksInFlight;
+  }
+
   readPersistedActiveRuns(): readonly ActiveRunRecord[] {
     if (!existsSync(this.activeRunsPath)) return [];
     try {
@@ -1492,7 +1592,30 @@ export class WindowsSafeProcessManager {
         this.checkPidAlive(entry.ownerPid)
       ) {
         let ownerMatches = true;
+        const recordedBootId =
+          typeof entry.linuxBootId === 'string' && entry.linuxBootId.trim()
+            ? entry.linuxBootId.trim()
+            : undefined;
         if (
+          typeof entry.ownerStartTicks === 'number' &&
+          Number.isSafeInteger(entry.ownerStartTicks) &&
+          entry.ownerStartTicks >= 0
+        ) {
+          const liveBootId = this.queryBootId()?.trim() || undefined;
+          if (recordedBootId && liveBootId && liveBootId !== recordedBootId) {
+            ownerMatches = false;
+          } else {
+            const liveOwnerTicks = await this.queryStartTicks(
+              entry.ownerPid,
+            ).catch(() => undefined);
+            if (
+              liveOwnerTicks !== undefined &&
+              liveOwnerTicks !== entry.ownerStartTicks
+            ) {
+              ownerMatches = false;
+            }
+          }
+        } else if (
           typeof entry.ownerStartTimeMs === 'number' &&
           Number.isFinite(entry.ownerStartTimeMs)
         ) {
@@ -1519,7 +1642,7 @@ export class WindowsSafeProcessManager {
         }
       }
 
-      // Strictly require OS-verified creation timestamps (`processStartTimeSource === 'os'`)
+      // Strictly require OS-verified creation identity (`processStartTimeSource === 'os'`)
       // before authorizing automatic orphan termination.
       if (entry.processStartTimeSource !== 'os') {
         actions.push({
@@ -1532,30 +1655,116 @@ export class WindowsSafeProcessManager {
         continue;
       }
 
-      const liveStartTimeMs = await this.queryStartTime(entry.pid).catch(
-        () => undefined,
-      );
-      if (liveStartTimeMs === undefined) {
-        actions.push({
-          runId: entry.runId,
-          pid: entry.pid,
-          ownership: entry.ownership,
-          outcome: 'skipped-start-time-unverifiable',
-        });
-        this.retainedExternalRuns.set(entry.runId, entry);
-        continue;
-      }
+      const hasRecordedTicks =
+        typeof entry.processStartTicks === 'number' &&
+        Number.isSafeInteger(entry.processStartTicks) &&
+        entry.processStartTicks >= 0;
 
-      const driftMs = Math.abs(liveStartTimeMs - entry.processStartTimeMs);
-      if (driftMs > this.pidStartTimeToleranceMs) {
-        // PID has been reused by a newer unrelated OS process — strictly refuse to kill.
-        actions.push({
-          runId: entry.runId,
-          pid: entry.pid,
-          ownership: entry.ownership,
-          outcome: 'skipped-pid-reused',
-        });
-        continue;
+      if (hasRecordedTicks) {
+        // Scope raw `/proc/<pid>/stat` start ticks to a single Linux boot epoch so a
+        // host reboot with a reused PID + coincident tick count can NEVER kill an unrelated process.
+        const recordedBootId =
+          typeof entry.linuxBootId === 'string' && entry.linuxBootId.trim()
+            ? entry.linuxBootId.trim()
+            : undefined;
+        if (recordedBootId) {
+          const liveBootId = this.queryBootId()?.trim() || undefined;
+          if (!liveBootId) {
+            actions.push({
+              runId: entry.runId,
+              pid: entry.pid,
+              ownership: entry.ownership,
+              outcome: 'skipped-start-time-unverifiable',
+            });
+            this.retainedExternalRuns.set(entry.runId, entry);
+            continue;
+          }
+          if (liveBootId !== recordedBootId) {
+            actions.push({
+              runId: entry.runId,
+              pid: entry.pid,
+              ownership: entry.ownership,
+              outcome: 'skipped-pid-reused',
+            });
+            continue;
+          }
+        } else {
+          // Record has ticks without a boot ID (e.g. restricted container): require coarse
+          // epoch sanity via ms timestamps as a cross-reboot safeguard alongside exact ticks.
+          const liveStartTimeMs = await this.queryStartTime(entry.pid).catch(
+            () => undefined,
+          );
+          if (liveStartTimeMs === undefined) {
+            actions.push({
+              runId: entry.runId,
+              pid: entry.pid,
+              ownership: entry.ownership,
+              outcome: 'skipped-start-time-unverifiable',
+            });
+            this.retainedExternalRuns.set(entry.runId, entry);
+            continue;
+          }
+          if (Math.abs(liveStartTimeMs - entry.processStartTimeMs) > 60_000) {
+            actions.push({
+              runId: entry.runId,
+              pid: entry.pid,
+              ownership: entry.ownership,
+              outcome: 'skipped-pid-reused',
+            });
+            continue;
+          }
+        }
+
+        // On Linux within the same boot epoch, compare raw `/proc/<pid>/stat` start ticks directly.
+        const liveStartTicks = await this.queryStartTicks(entry.pid).catch(
+          () => undefined,
+        );
+        if (liveStartTicks === undefined) {
+          actions.push({
+            runId: entry.runId,
+            pid: entry.pid,
+            ownership: entry.ownership,
+            outcome: 'skipped-start-time-unverifiable',
+          });
+          this.retainedExternalRuns.set(entry.runId, entry);
+          continue;
+        }
+        if (liveStartTicks !== entry.processStartTicks) {
+          // PID has been reused by a newer unrelated OS process — strictly refuse to kill.
+          actions.push({
+            runId: entry.runId,
+            pid: entry.pid,
+            ownership: entry.ownership,
+            outcome: 'skipped-pid-reused',
+          });
+          continue;
+        }
+      } else {
+        const liveStartTimeMs = await this.queryStartTime(entry.pid).catch(
+          () => undefined,
+        );
+        if (liveStartTimeMs === undefined) {
+          actions.push({
+            runId: entry.runId,
+            pid: entry.pid,
+            ownership: entry.ownership,
+            outcome: 'skipped-start-time-unverifiable',
+          });
+          this.retainedExternalRuns.set(entry.runId, entry);
+          continue;
+        }
+
+        const driftMs = Math.abs(liveStartTimeMs - entry.processStartTimeMs);
+        if (driftMs > this.pidStartTimeToleranceMs) {
+          // PID has been reused by a newer unrelated OS process — strictly refuse to kill.
+          actions.push({
+            runId: entry.runId,
+            pid: entry.pid,
+            ownership: entry.ownership,
+            outcome: 'skipped-pid-reused',
+          });
+          continue;
+        }
       }
 
       if (
@@ -1933,11 +2142,35 @@ export class WindowsSafeProcessManager {
     }
 
     const fallbackStartMs = Date.now();
-    const [detectedStartMs, ownerStartTimeMs] = await Promise.all([
+    const [
+      detectedStartMs,
+      detectedStartTicks,
+      ownerStartTimeMs,
+      ownerStartTicks,
+    ] = await Promise.all([
       this.queryStartTime(pid).catch(() => undefined),
+      this.queryStartTicks(pid).catch(() => undefined),
       this.getOwnerStartTimeMs(),
+      this.getOwnerStartTicks(),
     ]);
     this.startingTerminators.delete(options.runId);
+
+    const validStartTicks =
+      typeof detectedStartTicks === 'number' &&
+      Number.isSafeInteger(detectedStartTicks) &&
+      detectedStartTicks >= 0
+        ? detectedStartTicks
+        : undefined;
+    const validOwnerStartTicks =
+      typeof ownerStartTicks === 'number' &&
+      Number.isSafeInteger(ownerStartTicks) &&
+      ownerStartTicks >= 0
+        ? ownerStartTicks
+        : undefined;
+    const linuxBootId = this.queryBootId()?.trim() || undefined;
+    const hasOsIdentity =
+      detectedStartMs !== undefined ||
+      (validStartTicks !== undefined && linuxBootId !== undefined);
 
     if (this.disposed) {
       const term = await terminateTree('manager-disposed-during-spawn').catch(
@@ -1952,11 +2185,17 @@ export class WindowsSafeProcessManager {
           runId: options.runId,
           pid,
           processStartTimeMs: procStartMs,
-          processStartTimeSource:
-            detectedStartMs !== undefined ? 'os' : 'fallback',
+          processStartTimeSource: hasOsIdentity ? 'os' : 'fallback',
+          ...(validStartTicks !== undefined
+            ? { processStartTicks: validStartTicks }
+            : {}),
+          ...(linuxBootId !== undefined ? { linuxBootId } : {}),
           ownerPid: process.pid,
           ownerInstanceId: this.instanceId,
           ...(ownerStartTimeMs !== undefined ? { ownerStartTimeMs } : {}),
+          ...(validOwnerStartTicks !== undefined
+            ? { ownerStartTicks: validOwnerStartTicks }
+            : {}),
           ownership: options.ownership,
           startedAt: new Date(procStartMs).toISOString(),
         });
@@ -1972,8 +2211,9 @@ export class WindowsSafeProcessManager {
     }
 
     const processStartTimeMs = detectedStartMs ?? fallbackStartMs;
-    const processStartTimeSource: 'os' | 'fallback' =
-      detectedStartMs !== undefined ? 'os' : 'fallback';
+    const processStartTimeSource: 'os' | 'fallback' = hasOsIdentity
+      ? 'os'
+      : 'fallback';
 
     if (!exited) {
       this.tracked.set(options.runId, {
@@ -1981,9 +2221,16 @@ export class WindowsSafeProcessManager {
         pid,
         processStartTimeMs,
         processStartTimeSource,
+        ...(validStartTicks !== undefined
+          ? { processStartTicks: validStartTicks }
+          : {}),
+        ...(linuxBootId !== undefined ? { linuxBootId } : {}),
         ownerPid: process.pid,
         ownerInstanceId: this.instanceId,
         ...(ownerStartTimeMs !== undefined ? { ownerStartTimeMs } : {}),
+        ...(validOwnerStartTicks !== undefined
+          ? { ownerStartTicks: validOwnerStartTicks }
+          : {}),
         ownership: options.ownership,
         startedAt: new Date(processStartTimeMs).toISOString(),
       });

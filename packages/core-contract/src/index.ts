@@ -1,6 +1,5 @@
 /** Private Electron Main ↔ Core transport contract. Never import from Renderer. */
 
-import type { DetailTurnOver } from '../../shared-contract/src/bridge.js';
 import type {
   PermissionResponse,
   QuestionResponse,
@@ -546,6 +545,8 @@ export interface MiniAppPresenterSignal {
   readonly sessionId?: string;
   readonly viewToken?: string;
   readonly generation?: string;
+  /** When true on a `close` signal (e.g. plugin uninstall), Electron clears the app's isolated partition storage. */
+  readonly clearStorage?: boolean;
   readonly at: string;
 }
 
@@ -868,7 +869,6 @@ export interface CoreApi<
     CoreSwarmApi {
   'GET /v1/events': { query: EventSubscription; event: CoreEvent };
   'GET /v1/snapshot': Get<CoreSnapshot>;
-  'POST /v1/turn-over': Command;
   'POST /v1/stop': Command;
   'POST /v1/attachments/register': Command<
     RegisterAttachmentsInput,
@@ -928,7 +928,6 @@ export interface CoreApi<
     Command<undefined, { readonly deleted: number }>
   >;
   'GET /v1/sessions/:id/messages': ById<Get<readonly ChatMessage[]>>;
-  'POST /v1/miniapps/:id/turn-over': ById<Command<DetailTurnOver>>;
   'GET /v1/miniapps': Get<readonly MiniApp[]>;
   'GET /v1/miniapps/:id/detail': ById<Get<DetailState>>;
   'POST /v1/miniapps/:id/open': ById<Command<never, MiniAppOpenResponse>>;

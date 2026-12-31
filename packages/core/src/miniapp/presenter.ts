@@ -159,10 +159,14 @@ export class TinyBunnyMiniAppPresenter implements UpstreamMiniAppPresenter {
     });
   }
 
-  notifyClose(appId: string): void {
+  notifyClose(
+    appId: string,
+    options?: { readonly clearStorage?: boolean },
+  ): void {
     this.emitSignal({
       kind: 'close',
       appId,
+      ...(options?.clearStorage ? { clearStorage: true } : {}),
       at: new Date().toISOString(),
     });
   }
