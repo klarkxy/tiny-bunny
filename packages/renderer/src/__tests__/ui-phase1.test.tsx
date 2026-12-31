@@ -1007,26 +1007,27 @@ describe('UI Phase 0 + Phase 1: Tailwind v4, Streamdown pure-JS Shiki, Stick-to-
         : true,
     ).toBe(false);
 
-    // Expanding board sets `expanded` class on <main> while keeping ToasterHost direct child.
-    const openBoardBtn = findElements(
+    // Expanding tasks screen sets `expanded` class on <main> while keeping ToasterHost direct child.
+    const openTasksBtn = findElements(
       appContainer,
       (el) =>
-        el.tagName === 'BUTTON' && el.getAttribute('aria-label') === '展开看板',
+        el.tagName === 'BUTTON' && el.getAttribute('aria-label') === '任务',
     )[0];
     act(() => {
-      openBoardBtn?.click();
+      openTasksBtn?.click();
     });
     expect(mainEl?.className).toContain('expanded');
     expect(appToasterLayer?.parentNode).toBe(mainEl);
 
     // Entering a MiniApp transitions <main> into `desk` mode while keeping ToasterHost
     // mounted at <main> level (outside <section className="chat">).
-    const miniAppsTabBtn = findElements(
+    const miniAppsNavBtn = findElements(
       appContainer,
-      (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '小程序',
+      (el) =>
+        el.tagName === 'BUTTON' && el.getAttribute('aria-label') === '小程序',
     )[0];
     act(() => {
-      miniAppsTabBtn?.click();
+      miniAppsNavBtn?.click();
     });
     const openToastAppBtn = findElements(
       appContainer,

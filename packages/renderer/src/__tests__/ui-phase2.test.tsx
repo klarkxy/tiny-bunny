@@ -725,6 +725,11 @@ class Phase2Document extends Phase2Node {
     return node;
   }
 
+  createDocumentFragment(): Phase2Node {
+    const frag = new Phase2Node(11, '#document-fragment', this);
+    return frag;
+  }
+
   createTreeWalker(
     root: Phase2Node,
     _whatToShow: number,
@@ -989,6 +994,15 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
     };
 
     class FakeSelectElement extends Phase2Element {}
+    Object.defineProperty(FakeSelectElement.prototype, 'value', {
+      configurable: true,
+      get(this: Phase2Element & { _selectVal?: string }) {
+        return this._selectVal ?? '';
+      },
+      set(this: Phase2Element & { _selectVal?: string }, next: string) {
+        this._selectVal = String(next);
+      },
+    });
     class FakeInputElement extends Phase2Element {}
     class FakeIFrameElement extends Phase2Element {}
 
@@ -1051,6 +1065,13 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
       HTMLIFrameElement: FakeIFrameElement,
     };
 
+    class FakeDocumentFragment extends Phase2Node {
+      constructor() {
+        super(11, '#document-fragment', doc);
+      }
+    }
+    win.DocumentFragment = FakeDocumentFragment;
+    g.DocumentFragment = FakeDocumentFragment;
     doc = new Phase2Document(win);
     win.document = doc;
     win.window = win;
@@ -1264,6 +1285,7 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
         composerHost,
         (el) =>
           el.tagName === 'BUTTON' &&
+          el.className.includes('stop-trigger') &&
           el.getAttribute('aria-haspopup') === 'menu',
       )[0],
       'stopTrigger',
@@ -2109,28 +2131,28 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
       await Promise.resolve();
     });
 
-    const historyDetails = must(
+    const historyAside = must(
       findElements(
         container,
-        (el) => el.tagName === 'DETAILS' && el.className.includes('history'),
+        (el) =>
+          el.tagName === 'ASIDE' &&
+          el.getAttribute('data-testid') === 'drawer-history-view',
       )[0],
-      'historyDetails',
+      'historyAside',
     );
     const searchInput = must(
       findElements(
-        historyDetails,
+        historyAside,
         (el) => el.tagName === 'INPUT' && el.getAttribute('type') === 'search',
       )[0],
       'historySearchInput',
     );
-    expect(historyDetails.open).toBe(true);
     expect(doc.activeElement).toBe(searchInput);
-    // Even after async `<details>` `toggle` fires, history search ran strictly once.
     expect(onQueryHistory).toHaveBeenCalledTimes(1);
     expect(onConsumeOpenHistory).toHaveBeenCalledWith(1);
 
     // Unmount (Board closed) and remount with consumed seq=0 (normal Tasks tab open):
-    // History <details> must remain collapsed.
+    // History view must not automatically open.
     act(() => {
       root.unmount();
     });
@@ -2155,14 +2177,14 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
       );
       await Promise.resolve();
     });
-    const historyDetails2 = must(
+    expect(
       findElements(
         container,
-        (el) => el.tagName === 'DETAILS' && el.className.includes('history'),
-      )[0],
-      'historyDetails2',
-    );
-    expect(historyDetails2.open).toBe(false);
+        (el) =>
+          el.tagName === 'ASIDE' &&
+          el.getAttribute('data-testid') === 'drawer-history-view',
+      ),
+    ).toHaveLength(0);
 
     act(() => {
       root2.unmount();

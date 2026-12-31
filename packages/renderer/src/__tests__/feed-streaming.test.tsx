@@ -17,20 +17,79 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Composer, Feed, FeedRow } from '../Chat';
 import { App } from '../main';
 import { Board, MiniAppSurface, Settings } from '../Panels';
+import { TasksScreen } from '../screens/TasksScreen';
 import { applyCoreEvents, createCoreEventBatcher } from '../streaming-events';
 
 // Minimal DOM shim sufficient for React 18 createRoot() + reconciliation tests without external DOM packages.
 class FakeNode {
-  nodeType: number;
+  private _nodeType: number;
   nodeName: string;
-  parentNode: FakeNode | null = null;
+  private _parentNode: FakeNode | null = null;
   childNodes: FakeNode[] = [];
   ownerDocument: FakeDocument;
+  listeners = new Map<string, Set<(event: unknown) => void>>();
 
   constructor(nodeType: number, nodeName: string, ownerDocument: FakeDocument) {
-    this.nodeType = nodeType;
+    this._nodeType = nodeType;
     this.nodeName = nodeName;
     this.ownerDocument = ownerDocument;
+  }
+
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  get nodeType(): number {
+    return this._nodeType;
+  }
+
+  set nodeType(v: number) {
+    this._nodeType = v;
+  }
+
+  get parentNode(): FakeNode | null {
+    return this._parentNode;
+  }
+
+  set parentNode(v: FakeNode | null) {
+    this._parentNode = v;
+  }
+
+  get parentElement(): FakeElement | null {
+    return this._parentNode instanceof FakeElement ? this._parentNode : null;
+  }
+
+  get children(): FakeElement[] {
+    return this.childNodes.filter(
+      (child): child is FakeElement => child instanceof FakeElement,
+    );
+  }
+
+  get isConnected(): boolean {
+    let cur: FakeNode | null = this;
+    while (cur) {
+      if (cur === this.ownerDocument) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  contains(node: FakeNode | null): boolean {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
   }
 
   get firstChild(): FakeNode | null {
@@ -79,6 +138,9 @@ class FakeNode {
   get textContent(): string {
     return this.childNodes.map((c) => c.textContent).join('');
   }
+  getRootNode(): FakeDocument {
+    return this.ownerDocument;
+  }
 
   set textContent(value: string) {
     for (const c of this.childNodes) c.parentNode = null;
@@ -119,7 +181,14 @@ class FakeElement extends FakeNode {
   tagName: string;
   namespaceURI: string;
   attributes = new Map<string, string>();
-  style: Record<string, string> = {};
+  style: Record<string, unknown> = {
+    setProperty(name: string, value: string) {
+      this[name] = value;
+    },
+    removeProperty(name: string) {
+      delete this[name];
+    },
+  };
   value = '';
   checked = false;
   disabled = false;
@@ -181,6 +250,8 @@ class FakeElement extends FakeNode {
   dispatchEvent(event: {
     type: string;
     bubbles?: boolean;
+    button?: number;
+    ctrlKey?: boolean;
     target?: unknown;
     currentTarget?: unknown;
     defaultPrevented?: boolean;
@@ -189,6 +260,8 @@ class FakeElement extends FakeNode {
   }): boolean {
     const evt = {
       ...event,
+      type: event.type,
+      bubbles: Boolean(event.bubbles),
       target: event.target ?? this,
       defaultPrevented: false,
       preventDefault() {
@@ -226,14 +299,85 @@ class FakeElement extends FakeNode {
     }
     return false;
   }
-  focus(): void {}
+  get firstElementChild(): FakeElement | null {
+    return this.children[0] ?? null;
+  }
+
+  get nextElementSibling(): FakeElement | null {
+    if (!this.parentNode) return null;
+    const siblings = this.parentNode.children;
+    const idx = siblings.indexOf(this);
+    return idx >= 0 ? (siblings[idx + 1] ?? null) : null;
+  }
+
+  get localName(): string {
+    return this.tagName.toLowerCase();
+  }
+
+  insertAdjacentElement(
+    position: 'beforebegin' | 'afterbegin' | 'beforeend' | 'afterend',
+    el: FakeElement,
+  ): FakeElement {
+    if (position === 'afterbegin') {
+      this.insertBefore(el, this.firstChild);
+    } else if (position === 'beforeend') {
+      this.appendChild(el);
+    } else if (position === 'beforebegin' && this.parentNode) {
+      this.parentNode.insertBefore(el, this);
+    } else if (position === 'afterend' && this.parentNode) {
+      this.parentNode.insertBefore(el, this.nextSibling);
+    }
+    return el;
+  }
+
+  remove(): void {
+    if (this.parentNode) this.parentNode.removeChild(this);
+  }
+
+  focus(): void {
+    this.ownerDocument.activeElement = this;
+  }
   blur(): void {}
   scrollIntoView(): void {}
+  getBoundingClientRect() {
+    return {
+      top: 0,
+      left: 0,
+      right: 100,
+      bottom: 30,
+      width: 100,
+      height: 30,
+      x: 0,
+      y: 0,
+      toJSON() {
+        return this;
+      },
+    };
+  }
+  querySelectorAll(): FakeElement[] {
+    return [];
+  }
+  hasAttribute(name: string): boolean {
+    return this.attributes.has(name);
+  }
+  get dataset(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [k, v] of this.attributes) {
+      if (k.startsWith('data-')) {
+        const camel = k
+          .slice(5)
+          .replace(/-([a-z])/gu, (_, ch: string) => ch.toUpperCase());
+        out[camel] = v;
+      }
+    }
+    return out;
+  }
 }
 
 class FakeDocument extends FakeNode {
   defaultView: Record<string, unknown>;
   documentElement: FakeElement;
+  head: FakeElement;
   body: FakeElement;
   activeElement: FakeElement | null = null;
   listeners = new Map<string, Set<(event: unknown) => void>>();
@@ -243,12 +387,37 @@ class FakeDocument extends FakeNode {
     this.ownerDocument = this;
     this.defaultView = win;
     this.documentElement = new FakeElement('html', this);
+    this.head = new FakeElement('head', this);
     this.body = new FakeElement('body', this);
+    this.documentElement.appendChild(this.head);
     this.documentElement.appendChild(this.body);
+    this.activeElement = this.body;
   }
 
   getElementById(_id: string): FakeElement | null {
     return null;
+  }
+  getElementsByTagName(tag: string): FakeElement[] {
+    const target = tag.toUpperCase();
+    return findElements(this.documentElement, (el) => el.tagName === target);
+  }
+  querySelectorAll(): FakeElement[] {
+    return [];
+  }
+  createTreeWalker(root: FakeNode) {
+    const elements = findElements(root, () => true);
+    let idx = -1;
+    let current: FakeElement | null = null;
+    return {
+      get currentNode() {
+        return current;
+      },
+      nextNode() {
+        idx += 1;
+        current = elements[idx] ?? null;
+        return current;
+      },
+    };
   }
   createElement(tag: string): FakeElement {
     return new FakeElement(tag, this);
@@ -275,6 +444,35 @@ class FakeDocument extends FakeNode {
   }
   removeEventListener(type: string, listener: (event: unknown) => void): void {
     this.listeners.get(type)?.delete(listener);
+  }
+  dispatchEvent(event: {
+    type: string;
+    bubbles?: boolean;
+    button?: number;
+    ctrlKey?: boolean;
+    target?: unknown;
+    currentTarget?: unknown;
+    defaultPrevented?: boolean;
+    preventDefault?: () => void;
+    stopPropagation?: () => void;
+  }): boolean {
+    const evt = {
+      ...event,
+      target: event.target ?? this,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {},
+    };
+    const set = this.listeners.get(evt.type);
+    if (set) {
+      evt.currentTarget = this;
+      for (const listener of [...set]) {
+        listener(evt);
+      }
+    }
+    return !evt.defaultPrevented;
   }
 }
 
@@ -541,22 +739,45 @@ describe('200-message feed streaming regression', () => {
   let prevWindow: unknown;
   let prevDocument: unknown;
   let prevNavigator: unknown;
+  let prevNode: unknown;
+  let prevEventTarget: unknown;
+  let prevElement: unknown;
+  let prevHTMLElement: unknown;
+  let prevGetComputedStyle: unknown;
+  let prevNodeFilter: unknown;
   let prevActEnv: unknown;
   let doc: FakeDocument;
   let container: FakeElement;
 
   beforeEach(() => {
-    prevWindow = (globalThis as Record<string, unknown>).window;
-    prevDocument = (globalThis as Record<string, unknown>).document;
-    prevNavigator = (globalThis as Record<string, unknown>).navigator;
-    prevActEnv = (globalThis as Record<string, unknown>)
-      .IS_REACT_ACT_ENVIRONMENT;
+    const g = globalThis as Record<string, unknown>;
+    prevWindow = g.window;
+    prevDocument = g.document;
+    prevNavigator = g.navigator;
+    prevNode = g.Node;
+    prevEventTarget = g.EventTarget;
+    prevElement = g.Element;
+    prevHTMLElement = g.HTMLElement;
+    prevGetComputedStyle = g.getComputedStyle;
+    prevNodeFilter = g.NodeFilter;
+    prevActEnv = g.IS_REACT_ACT_ENVIRONMENT;
 
     const win: Record<string, unknown> = {
       setTimeout,
       clearTimeout,
       addEventListener() {},
       removeEventListener() {},
+      getComputedStyle: () => ({
+        display: 'block',
+        visibility: 'visible',
+        position: 'static',
+        overflow: 'visible',
+        overflowX: 'visible',
+        overflowY: 'visible',
+        paddingRight: '0px',
+        marginRight: '0px',
+        getPropertyValue: () => '',
+      }),
       requestAnimationFrame: (cb: () => void) => Number(setTimeout(cb, 0)),
       cancelAnimationFrame: (id: number) => clearTimeout(id),
       Node: FakeNode,
@@ -567,9 +788,20 @@ describe('200-message feed streaming regression', () => {
     doc = new FakeDocument(win);
     win.document = doc;
     win.window = win;
-    (globalThis as Record<string, unknown>).window = win;
-    (globalThis as Record<string, unknown>).document = doc;
-    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    g.window = win;
+    g.document = doc;
+    g.Node = FakeNode;
+    g.EventTarget = FakeNode;
+    g.Element = FakeElement;
+    g.HTMLElement = FakeElement;
+    g.getComputedStyle = win.getComputedStyle;
+    g.NodeFilter = {
+      SHOW_ELEMENT: 1,
+      FILTER_ACCEPT: 1,
+      FILTER_REJECT: 2,
+      FILTER_SKIP: 3,
+    };
+    g.IS_REACT_ACT_ENVIRONMENT = true;
     Object.defineProperty(globalThis, 'navigator', {
       value: { userAgent: 'node' },
       configurable: true,
@@ -580,10 +812,16 @@ describe('200-message feed streaming regression', () => {
   });
 
   afterEach(() => {
-    (globalThis as Record<string, unknown>).window = prevWindow;
-    (globalThis as Record<string, unknown>).document = prevDocument;
-    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT =
-      prevActEnv;
+    const g = globalThis as Record<string, unknown>;
+    g.window = prevWindow;
+    g.document = prevDocument;
+    g.Node = prevNode;
+    g.EventTarget = prevEventTarget;
+    g.Element = prevElement;
+    g.HTMLElement = prevHTMLElement;
+    g.getComputedStyle = prevGetComputedStyle;
+    g.NodeFilter = prevNodeFilter;
+    g.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
     if (prevNavigator !== undefined) {
       Object.defineProperty(globalThis, 'navigator', {
         value: prevNavigator,
@@ -844,8 +1082,8 @@ describe('200-message feed streaming regression', () => {
       Composer as unknown as { type: (...args: unknown[]) => unknown },
       'type',
     );
-    const boardSpy = vi.spyOn(
-      Board as unknown as { type: (...args: unknown[]) => unknown },
+    const tasksScreenSpy = vi.spyOn(
+      TasksScreen as unknown as { type: (...args: unknown[]) => unknown },
       'type',
     );
     const miniAppSurfaceSpy = vi.spyOn(
@@ -861,24 +1099,24 @@ describe('200-message feed streaming regression', () => {
     });
     expect(sseListener).toBeDefined();
 
-    // Open Board panel via the real header button in App.
-    const openBoardBtn = findElements(
+    // Open Tasks screen via the real header button in App.
+    const openTasksBtn = findElements(
       container,
       (el) =>
-        el.tagName === 'BUTTON' && el.getAttribute('title') === '展开看板',
+        el.tagName === 'BUTTON' && el.getAttribute('aria-label') === '任务',
     )[0];
-    expect(openBoardBtn).toBeDefined();
+    expect(openTasksBtn).toBeDefined();
     act(() => {
-      openBoardBtn?.click();
+      openTasksBtn?.click();
     });
 
-    // Confirm Board is mounted and Settings is NOT mounted.
-    expect(boardSpy).toHaveBeenCalled();
+    // Confirm TasksScreen is mounted and Settings is NOT mounted.
+    expect(tasksScreenSpy).toHaveBeenCalled();
     expect(container.textContent).not.toContain('本地生效 · 无遥测');
 
     feedRowSpy.mockClear();
     composerSpy.mockClear();
-    boardSpy.mockClear();
+    tasksScreenSpy.mockClear();
     miniAppSurfaceSpy.mockClear();
 
     const libraryFindSpy = vi.spyOn(shellWithDetail.board.library, 'find');
@@ -912,20 +1150,21 @@ describe('200-message feed streaming regression', () => {
     expect(bunnyRenderedRowIds).toHaveLength(10);
     expect(bunnyRenderedRowIds.every((id) => id === 'msg-active')).toBe(true);
     expect(composerSpy).toHaveBeenCalledTimes(0);
-    expect(boardSpy).toHaveBeenCalledTimes(0);
+    expect(tasksScreenSpy).toHaveBeenCalledTimes(0);
     expect(libraryFindSpy).toHaveBeenCalledTimes(0);
     expect(miniappsFindSpy).toHaveBeenCalledTimes(0);
     expect(tasksFindSpy).toHaveBeenCalledTimes(0);
     expect(cardsFindSpy).toHaveBeenCalledTimes(0);
 
-    // Switch to MiniApp desk view (mounts MiniAppSurface) via the real Board UI.
-    const miniappsTabBtn = findElements(
+    // Switch to MiniApp desk view (mounts MiniAppSurface) via the real header button.
+    const miniappsNavBtn = findElements(
       container,
-      (el) => el.tagName === 'BUTTON' && el.textContent === '小程序',
+      (el) =>
+        el.tagName === 'BUTTON' && el.getAttribute('aria-label') === '小程序',
     )[0];
-    expect(miniappsTabBtn).toBeDefined();
+    expect(miniappsNavBtn).toBeDefined();
     act(() => {
-      miniappsTabBtn?.click();
+      miniappsNavBtn?.click();
     });
     const openAppBtn = findElements(
       container,
@@ -975,7 +1214,7 @@ describe('200-message feed streaming regression', () => {
     feedSpy.mockRestore();
     feedRowSpy.mockRestore();
     composerSpy.mockRestore();
-    boardSpy.mockRestore();
+    tasksScreenSpy.mockRestore();
     miniAppSurfaceSpy.mockRestore();
     act(() => {
       root.unmount();
@@ -1084,10 +1323,27 @@ describe('200-message feed streaming regression', () => {
       await Promise.resolve();
     });
 
-    // Trigger prepareTurnOver via the Composer "翻篇" button.
+    // Trigger prepareTurnOver via Composer "更多对话操作" menu -> "翻篇，开始新一段"
+    const moreBtn = findElements(
+      container,
+      (el) =>
+        el.tagName === 'BUTTON' &&
+        el.getAttribute('data-testid') === 'composer-more-btn',
+    )[0];
+    expect(moreBtn).toBeDefined();
+    await act(async () => {
+      moreBtn?.dispatchEvent({
+        type: 'pointerdown',
+        bubbles: true,
+        button: 0,
+        ctrlKey: false,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     const turnOverBtn = findElements(
       container,
-      (el) => el.tagName === 'BUTTON' && el.textContent.includes('翻篇'),
+      (el) => el.getAttribute('data-testid') === 'composer-action-turnover',
     )[0];
     expect(turnOverBtn).toBeDefined();
     await act(async () => {
@@ -1218,9 +1474,26 @@ describe('200-message feed streaming regression', () => {
       await Promise.resolve();
     });
 
+    const moreBtn = findElements(
+      container,
+      (el) =>
+        el.tagName === 'BUTTON' &&
+        el.getAttribute('data-testid') === 'composer-more-btn',
+    )[0];
+    expect(moreBtn).toBeDefined();
+    await act(async () => {
+      moreBtn?.dispatchEvent({
+        type: 'pointerdown',
+        bubbles: true,
+        button: 0,
+        ctrlKey: false,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     const turnOverBtn = findElements(
       container,
-      (el) => el.tagName === 'BUTTON' && el.textContent.includes('翻篇'),
+      (el) => el.getAttribute('data-testid') === 'composer-action-turnover',
     )[0];
     expect(turnOverBtn).toBeDefined();
     await act(async () => {

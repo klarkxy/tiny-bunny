@@ -70,7 +70,6 @@ export interface BunnyBridge {
     listener: (event: CoreResyncRequiredEvent) => void,
   ): () => void;
   getSnapshot(): Promise<{ state: ShellState; cursor: string }>;
-  turnOver(): Promise<void>;
   stopAll(): Promise<void>;
   replyPermission(id: string, input: PermissionResponse): Promise<void>;
   answerQuestions(id: string, input: QuestionResponse): Promise<void>;
@@ -109,7 +108,6 @@ export interface BunnyBridge {
   /** Native folder picker stays in Electron Main; OS drag/drop resolution stays in preload. */
   chooseFolder(): Promise<import('./conversation.js').FolderRef | undefined>;
   stopMiniApp(appId: string): Promise<void>;
-  turnOverMiniApp(appId: string, input?: DetailTurnOver): Promise<void>;
   getSettings(): Promise<Settings>;
   updateSettings(change: SettingsChange): Promise<Settings>;
 

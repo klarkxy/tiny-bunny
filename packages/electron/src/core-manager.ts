@@ -165,7 +165,6 @@ import type {
   CoreResyncRequiredEvent,
   DeleteQueuedMessageInput,
   DetailState,
-  DetailTurnOver,
   EventSubscription,
   ExternalWorkerProbePublic,
   HistoryEntry,
@@ -1131,20 +1130,6 @@ export class CoreManager {
 
   getSnapshot(): Promise<CoreSnapshot> {
     return this.request<CoreSnapshot>('GET', '/v1/snapshot');
-  }
-
-  /**
-   * Compatibility wrapper retained until WP-UI-2 migrates legacy Renderer call sites.
-   * Routes through the Core two-step prepare/confirm turn-over flow.
-   */
-  async turnOver(): Promise<void> {
-    const confirmation = await this.prepareTurnOver('bunny');
-    const result = await this.confirmTurnOver('bunny', {
-      confirmationId: confirmation.confirmationId,
-    });
-    if (result.status !== 'turned-over') {
-      throw new Error(`Bunny turn-over failed (${result.code}).`);
-    }
   }
 
   stopAll(): Promise<void> {
@@ -3012,24 +2997,6 @@ export class CoreManager {
       `/v1/miniapps/${encodeURIComponent(appId)}/stop`,
       {},
     );
-  }
-
-  /**
-   * Compatibility wrapper retained until WP-UI-2 migrates legacy Renderer call sites.
-   * Stages optional plugin selections and routes through the Core two-step prepare/confirm flow.
-   */
-  async turnOverMiniApp(appId: string, input?: DetailTurnOver): Promise<void> {
-    if (input?.pluginIds !== undefined) {
-      await this.updateMiniAppPlugins(appId, input.pluginIds);
-    }
-    const conversationId: ConversationId = `miniapp:${appId}`;
-    const confirmation = await this.prepareTurnOver(conversationId);
-    const result = await this.confirmTurnOver(conversationId, {
-      confirmationId: confirmation.confirmationId,
-    });
-    if (result.status !== 'turned-over') {
-      throw new Error(`MiniApp "${appId}" turn-over failed (${result.code}).`);
-    }
   }
 
   getSettings(): Promise<Settings> {

@@ -95,7 +95,6 @@ import type {
   CoreResyncRequiredEvent,
   DeleteQueuedMessageInput,
   DetailState,
-  DetailTurnOver,
   EventSubscription,
   ExternalWorkerProbePublic,
   FolderGrant,
@@ -1103,10 +1102,6 @@ const bridge: BunnyBridge = {
     return ipcRenderer.invoke(IPC_CHANNELS.getSnapshot);
   },
 
-  turnOver(): Promise<void> {
-    return ipcRenderer.invoke(IPC_CHANNELS.turnOver);
-  },
-
   stopAll(): Promise<void> {
     return ipcRenderer.invoke(IPC_CHANNELS.stopAll);
   },
@@ -1197,10 +1192,6 @@ const bridge: BunnyBridge = {
 
   stopMiniApp(appId: string): Promise<void> {
     return ipcRenderer.invoke(IPC_CHANNELS.stopMiniApp, appId);
-  },
-
-  turnOverMiniApp(appId: string, input?: DetailTurnOver): Promise<void> {
-    return ipcRenderer.invoke(IPC_CHANNELS.turnOverMiniApp, appId, input);
   },
 
   getSettings(): Promise<Settings> {

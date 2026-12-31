@@ -2284,16 +2284,28 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
         await Promise.resolve();
       });
 
-      // Open SwarmPanel via header nav button
-      const swarmNavBtn = must(
+      // Open Swarm detail via Tasks nav -> swarm row (WP-UI-2 IA: Swarm lives inside Tasks)
+      const tasksNavBtn = must(
         findElements(
           container,
-          (el) => el.getAttribute('aria-label') === '蜂群协同',
+          (el) => el.getAttribute('aria-label') === '任务',
         )[0],
-        'swarmNavBtn',
+        'tasksNavBtn',
       );
       await act(async () => {
-        swarmNavBtn.click();
+        tasksNavBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const swarmRowBtn = must(
+        findElements(
+          container,
+          (el) => el.getAttribute('data-swarm-row-id') === 'sw-burst',
+        )[0],
+        'swarmRowBtn',
+      );
+      await act(async () => {
+        swarmRowBtn.click();
         await Promise.resolve();
         await Promise.resolve();
       });

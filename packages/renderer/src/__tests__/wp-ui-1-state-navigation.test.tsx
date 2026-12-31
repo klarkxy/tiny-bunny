@@ -316,11 +316,12 @@ describe('WP-UI-1: Route discriminated union & navigationStore', () => {
         'expanded',
       ],
       [{ kind: 'drawer', view: 'library' }, 'expanded'],
-      [{ kind: 'drawer', view: 'history' }, 'expanded'],
-      [{ kind: 'drawer', view: 'usage', returnAppId: 'app-1' }, 'expanded'],
+      [{ kind: 'drawer', view: 'history', returnAppId: 'app-1' }, 'expanded'],
       [{ kind: 'miniapp' }, 'expanded'],
       [{ kind: 'miniapp', appId: 'app-1' }, 'desk'],
       [{ kind: 'settings', section: 'account' }, 'expanded'],
+      [{ kind: 'settings', section: 'look' }, 'expanded'],
+      [{ kind: 'settings', section: 'advanced' }, 'expanded'],
     ];
 
     for (const [route, expected] of cases) {

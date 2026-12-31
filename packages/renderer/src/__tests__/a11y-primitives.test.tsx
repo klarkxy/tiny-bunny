@@ -747,6 +747,18 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
       1,
     );
 
+    // Enter Pure History view to verify semantic filter groups
+    const openHistoryBtn = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('历史'),
+      )[0],
+      'openHistoryBtn',
+    );
+    act(() => {
+      openHistoryBtn.click();
+    });
+
     // Pure History semantic filter groups
     const scopeGroup = findElements(
       container,
@@ -782,6 +794,20 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
       artifactToggle.click();
     });
     expect(artifactToggle.getAttribute('aria-pressed')).toBe('true');
+
+    // Return to Tasks list before entering Task Detail
+    const backFromHistoryBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' &&
+          el.getAttribute('aria-label') === '返回抽屉',
+      )[0],
+      'backFromHistoryBtn',
+    );
+    act(() => {
+      backFromHistoryBtn.click();
+    });
 
     // Enter Task Detail and verify child-session FilterChipGroup
     const firstTaskRow = must(
@@ -1139,7 +1165,17 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
     );
     expect(doc.activeElement).toBe(boardAside);
 
-    // 3. Pure History disclosure (aria-expanded + aria-controls) + archivedSegmentView focus & restore
+    // 3. Open Pure History view and verify disclosure (aria-expanded + aria-controls) + archivedSegmentView focus & restore
+    const openHistoryBtn = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('历史'),
+      )[0],
+      'openHistoryBtn',
+    );
+    act(() => {
+      openHistoryBtn.click();
+    });
     const historyRowBtn = must(
       findElements(
         container,
@@ -1404,47 +1440,63 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
     expect(userBubble.getAttribute('tabindex')).toBe('-1');
     expect(assistantReply.getAttribute('tabindex')).toBe('-1');
 
-    // Open Board, expand history row, click 定位原轮次
-    const openBoardBtn = must(
+    // Open Tasks -> Drawer -> History (WP-UI-2 IA: History lives in Drawer)
+    const openTasksBtn = must(
       findElements(
         container,
         (el) =>
-          el.tagName === 'BUTTON' && el.getAttribute('title') === '展开看板',
+          el.tagName === 'BUTTON' && el.getAttribute('aria-label') === '任务',
       )[0],
-      'openBoardBtn',
+      'openTasksBtn',
     );
     await act(async () => {
-      openBoardBtn.click();
+      openTasksBtn.click();
       await Promise.resolve();
       await Promise.resolve();
     });
 
-    const boardAside = must(
+    const goDrawerBtn = must(
       findElements(
         container,
         (el) =>
-          el.tagName === 'ASIDE' && el.getAttribute('aria-label') === '看板',
+          el.tagName === 'BUTTON' && el.textContent.includes('去抽屉查看成果'),
       )[0],
-      'boardAside',
-    );
-    const historyDetails = must(
-      findElements(
-        boardAside,
-        (el) =>
-          el.tagName === 'DETAILS' && el.getAttribute('class') === 'history',
-      )[0],
-      'historyDetails',
+      'goDrawerBtn',
     );
     await act(async () => {
-      historyDetails.open = true;
-      historyDetails.dispatchEvent({ type: 'toggle', bubbles: false });
+      goDrawerBtn.click();
       await Promise.resolve();
       await Promise.resolve();
     });
+
+    const openHistoryBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' &&
+          el.getAttribute('data-testid') === 'drawer-open-history-btn',
+      )[0],
+      'openHistoryBtn',
+    );
+    await act(async () => {
+      openHistoryBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const historyAside = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'ASIDE' &&
+          el.getAttribute('data-testid') === 'drawer-history-view',
+      )[0],
+      'historyAside',
+    );
 
     const historyRowBtn = must(
       findElements(
-        boardAside,
+        historyAside,
         (el) =>
           el.tagName === 'BUTTON' &&
           el.hasAttribute('aria-expanded') &&
@@ -1460,7 +1512,7 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
 
     const jumpBtn = must(
       findElements(
-        boardAside,
+        historyAside,
         (el) =>
           el.tagName === 'BUTTON' &&
           (el.getAttribute('aria-label') ?? '').startsWith('定位原轮次：'),
