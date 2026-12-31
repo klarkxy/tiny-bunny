@@ -29,6 +29,8 @@ pnpm run start:app
 
 先同步上游再安装依赖，工作区会用到子模块里的包。以后没有改动源码时，在仓库根目录运行 `pnpm run start:app` 即可。
 
+本地开发调试渲染层热重载（HMR）时，可运行 `pnpm run dev`（构建一次 Core 与 Electron，由环回 Vite 开发服务器托管 Renderer，并自动清除 `ELECTRON_RUN_AS_NODE` 后启动桌面端；支持 `--skip-build`、`--port <n>` / `--port=<n>`，并继承 `TINY_BUNNY_DATA_DIR`）。在 Windows 上也可以直接双击或运行仓库根目录的 `dev.cmd`（参数会原样转发给 `pnpm run dev`）。
+
 窗口可以直接打开。第一次发消息前，在 **设置 → 登录与模型** 登录 MiniMax 或 Codex，也可以填写 API Key 或添加自定义模型服务。选好默认模型后，试着发一条消息。按 **Ctrl+K**（macOS 用 **⌘K**）可以快速打开命令面板。
 
 遇到启动或账号问题，请看[使用指南](docs/guide.md)。要改代码，请先读[开发约定](AGENTS.md)和[架构说明](docs/design/tiny-bunny-design.md)。

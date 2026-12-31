@@ -23,6 +23,8 @@ pnpm run build:all
 pnpm run start:app
 ```
 
+For local UI development with Renderer HMR, run `pnpm run dev` (builds Core and Electron once, serves the Renderer on a loopback Vite dev server, strips `ELECTRON_RUN_AS_NODE` for the GUI Shell, supports `--skip-build` and `--port <n>` / `--port=<n>`, and honours `TINY_BUNNY_DATA_DIR`). On Windows, you can also double-click or run `dev.cmd` from the repository root (arguments are forwarded to `pnpm run dev`).
+
 Open **设置 → 登录与模型** to sign in with MiniMax or Codex, enter a MiniMax API key or add a custom endpoint. Select a default model before sending a request. Press **Ctrl+K** or **Cmd+K** to open the command palette.
 
 Use a dedicated private directory for `TINY_BUNNY_DATA_DIR` if you override the default. Keep credentials and logs private. Only install trusted MiniApps. Their Node processes can run local code.

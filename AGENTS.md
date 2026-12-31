@@ -50,6 +50,9 @@ Run all commands from the repository root:
 | `pnpm run check`        | Run Biome lint, format, and assist checks in strict mode (`biome check --error-on-warnings .`)                                                |
 | `pnpm run typecheck`    | Typecheck `tsconfig.json`, `packages/electron/tsconfig.json`, `packages/renderer/tsconfig.json`, and `packages/shared-contract/tsconfig.json` |
 | `pnpm run build:all`    | Build Core, Renderer, and Electron bundles                                                                                                    |
+| `pnpm run dev`          | Launch local desktop dev environment (builds Core + Electron, serves Renderer via loopback Vite HMR, strips `ELECTRON_RUN_AS_NODE`, honours `TINY_BUNNY_DATA_DIR`; supports `--skip-build`, `--port <n>` / `--port=<n>`) |
+| `dev.cmd`               | Windows double-click / CLI wrapper for `pnpm run dev` (unsets `ELECTRON_RUN_AS_NODE` and forwards CLI arguments)                              |
+| `pnpm run test:dev-launcher` | Run unit & CLI tests for `scripts/dev.mjs` and `scripts/lib/electron-binary.mjs`                                                         |
 | `pnpm --filter @tiny-bunny/electron test` | Run Electron unit tests (`core-manager`, `isolation-guard`, `workers-swarm-bridge`)                                         |
 | `pnpm --filter @tiny-bunny/renderer test` | Run Renderer Vitest unit tests (a11y, streaming, UI Phase 1–2, M-S3 Swarm/Workers UI)                                       |
 
