@@ -2799,6 +2799,11 @@ async function run(): Promise<void> {
       'concurrent-race.md',
     );
     writeFileSync(concurrentRaceFile, '# Concurrent Race\n', 'utf8');
+    const deletedBeforeSyncFile = path.join(
+      concurrentRaceDir,
+      'deleted-before-sync.md',
+    );
+    writeFileSync(deletedBeforeSyncFile, '# Deleted Before Sync\n', 'utf8');
     const seedRaceRow = {
       id: 'art-concurrent-race',
       name: 'concurrent-race.md',
@@ -2810,6 +2815,18 @@ async function run(): Promise<void> {
       workspaceDir,
       spaceId: 'space-alpha',
       deliveredAtMs: baseTime + 9000,
+    };
+    const deletedBeforeSyncRow = {
+      id: 'art-deleted-before-sync',
+      name: 'deleted-before-sync.md',
+      path: deletedBeforeSyncFile,
+      extension: 'md',
+      category: 'document',
+      sessionId: 'task-001',
+      sessionTitle: 'Q2 Market Research',
+      workspaceDir,
+      spaceId: 'space-alpha',
+      deliveredAtMs: baseTime + 9000.5,
     };
     const reportRaceRow = {
       id: 'art-report',
@@ -2848,7 +2865,7 @@ async function run(): Promise<void> {
       cliService: {
         listSessions: async () => [],
         listArtifacts: async () => ({
-          artifacts: [seedRaceRow, reportRaceRow],
+          artifacts: [seedRaceRow, deletedBeforeSyncRow, reportRaceRow],
           hasMore: false,
           indexing: false,
           indexErrorCount: 0,
@@ -2867,13 +2884,28 @@ async function run(): Promise<void> {
       'available',
     );
     assert.equal(
+      beforeRaceLibrary.find((i) => i.id === 'art-deleted-before-sync')
+        ?.fileStatus,
+      'available',
+    );
+    assert.equal(
+      beforeRaceLibrary.find((i) => i.id === 'art-deleted-before-sync')?.appId,
+      'race-miniapp',
+    );
+    assert.equal(
       beforeRaceLibrary.find((i) => i.id === 'art-report')?.appId,
       'race-miniapp',
     );
 
-    // Trigger an async sync with 602 rows so chunk 0 verifies seedRaceRow & reportRaceRow as available
-    // (with race-miniapp matched), then during a mid-batch event-loop yield delete concurrentRaceFile,
-    // open it via HTTP (410 -> missing), and remove race-miniapp before the sync commits.
+    // Delete deletedBeforeSyncFile before starting the sync so the catalog sync itself marks it
+    // missing; concurrent MiniApp removal must NOT bump artifactStatusRevisionById and falsely
+    // preserve the stale `available` status at pre-commit reconciliation.
+    unlinkSync(deletedBeforeSyncFile);
+
+    // Trigger an async sync with 603 rows so chunk 0 verifies seedRaceRow & reportRaceRow as available
+    // (with race-miniapp matched) and deletedBeforeSyncRow as missing, then during a mid-batch
+    // event-loop yield delete concurrentRaceFile, open it via HTTP (410 -> missing), and remove
+    // race-miniapp before the sync commits.
     const activeRestartedServer = restartedServer;
     let raceSyncDone = false;
     let concurrentMutationRanInFlight = false;
@@ -2913,7 +2945,12 @@ async function run(): Promise<void> {
               }, 5);
             });
             return {
-              artifacts: [seedRaceRow, reportRaceRow, ...raceFillerRows],
+              artifacts: [
+                seedRaceRow,
+                deletedBeforeSyncRow,
+                reportRaceRow,
+                ...raceFillerRows,
+              ],
               hasMore: false,
               indexing: false,
               indexErrorCount: 0,
@@ -2952,6 +2989,15 @@ async function run(): Promise<void> {
       'Concurrent openArtifact -> missing update during async sync must NOT be overwritten by stale chunk snapshot',
     );
     assert.equal(raceItemAfter?.openable, 'unavailable');
+    const deletedBeforeSyncAfter = afterRaceLibrary.find(
+      (i) => i.id === 'art-deleted-before-sync',
+    );
+    assert.equal(
+      deletedBeforeSyncAfter?.fileStatus,
+      'missing',
+      'Concurrent MiniApp removal during async sync must NOT falsely preserve stale available status for newly missing artifacts',
+    );
+    assert.equal(deletedBeforeSyncAfter?.openable, 'unavailable');
     const reportItemAfter = afterRaceLibrary.find((i) => i.id === 'art-report');
     assert.equal(
       reportItemAfter?.appId,
@@ -2960,8 +3006,137 @@ async function run(): Promise<void> {
     );
     assert.equal(reportItemAfter?.openable, 'system');
 
+    // Concurrent MiniApp mutation during async revoke-folder revalidation:
+    // revoking a folder must still transition all revoked artifacts to `unavailable` even when
+    // recomputeArtifactsMiniAppOpenability runs mid-revalidation.
+    const revokeRaceDir = path.join(tempRoot, 'revoke-race-folder');
+    mkdirSync(revokeRaceDir, { recursive: true });
+    const grantRevokeRaceRes = await httpReq(
+      restartedServer,
+      'POST',
+      '/v1/folders/grants',
+      {
+        folder: {
+          id: 'folder-revoke-race',
+          name: 'revoke-race-folder',
+          kind: 'folder',
+        },
+        path: revokeRaceDir,
+        access: 'read',
+      },
+    );
+    assert.equal(grantRevokeRaceRes.status, 200);
+
+    restartedStateEngine.state.board.miniapps.push({
+      id: 'revoke-race-miniapp',
+      name: '撤销并发测试工坊',
+      purpose: '编辑 Markdown 文档',
+      category: 'document',
+      state: 'running',
+    });
+
+    const revokeRaceRows: Array<typeof seedRaceRow> = [];
+    for (let i = 0; i < 300; i += 1) {
+      const revokeFile = path.join(
+        revokeRaceDir,
+        `revoked-${String(i).padStart(3, '0')}.md`,
+      );
+      writeFileSync(revokeFile, `# Revoke Race ${i}\n`, 'utf8');
+      revokeRaceRows.push({
+        id: `art-revoke-race-${String(i).padStart(3, '0')}`,
+        name: `revoked-${String(i).padStart(3, '0')}.md`,
+        path: revokeFile,
+        extension: 'md',
+        category: 'document',
+        sessionId: 'task-001',
+        sessionTitle: 'Q2 Market Research',
+        workspaceDir: revokeRaceDir,
+        spaceId: 'space-alpha',
+        deliveredAtMs: baseTime + 11000 + i,
+      });
+    }
+
+    await restartedInternal.syncTasksFromLiveRuntime({
+      cliService: {
+        listSessions: async () => [],
+        listArtifacts: async () => ({
+          artifacts: [reportRaceRow, ...revokeRaceRows],
+          hasMore: false,
+          indexing: false,
+          indexErrorCount: 0,
+          spaces: [{ id: 'space-alpha', name: 'Alpha Space' }],
+        }),
+      },
+      bunnyAgentName: 'bunny',
+      bunnyMainSessionId: 'bunny-root-2',
+    });
+
+    const beforeRevokeLibrary = (
+      await httpReq(restartedServer, 'GET', '/v1/library')
+    ).json<LibraryItem[]>();
+    assert.equal(
+      beforeRevokeLibrary.find((i) => i.id === 'art-revoke-race-000')
+        ?.fileStatus,
+      'available',
+    );
+    assert.equal(
+      beforeRevokeLibrary.find((i) => i.id === 'art-revoke-race-000')?.appId,
+      'revoke-race-miniapp',
+    );
+
+    let revokeDone = false;
+    let miniAppRemovedDuringRevoke = false;
+    const revokeRacePromise = httpReq(restartedServer, 'PUT', '/v1/settings', {
+      kind: 'revoke-folder',
+      folderId: 'folder-revoke-race',
+    }).finally(() => {
+      revokeDone = true;
+    });
+    await new Promise<void>((resolve, reject) => {
+      setTimeout(() => {
+        try {
+          miniAppRemovedDuringRevoke = !revokeDone;
+          assert.equal(
+            restartedRemoveFn.removeMiniAppFromBoard('revoke-race-miniapp'),
+            true,
+            'Concurrent MiniApp removal during revoke-folder revalidation must succeed',
+          );
+          resolve();
+        } catch (err) {
+          reject(err);
+        }
+      }, 2);
+    });
+    const revokeRaceRes = await revokeRacePromise;
+    assert.equal(revokeRaceRes.status, 200);
+    assert.equal(
+      miniAppRemovedDuringRevoke,
+      true,
+      'MiniApp removal must execute while async revoke-folder revalidation is still in flight',
+    );
+
+    const afterRevokeLibrary = (
+      await httpReq(restartedServer, 'GET', '/v1/library')
+    ).json<LibraryItem[]>();
+    const revokedItemsAfter = afterRevokeLibrary.filter((i) =>
+      i.id.startsWith('art-revoke-race-'),
+    );
+    assert.equal(revokedItemsAfter.length, revokeRaceRows.length);
+    for (const item of revokedItemsAfter) {
+      assert.equal(
+        item.fileStatus,
+        'unavailable',
+        `Revoked artifact ${item.id} must become unavailable even when MiniApp openability recomputes mid-revalidation`,
+      );
+      assert.equal(item.openable, 'unavailable');
+    }
+
+    const verifiedParityLabels = parityCases.map((tc) => tc.label).join('/');
+    const eaccesSkipNote = lockedDirChmodApplied
+      ? ''
+      : ' (EACCES skipped on win32/root)';
     pass(
-      'Group 6: Sync/async boundary error-code parity (ENOENT/ENOTDIR/ELOOP/EACCES) and concurrent openArtifact / MiniApp removal guards during async catalog sync verified',
+      `Group 6: Sync/async boundary error-code parity (${verifiedParityLabels})${eaccesSkipNote} and concurrent openArtifact / MiniApp mutation guards during async catalog sync & folder revocation verified`,
     );
 
     // Group 7: Parallel board projection equivalence, concurrency cap reversion guard,

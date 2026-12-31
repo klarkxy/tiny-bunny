@@ -4878,7 +4878,10 @@ export class TinyBunnyCoreEngine {
     artifactId: string,
     nextStatus: 'available' | 'missing' | 'unavailable',
     reason: string | undefined,
-    options?: { readonly persist?: boolean },
+    options?: {
+      readonly persist?: boolean;
+      readonly recordFileStatusRevision?: boolean;
+    },
   ): boolean {
     let changed = false;
     let resolvedAppIdForRefs: string | undefined;
@@ -4932,10 +4935,11 @@ export class TinyBunnyCoreEngine {
               (prev.kind === 'link' ? '在线链接' : '已核验交付物')
             : prev.summary;
 
+      const fileStatusChanged =
+        prev.fileStatus !== nextStatus || prev.unavailableReason !== nextReason;
       if (
-        prev.fileStatus !== nextStatus ||
+        fileStatusChanged ||
         prev.openable !== nextOpenable ||
-        prev.unavailableReason !== nextReason ||
         prev.appId !== matchedAppId ||
         prev.summary !== nextSummary
       ) {
@@ -4963,11 +4967,13 @@ export class TinyBunnyCoreEngine {
           });
         }
         this.events.emit({ type: 'library.added', item: nextItem });
-        this.artifactStatusRevision += 1;
-        this.artifactStatusRevisionById.set(
-          artifactId,
-          this.artifactStatusRevision,
-        );
+        if (fileStatusChanged && options?.recordFileStatusRevision !== false) {
+          this.artifactStatusRevision += 1;
+          this.artifactStatusRevisionById.set(
+            artifactId,
+            this.artifactStatusRevision,
+          );
+        }
         changed = true;
       }
     }
@@ -5029,6 +5035,7 @@ export class TinyBunnyCoreEngine {
       if (
         this.updateArtifactStatusInState(item.id, 'available', undefined, {
           persist: false,
+          recordFileStatusRevision: false,
         })
       ) {
         anyChanged = true;
