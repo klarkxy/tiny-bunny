@@ -2482,43 +2482,76 @@ export async function runM1ServerVerify(
         await wpdSse.close();
       }
 
-      // Verify durable window was NOT evicted by the 10+ ephemeral message.delta frames.
+      // Verify durable window was NOT evicted and events.jsonl was NOT polluted by 20+
+      // ephemeral message.delta frames even while an active SSE client is attached.
       const windowCheckDir = path.join(dataDir, 'wpd-delta-no-evict');
-      const noEvictLog = new CoreEventLog(windowCheckDir, {
+      const noEvictServer = await startCoreServer({
+        dataDir: windowCheckDir,
+        runtimeMode: 'offline',
+        writeIpcFile: false,
         maxRetainedEvents: 3,
       });
-      const baseCursor = noEvictLog.currentCursor();
-      noEvictLog.emit({ type: 'notice.read', noticeId: 'keep-1' });
-      noEvictLog.emit({ type: 'notice.read', noticeId: 'keep-2' });
-      for (let i = 0; i < 20; i += 1) {
-        noEvictLog.broadcastEphemeral({
-          type: 'message.delta',
-          source: { kind: 'bunny' },
-          segmentId: 'seg-1',
-          messageId: 'm-1',
-          text: `d-${i}`,
+      try {
+        const baseCursor = noEvictServer.engine.events.currentCursor();
+        noEvictServer.engine.events.emit({
+          type: 'notice.read',
+          noticeId: 'keep-1',
         });
+        noEvictServer.engine.events.emit({
+          type: 'notice.read',
+          noticeId: 'keep-2',
+        });
+        const activeSse = await openSseStream({
+          port: noEvictServer.port,
+          token: noEvictServer.ownerToken,
+        });
+        try {
+          assert.ok(
+            noEvictServer.engine.events.activeClientCount() >= 1,
+            'SSE client must be attached so broadcastEphemeral exercises its full fan-out path',
+          );
+          for (let i = 0; i < 20; i += 1) {
+            noEvictServer.engine.events.broadcastEphemeral({
+              type: 'message.delta',
+              source: { kind: 'bunny' },
+              segmentId: 'seg-1',
+              messageId: 'm-1',
+              text: `d-${i}`,
+            });
+          }
+          await activeSse.waitFor(
+            (evts) =>
+              evts.filter((e) => e.type === 'message.delta').length >= 20,
+          );
+        } finally {
+          await activeSse.close();
+        }
+        const kept = noEvictServer.engine.events.listAfter(baseCursor);
+        assert.equal(
+          kept.length,
+          2,
+          'Ephemeral message.delta events with active SSE client must never evict durable events from retained window',
+        );
+        await noEvictServer.engine.events.flush();
+        const persistedRaw = readFileSync(
+          noEvictServer.engine.events.filePath,
+          'utf8',
+        );
+        assert.equal(
+          persistedRaw.includes('"message.delta"'),
+          false,
+          'Ephemeral message.delta must never be persisted to events.jsonl',
+        );
+      } finally {
+        await noEvictServer.close();
       }
-      const kept = noEvictLog.listAfter(baseCursor);
-      assert.equal(
-        kept.length,
-        2,
-        'Ephemeral message.delta events must never evict durable events from retained window',
-      );
-      await noEvictLog.flush();
-      const persistedRaw = readFileSync(noEvictLog.filePath, 'utf8');
-      assert.equal(
-        persistedRaw.includes('"message.delta"'),
-        false,
-        'Ephemeral message.delta must never be persisted to events.jsonl',
-      );
 
       // Verify pendingLines buffer cap invalidates older cursors with 409 instead of unbounded growth.
       const overflowDir = path.join(dataDir, 'wpd-pending-overflow');
       const overflowLog = new CoreEventLog(overflowDir, {
         maxRetainedEvents: 50,
         maxPendingLines: 5,
-      } as ConstructorParameters<typeof CoreEventLog>[1]);
+      });
       // Block disk writes by creating a directory at events.jsonl so pendingLines cannot flush.
       mkdirSync(overflowLog.filePath, { recursive: true });
       const preOverflowCursor = overflowLog.emit({
@@ -6302,20 +6335,24 @@ export async function runM1ServerVerify(
       maxRetained,
       'Trailing partial JSON corruption must be truncated on reload',
     );
-    for (let idx = 0; idx < repairedLines.length; idx += 1) {
+    const loadedRetained2 = eventLog2.getRetainedEvents();
+    assert.equal(
+      loadedRetained2.length,
+      maxRetained,
+      'Reloaded CoreEventLog must decode exact retained window into memory via backward 64 KiB tail reads',
+    );
+    for (let idx = 0; idx < loadedRetained2.length; idx += 1) {
       const expectedOrdinal = totalEmitted - maxRetained + 1 + idx;
       const expectedSeq = eventLog1StartSeq + expectedOrdinal;
-      const rawLine = repairedLines[idx];
-      assert.ok(rawLine, `Expected repaired line at index ${idx}`);
-      const ev = JSON.parse(rawLine) as CoreEvent;
+      const ev = loadedRetained2[idx];
       assert.equal(
-        ev.cursor,
+        ev?.cursor,
         formatCursor(expectedSeq, eventLog1.currentEpoch),
       );
       assert.equal(
-        ev.type === 'composer.draft.appended' ? ev.text : '',
+        ev?.type === 'composer.draft.appended' ? ev.text : '',
         `chunk-${expectedOrdinal}-${utf8Filler}`,
-        `Multibyte UTF-8 payload at seq ${expectedSeq} across 64 KiB chunk boundaries must decode intact`,
+        `Multibyte UTF-8 payload at seq ${expectedSeq} decoded by loadFromDisk across 64 KiB chunk boundaries must stay intact`,
       );
     }
 
@@ -6363,6 +6400,11 @@ export async function runM1ServerVerify(
     assert.equal(
       parseCursorSequence(legacyReloaded.currentCursor()),
       legacyCount + STARTUP_SEQ_MARGIN,
+    );
+    assert.equal(
+      legacyReloaded.getRetainedEvents().length,
+      maxRetained,
+      'Reloaded legacy CoreEventLog must retain exact compacted window in memory',
     );
     assert.throws(
       () => legacyReloaded.listAfter(`ev-${legacyCount - maxRetained}`),
@@ -6525,6 +6567,13 @@ export async function runM1ServerVerify(
     assert.equal(
       parseCursorSequence(appendRecovered.currentCursor()),
       appendStartSeq + 7 + STARTUP_SEQ_MARGIN,
+    );
+    assert.deepEqual(
+      appendRecovered.getRetainedEvents().map((e) => e.cursor),
+      [1, 2, 3, 4, 5, 6, 7].map((n) =>
+        formatCursor(appendStartSeq + n, appendFailLog.currentEpoch),
+      ),
+      'Reloaded CoreEventLog must decode all 7 recovered events in order from disk',
     );
 
     // Windows transient rename lock retry helper verification (EPERM / EBUSY / EACCES).

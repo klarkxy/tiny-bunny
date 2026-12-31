@@ -644,6 +644,14 @@ export class CoreEventLog {
     return this.clients.size;
   }
 
+  getRetainedEvents(): readonly CoreEvent[] {
+    const result: CoreEvent[] = [];
+    this.forEachRetained((record) => {
+      result.push(record.event);
+    });
+    return result;
+  }
+
   emit(payload: CoreEventPayload, at = new Date().toISOString()): CoreEvent {
     if (this.pendingLines.length >= this.maxPendingLines) {
       this.handlePendingLinesOverflow();
