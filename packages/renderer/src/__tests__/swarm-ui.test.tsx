@@ -2986,6 +2986,107 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
     act(() => root.unmount());
   });
 
+  it('rejects invalid backendLimits/adapterLimits keys client-side and strips legacy keys on hydrate (WP-G)', async () => {
+    const updateWorkerConcurrency = vi.fn().mockResolvedValue({
+      ...makeSampleConcurrency(),
+      globalMaxConcurrent: 6,
+    });
+    const bridge = {
+      listWorkerProfiles: vi
+        .fn()
+        .mockResolvedValue(makeSampleProfilesResponse()),
+      updateWorkerProfiles: vi
+        .fn()
+        .mockResolvedValue(makeSampleProfilesResponse()),
+      getWorkerOccupancy: vi.fn().mockResolvedValue(makeSampleOccupancy()),
+      getWorkerConcurrency: vi.fn().mockResolvedValue({
+        ...makeSampleConcurrency(),
+        backendLimits: { builtin: 4, 'external-acp': 2, 'external-cli': 2 },
+        adapterLimits: { 'acp:gemini': 2, 'acp:claude': 2 },
+      }),
+      updateWorkerConcurrency,
+      listWorkerAdapters: vi.fn().mockResolvedValue(makeSampleAdapters()),
+    };
+
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <WorkersConfigPanel bridge={bridge} visible />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Open fine-grained bucket caps collapsible
+    const capsToggle = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' &&
+          (el.textContent ?? '').includes('细粒度分桶上限'),
+      )[0],
+      'capsToggle',
+    );
+    act(() => {
+      capsToggle.click();
+    });
+
+    // Attempt to add removed backend key 'external-cli' under default category 'backendLimits'
+    const capKeyInput = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '分桶键名',
+      )[0],
+      'capKeyInput',
+    );
+    const setCapBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && (el.textContent ?? '').trim() === '设置',
+      )[0],
+      'setCapBtn',
+    );
+    act(() => {
+      setInputValue(capKeyInput, 'external-cli');
+    });
+    act(() => {
+      setCapBtn.click();
+    });
+    expect(container.textContent).toContain('无效的后端分桶键「external-cli」');
+    expect(container.textContent).toContain(
+      'builtin、external-acp、external-native',
+    );
+
+    // Saving concurrency still succeeds without sending legacy/invalid keys!
+    const saveConcBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && (el.textContent ?? '').includes('保存'),
+      )[0],
+      'saveConcBtn',
+    );
+    await act(async () => {
+      saveConcBtn.click();
+      await Promise.resolve();
+    });
+    expect(updateWorkerConcurrency).toHaveBeenCalledWith(
+      expect.objectContaining({
+        backendLimits: { builtin: 4, 'external-acp': 2 },
+        adapterLimits: { 'acp:gemini': 2 },
+      }),
+    );
+
+    act(() => root.unmount());
+  });
+
   it('guards same-swarmId double-refresh out-of-order responses, clears snapshot immediately on switch, and avoids post-delete 404 re-select (P2 #2/#3/#4 + P3 #9)', async () => {
     const swarmA = makeSampleSummary({ id: 'sw-a', title: 'Swarm A' });
     const swarmB = makeSampleSummary({ id: 'sw-b', title: 'Swarm B' });

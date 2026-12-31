@@ -122,6 +122,27 @@ const EXTERNAL_BACKENDS: readonly ExternalBackendId[] = [
   'native:codex-app-server',
 ];
 
+const VALID_BACKEND_LIMIT_KEYS: readonly string[] = [
+  'builtin',
+  'external-acp',
+  'external-native',
+];
+const VALID_BACKEND_LIMIT_KEY_SET = new Set<string>(VALID_BACKEND_LIMIT_KEYS);
+const VALID_ADAPTER_LIMIT_KEY_SET = new Set<string>(EXTERNAL_BACKENDS);
+
+function filterAllowedLimitRecord(
+  record: Readonly<Record<string, number>>,
+  allowed: ReadonlySet<string>,
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(record)) {
+    if (allowed.has(k)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 const AUTH_STATUS_META: Record<
   ExternalWorkerProbePublic['authStatus'],
   { readonly label: string; readonly variant: BadgeProps['variant'] }
@@ -396,8 +417,14 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
         String(Math.max(5, Math.round(cfg.externalPoolIdleTtlMs / 1000))),
       );
       setLimitsDraft({
-        backendLimits: { ...cfg.backendLimits },
-        adapterLimits: { ...cfg.adapterLimits },
+        backendLimits: filterAllowedLimitRecord(
+          cfg.backendLimits,
+          VALID_BACKEND_LIMIT_KEY_SET,
+        ),
+        adapterLimits: filterAllowedLimitRecord(
+          cfg.adapterLimits,
+          VALID_ADAPTER_LIMIT_KEY_SET,
+        ),
         providerAuthLimits: { ...cfg.providerAuthLimits },
         modelLimits: { ...cfg.modelLimits },
         profileLimits: { ...cfg.profileLimits },
@@ -841,6 +868,25 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
     if (!concurrency) return;
     const key = capKeyInput.trim();
     if (!key) return;
+    if (
+      capCategory === 'backendLimits' &&
+      !VALID_BACKEND_LIMIT_KEY_SET.has(key)
+    ) {
+      setErrorMessage(
+        `无效的后端分桶键「${key}」，仅支持：${VALID_BACKEND_LIMIT_KEYS.join('、')}`,
+      );
+      return;
+    }
+    if (
+      capCategory === 'adapterLimits' &&
+      !VALID_ADAPTER_LIMIT_KEY_SET.has(key)
+    ) {
+      setErrorMessage(
+        `无效的适配器分桶键「${key}」，仅支持：${EXTERNAL_BACKENDS.join('、')}`,
+      );
+      return;
+    }
+    setErrorMessage(null);
     const limit = clampConcurrencyValue(capLimitInput, 2);
     concurrencyDirtyRef.current = true;
     setLimitsDraft((prev) => ({

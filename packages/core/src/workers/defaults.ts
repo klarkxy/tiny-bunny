@@ -284,7 +284,7 @@ function mergeValidatedLimitRecord(
   base: Readonly<Record<string, number>>,
   field: string,
   normalizeKey?: (rawKey: string) => string,
-  isAllowedKey?: (key: string) => boolean,
+  allowedKeys?: ReadonlySet<string>,
 ): Record<string, number> {
   if (raw === undefined) return { ...base };
   if (!isPlainRecord(raw)) {
@@ -293,7 +293,7 @@ function mergeValidatedLimitRecord(
   const out: Record<string, number> = {};
   for (const [baseKey, baseVal] of Object.entries(base)) {
     const key = normalizeKey ? normalizeKey(baseKey.trim()) : baseKey.trim();
-    if (key && (!isAllowedKey || isAllowedKey(key))) {
+    if (key && (!allowedKeys || allowedKeys.has(key))) {
       out[key] = baseVal;
     }
   }
@@ -305,12 +305,15 @@ function mergeValidatedLimitRecord(
       !key ||
       FORBIDDEN_KEYS.has(key) ||
       key.length > 160 ||
-      (isAllowedKey && !isAllowedKey(key))
+      (allowedKeys && !allowedKeys.has(key))
     ) {
+      const hint = allowedKeys
+        ? ` Allowed keys: ${Array.from(allowedKeys).join(', ')}.`
+        : '';
       throw new HttpError(
         400,
         'VALIDATION_ERROR',
-        `Invalid key "${rawKey}" in ${field}.`,
+        `Invalid key "${rawKey}" in ${field}.${hint}`,
       );
     }
     if (val === null) {
@@ -469,7 +472,7 @@ export function validateWorkerConcurrencyConfig(
           mergeRecordWithBase ? defaults.backendLimits : {},
           'concurrency.backendLimits',
           undefined,
-          (key) => VALID_BACKEND_KINDS.has(key),
+          VALID_BACKEND_KINDS,
         )
       : { ...defaults.backendLimits };
 
@@ -480,7 +483,7 @@ export function validateWorkerConcurrencyConfig(
           mergeRecordWithBase ? defaults.adapterLimits : {},
           'concurrency.adapterLimits',
           undefined,
-          isValidExternalBackendId,
+          VALID_EXTERNAL_BACKENDS,
         )
       : { ...defaults.adapterLimits };
 

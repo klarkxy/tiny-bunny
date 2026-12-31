@@ -304,7 +304,7 @@ function assertConcurrencyInt(
 function assertLimitRecord(
   value: unknown,
   field: string,
-  isAllowedKey?: (key: string) => boolean,
+  allowedKeys?: ReadonlySet<string>,
 ): Record<string, number | null> {
   if (!isPlainRecord(value)) {
     throw new Error(`Invalid ${field}: expected plain object.`);
@@ -321,9 +321,12 @@ function assertLimitRecord(
       key.length > 160 ||
       FORBIDDEN_RECORD_KEYS.has(key) ||
       /[\r\n\0]/u.test(key) ||
-      (isAllowedKey && !isAllowedKey(key))
+      (allowedKeys && !allowedKeys.has(key))
     ) {
-      throw new Error(`Invalid ${field} key "${rawKey}".`);
+      const hint = allowedKeys
+        ? ` Allowed keys: ${Array.from(allowedKeys).join(', ')}.`
+        : '';
+      throw new Error(`Invalid ${field} key "${rawKey}".${hint}`);
     }
     const parsedVal =
       rawVal === null
@@ -395,14 +398,14 @@ export function assertWorkerConcurrencyUpdateInput(
     out.backendLimits = assertLimitRecord(
       raw.backendLimits,
       'backendLimits',
-      (key) => VALID_BACKEND_KINDS.has(key),
+      VALID_BACKEND_KINDS,
     );
   }
   if (raw.adapterLimits !== undefined) {
     out.adapterLimits = assertLimitRecord(
       raw.adapterLimits,
       'adapterLimits',
-      (key) => VALID_EXTERNAL_BACKENDS.has(key as ExternalBackendId),
+      VALID_EXTERNAL_BACKENDS,
     );
   }
   if (raw.providerAuthLimits !== undefined) {

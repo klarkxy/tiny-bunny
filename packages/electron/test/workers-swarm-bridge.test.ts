@@ -492,7 +492,8 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
           assertWorkerConcurrencyUpdateInput({
             adapterLimits: { [deletedBackendId]: 2 },
           }),
-        `Expected deleted backend "${deletedBackendId}" to be rejected in adapterLimits`,
+        /Allowed keys: acp:agy, acp:gemini, acp:opencode, native:claude-sdk, native:codex-app-server/u,
+        `Expected deleted backend "${deletedBackendId}" to be rejected in adapterLimits with allowed keys hint`,
       );
       assert.equal(
         sanitizePublicExternalWorkerProbe({
@@ -513,7 +514,8 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
         assertWorkerConcurrencyUpdateInput({
           backendLimits: { 'external-cli': 2 },
         }),
-      'Expected removed backend kind "external-cli" to be rejected in backendLimits',
+      /Allowed keys: builtin, external-acp, external-native/u,
+      'Expected removed backend kind "external-cli" to be rejected in backendLimits with allowed keys hint',
     );
 
     // Start, message query, delete, decisions options
