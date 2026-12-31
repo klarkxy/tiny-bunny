@@ -77,6 +77,10 @@ export interface BunnyBridge {
     entryId: string,
     contextRadius?: number,
   ): Promise<HistoryEntryContext | null>;
+  /**
+   * Hides an entry from Pure History (raw runtime data remains retained locally).
+   */
+  deleteHistoryEntry?(entryId: string): Promise<{ readonly deleted: number }>;
   markNoticeRead(noticeId: string): Promise<void>;
   readMessages(sessionId: string): Promise<readonly ChatMessage[]>;
   listMiniApps(): Promise<readonly MiniApp[]>;

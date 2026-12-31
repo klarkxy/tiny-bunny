@@ -17,6 +17,7 @@ import {
   CoreManager,
   type CoreManagerOptions,
   type CoreStatus,
+  resolveShellFallbackDataDir,
 } from './core-manager.js';
 import { registerIpcBridge } from './ipc-bridge.js';
 import {
@@ -548,10 +549,11 @@ export async function bootstrapShellRuntime(
 
   await app.whenReady();
 
-  const defaultFallbackDataDir =
-    process.platform === 'win32' && existsSync('H:\\') && !app.isPackaged
-      ? path.join('H:\\Temp\\tiny-bunny-dev', 'desktop')
-      : path.join(app.getPath('userData'), 'core-data');
+  const defaultFallbackDataDir = resolveShellFallbackDataDir({
+    isPackaged: app.isPackaged,
+    userDataDir: app.getPath('userData'),
+    devDataDirEnv: process.env.TINY_BUNNY_DEV_DATA_DIR,
+  });
 
   coreManager = new CoreManager({
     fallbackDataDir: defaultFallbackDataDir,

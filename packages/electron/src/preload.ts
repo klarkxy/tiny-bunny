@@ -143,8 +143,20 @@ import {
 import {
   type BunnyShellBridge,
   IPC_CHANNELS,
+  isIpcChannelAllowed,
   type ShellLayoutMode,
 } from './channels.js';
+
+function invokeGated<T>(channel: string, ...args: unknown[]): Promise<T> {
+  if (!isIpcChannelAllowed(channel)) {
+    return Promise.reject(
+      new Error(
+        `IPC channel "${channel}" is disabled (set TINY_BUNNY_ADVANCED_IPC=1 to enable).`,
+      ),
+    );
+  }
+  return ipcRenderer.invoke(channel, ...args) as Promise<T>;
+}
 
 const docSubscriptionPrefix =
   typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -562,28 +574,24 @@ const cliChat: CliChatBridge = Object.freeze({
     conversationId: ConversationId,
     input: CliChatSendInput,
   ): Promise<SendConversationResult> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliChatSend, conversationId, input);
+    return invokeGated(IPC_CHANNELS.cliChatSend, conversationId, input);
   },
 
   getPlan(conversationId: ConversationId): Promise<CliPlanState> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliChatGetPlan, conversationId);
+    return invokeGated(IPC_CHANNELS.cliChatGetPlan, conversationId);
   },
 
   getGoal(
     conversationId: ConversationId,
   ): Promise<{ readonly enabled: boolean; readonly goal?: CliGoal }> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliChatGetGoal, conversationId);
+    return invokeGated(IPC_CHANNELS.cliChatGetGoal, conversationId);
   },
 
   createGoal(
     conversationId: ConversationId,
     input: CliGoalInput,
   ): Promise<CliGoal> {
-    return ipcRenderer.invoke(
-      IPC_CHANNELS.cliChatCreateGoal,
-      conversationId,
-      input,
-    );
+    return invokeGated(IPC_CHANNELS.cliChatCreateGoal, conversationId, input);
   },
 
   updateGoal(
@@ -591,7 +599,7 @@ const cliChat: CliChatBridge = Object.freeze({
     goalId: string,
     input: CliGoalPatch,
   ): Promise<CliGoal> {
-    return ipcRenderer.invoke(
+    return invokeGated(
       IPC_CHANNELS.cliChatUpdateGoal,
       conversationId,
       goalId,
@@ -600,11 +608,7 @@ const cliChat: CliChatBridge = Object.freeze({
   },
 
   deleteGoal(conversationId: ConversationId, goalId: string): Promise<void> {
-    return ipcRenderer.invoke(
-      IPC_CHANNELS.cliChatDeleteGoal,
-      conversationId,
-      goalId,
-    );
+    return invokeGated(IPC_CHANNELS.cliChatDeleteGoal, conversationId, goalId);
   },
 
   getUsage(conversationId: ConversationId): Promise<CliUsageSummary> {
@@ -612,43 +616,43 @@ const cliChat: CliChatBridge = Object.freeze({
   },
 
   listSessions(query?: CliSessionListQuery): Promise<CliSessionList> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliChatListSessions, query);
+    return invokeGated(IPC_CHANNELS.cliChatListSessions, query);
   },
 
   getSessionTree(id: ConversationId): Promise<CliSessionTree> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliChatGetSessionTree, id);
+    return invokeGated(IPC_CHANNELS.cliChatGetSessionTree, id);
   },
 
   readSession(id: ConversationId): Promise<readonly ChatMessage[]> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliChatReadSession, id);
+    return invokeGated(IPC_CHANNELS.cliChatReadSession, id);
   },
 
   updateSession(
     id: ConversationId,
     patch: { readonly title?: string; readonly archived?: boolean },
   ): Promise<CliSession> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliChatUpdateSession, id, patch);
+    return invokeGated(IPC_CHANNELS.cliChatUpdateSession, id, patch);
   },
 
   forkSession(
     id: ConversationId,
     input: CliSessionForkInput,
   ): Promise<CliSession> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliChatForkSession, id, input);
+    return invokeGated(IPC_CHANNELS.cliChatForkSession, id, input);
   },
 
   previewRewind(
     id: ConversationId,
     input: CliSessionRewindInput,
   ): Promise<CliRewindPreview> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliChatPreviewRewind, id, input);
+    return invokeGated(IPC_CHANNELS.cliChatPreviewRewind, id, input);
   },
 
   rewindSession(
     id: ConversationId,
     previewId: string,
   ): Promise<CliRewindResult> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliChatRewindSession, id, previewId);
+    return invokeGated(IPC_CHANNELS.cliChatRewindSession, id, previewId);
   },
 
   editMessage(
@@ -656,12 +660,7 @@ const cliChat: CliChatBridge = Object.freeze({
     messageId: string,
     text: string,
   ): Promise<void> {
-    return ipcRenderer.invoke(
-      IPC_CHANNELS.cliChatEditMessage,
-      id,
-      messageId,
-      text,
-    );
+    return invokeGated(IPC_CHANNELS.cliChatEditMessage, id, messageId, text);
   },
 
   askBtw(id: ConversationId, input: CliBtwInput): Promise<CliBtwResult> {
@@ -673,11 +672,11 @@ const cliChat: CliChatBridge = Object.freeze({
   },
 
   getFlag(flag: CliChatFlag): Promise<CliChatFlagState> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliChatGetFlag, flag);
+    return invokeGated(IPC_CHANNELS.cliChatGetFlag, flag);
   },
 
   setFlag(flag: CliChatFlag, enabled: boolean): Promise<CliChatFlagState> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliChatSetFlag, flag, enabled);
+    return invokeGated(IPC_CHANNELS.cliChatSetFlag, flag, enabled);
   },
 
   listCommands(
@@ -854,28 +853,22 @@ const cliBridges: CliBridgesBridge = Object.freeze({
   listCronDefinitions(
     query?: CliCronPageQuery,
   ): Promise<CliCronPage<CliCronDefinition>> {
-    return ipcRenderer.invoke(
-      IPC_CHANNELS.cliBridgesListCronDefinitions,
-      query,
-    );
+    return invokeGated(IPC_CHANNELS.cliBridgesListCronDefinitions, query);
   },
 
   getCronDefinition(cronId: string): Promise<CliCronDefinition> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesGetCronDefinition, cronId);
+    return invokeGated(IPC_CHANNELS.cliBridgesGetCronDefinition, cronId);
   },
 
   createCronDefinition(input: CliCronInput): Promise<CliCronDefinition> {
-    return ipcRenderer.invoke(
-      IPC_CHANNELS.cliBridgesCreateCronDefinition,
-      input,
-    );
+    return invokeGated(IPC_CHANNELS.cliBridgesCreateCronDefinition, input);
   },
 
   updateCronDefinition(
     cronId: string,
     input: Partial<CliCronInput>,
   ): Promise<CliCronDefinition> {
-    return ipcRenderer.invoke(
+    return invokeGated(
       IPC_CHANNELS.cliBridgesUpdateCronDefinition,
       cronId,
       input,
@@ -883,22 +876,15 @@ const cliBridges: CliBridgesBridge = Object.freeze({
   },
 
   deleteCronDefinition(cronId: string): Promise<void> {
-    return ipcRenderer.invoke(
-      IPC_CHANNELS.cliBridgesDeleteCronDefinition,
-      cronId,
-    );
+    return invokeGated(IPC_CHANNELS.cliBridgesDeleteCronDefinition, cronId);
   },
 
   setCronEnabled(cronId: string, enabled: boolean): Promise<CliCronDefinition> {
-    return ipcRenderer.invoke(
-      IPC_CHANNELS.cliBridgesSetCronEnabled,
-      cronId,
-      enabled,
-    );
+    return invokeGated(IPC_CHANNELS.cliBridgesSetCronEnabled, cronId, enabled);
   },
 
   triggerCronRun(cronId: string, requestId: string): Promise<CliCronRun> {
-    return ipcRenderer.invoke(
+    return invokeGated(
       IPC_CHANNELS.cliBridgesTriggerCronRun,
       cronId,
       requestId,
@@ -909,15 +895,11 @@ const cliBridges: CliBridgesBridge = Object.freeze({
     cronId: string,
     query?: CliCronPageQuery,
   ): Promise<CliCronPage<CliCronRun>> {
-    return ipcRenderer.invoke(
-      IPC_CHANNELS.cliBridgesListCronRuns,
-      cronId,
-      query,
-    );
+    return invokeGated(IPC_CHANNELS.cliBridgesListCronRuns, cronId, query);
   },
 
   listHooks(ref: CliHookScopeRef): Promise<CliHookList> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesListHooks, ref);
+    return invokeGated(IPC_CHANNELS.cliBridgesListHooks, ref);
   },
 
   beginHookEdit(
@@ -925,7 +907,7 @@ const cliBridges: CliBridgesBridge = Object.freeze({
     hookId?: string,
     folderId?: string,
   ): Promise<CliHookEdit | undefined> {
-    return ipcRenderer.invoke(
+    return invokeGated(
       IPC_CHANNELS.cliBridgesBeginHookEdit,
       scope,
       hookId,
@@ -936,28 +918,25 @@ const cliBridges: CliBridgesBridge = Object.freeze({
   createHook(
     input: CliHookCreate,
   ): Promise<CliHookList & { readonly hookId: string }> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesCreateHook, input);
+    return invokeGated(IPC_CHANNELS.cliBridgesCreateHook, input);
   },
 
   updateHook(
     input: CliHookUpdate,
   ): Promise<CliHookList & { readonly hookId: string }> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesUpdateHook, input);
+    return invokeGated(IPC_CHANNELS.cliBridgesUpdateHook, input);
   },
 
   deleteHook(input: CliHookDelete): Promise<CliHookList> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesDeleteHook, input);
+    return invokeGated(IPC_CHANNELS.cliBridgesDeleteHook, input);
   },
 
   setHookEnabled(input: CliHookToggle): Promise<CliHookList> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesSetHookEnabled, input);
+    return invokeGated(IPC_CHANNELS.cliBridgesSetHookEnabled, input);
   },
 
   setHookScopeEnabled(input: CliHookScopeToggle): Promise<CliHookList> {
-    return ipcRenderer.invoke(
-      IPC_CHANNELS.cliBridgesSetHookScopeEnabled,
-      input,
-    );
+    return invokeGated(IPC_CHANNELS.cliBridgesSetHookScopeEnabled, input);
   },
 
   getSessionDiff(
@@ -975,86 +954,63 @@ const cliBridges: CliBridgesBridge = Object.freeze({
     id: ConversationId,
     selector: CliTurnDiffSelector,
   ): Promise<CliTurnDiff> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesGetTurnDiff, id, selector);
+    return invokeGated(IPC_CHANNELS.cliBridgesGetTurnDiff, id, selector);
   },
 
   revertTurnDiff(
     id: ConversationId,
     changeSetId: string,
   ): Promise<CliTurnDiffMutationResult> {
-    return ipcRenderer.invoke(
-      IPC_CHANNELS.cliBridgesRevertTurnDiff,
-      id,
-      changeSetId,
-    );
+    return invokeGated(IPC_CHANNELS.cliBridgesRevertTurnDiff, id, changeSetId);
   },
 
   reapplyTurnDiff(
     id: ConversationId,
     changeSetId: string,
   ): Promise<CliTurnDiffMutationResult> {
-    return ipcRenderer.invoke(
-      IPC_CHANNELS.cliBridgesReapplyTurnDiff,
-      id,
-      changeSetId,
-    );
+    return invokeGated(IPC_CHANNELS.cliBridgesReapplyTurnDiff, id, changeSetId);
   },
 
   getMemoryConfig(): Promise<CliMemoryState> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesGetMemoryConfig);
+    return invokeGated(IPC_CHANNELS.cliBridgesGetMemoryConfig);
   },
 
   updateMemoryConfig(change: CliMemoryChange): Promise<CliMemoryState> {
-    return ipcRenderer.invoke(
-      IPC_CHANNELS.cliBridgesUpdateMemoryConfig,
-      change,
-    );
+    return invokeGated(IPC_CHANNELS.cliBridgesUpdateMemoryConfig, change);
   },
 
   getUserMemory(): Promise<CliMemoryProfile> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesGetUserMemory);
+    return invokeGated(IPC_CHANNELS.cliBridgesGetUserMemory);
   },
 
   writeUserMemory(content: string): Promise<CliMemoryProfile> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesWriteUserMemory, content);
+    return invokeGated(IPC_CHANNELS.cliBridgesWriteUserMemory, content);
   },
 
   getAgentMemory(role: CliMemoryRole): Promise<CliMemoryProfile> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesGetAgentMemory, role);
+    return invokeGated(IPC_CHANNELS.cliBridgesGetAgentMemory, role);
   },
 
   writeAgentMemory(
     role: CliMemoryRole,
     content: string,
   ): Promise<CliMemoryProfile> {
-    return ipcRenderer.invoke(
-      IPC_CHANNELS.cliBridgesWriteAgentMemory,
-      role,
-      content,
-    );
+    return invokeGated(IPC_CHANNELS.cliBridgesWriteAgentMemory, role, content);
   },
 
   listMemoryTopics(role: CliMemoryRole): Promise<readonly CliMemoryTopic[]> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesListMemoryTopics, role);
+    return invokeGated(IPC_CHANNELS.cliBridgesListMemoryTopics, role);
   },
 
   getMemoryTopic(
     role: CliMemoryRole,
     topicId: string,
   ): Promise<CliMemoryTopicDetail> {
-    return ipcRenderer.invoke(
-      IPC_CHANNELS.cliBridgesGetMemoryTopic,
-      role,
-      topicId,
-    );
+    return invokeGated(IPC_CHANNELS.cliBridgesGetMemoryTopic, role, topicId);
   },
 
   deleteMemoryTopic(role: CliMemoryRole, topicId: string): Promise<void> {
-    return ipcRenderer.invoke(
-      IPC_CHANNELS.cliBridgesDeleteMemoryTopic,
-      role,
-      topicId,
-    );
+    return invokeGated(IPC_CHANNELS.cliBridgesDeleteMemoryTopic, role, topicId);
   },
 
   listSandboxViolations(): Promise<readonly CliSandboxViolation[]> {
@@ -1152,6 +1108,10 @@ const bridge: BunnyBridge = {
       entryId,
       contextRadius,
     );
+  },
+
+  deleteHistoryEntry(entryId: string): Promise<{ readonly deleted: number }> {
+    return ipcRenderer.invoke(IPC_CHANNELS.historyDeleteEntry, entryId);
   },
 
   markNoticeRead(noticeId: string): Promise<void> {

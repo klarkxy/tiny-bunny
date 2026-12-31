@@ -44,7 +44,11 @@ import {
   createDefaultWorkerSettings,
   defaultIsPidAlive,
   type ExternalAgentAdapter,
+  findEnclosingGitRepoRoot,
+  parseLinuxProcStatStartTicks,
+  resolveSafeWorktreeBaseRoot,
   resolveWindowsSafeCommand,
+  sanitizeSlug,
   sanitizeStoredWorkerSettings,
   toPublicExternalWorkerProbe,
   unpackCmdShim,
@@ -4233,6 +4237,306 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
   }
 }
 
+async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
+  // 1. WP-E1: resolveSafeWorktreeBaseRoot rejects placing worktrees inside ANY Git repository
+  //    or any explicit excludedRepoRoots, while permitting normal isolated temp dirs.
+  const eRoot = path.join(dataDir, 'wp-e-hygiene');
+  mkdirSync(eRoot, { recursive: true });
+  const anyRepo = path.join(eRoot, 'any-git-repo');
+  mkdirSync(anyRepo, { recursive: true });
+  execFileSync('git', ['init', '--quiet'], { cwd: anyRepo });
+  writeFileSync(path.join(anyRepo, 'README.md'), 'hello\n', 'utf8');
+  execFileSync('git', ['add', 'README.md'], { cwd: anyRepo });
+  execFileSync(
+    'git',
+    [
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.com',
+      'commit',
+      '--quiet',
+      '-m',
+      'init',
+    ],
+    { cwd: anyRepo },
+  );
+
+  assert.equal(
+    findEnclosingGitRepoRoot(path.join(anyRepo, 'nested', 'nonexistent')),
+    findEnclosingGitRepoRoot(anyRepo),
+    'findEnclosingGitRepoRoot must walk upward through nonexistent children to detect enclosing .git',
+  );
+  assert.throws(
+    () =>
+      resolveSafeWorktreeBaseRoot({
+        dataDir: eRoot,
+        worktreeBaseRoot: path.join(anyRepo, 'worktrees'),
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'FORBIDDEN_WORKTREE_ROOT',
+    'resolveSafeWorktreeBaseRoot must reject placing worktree root inside any Git repo',
+  );
+
+  const nonGitExcluded = path.join(eRoot, 'excluded-root');
+  mkdirSync(nonGitExcluded, { recursive: true });
+  assert.throws(
+    () =>
+      resolveSafeWorktreeBaseRoot({
+        dataDir: eRoot,
+        worktreeBaseRoot: path.join(nonGitExcluded, 'wt'),
+        excludedRepoRoots: [nonGitExcluded],
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'FORBIDDEN_WORKTREE_ROOT',
+    'resolveSafeWorktreeBaseRoot must reject excludedRepoRoots',
+  );
+
+  // Normal temp dir outside any git repo succeeds.
+  const okRoot = resolveSafeWorktreeBaseRoot({ dataDir: eRoot });
+  assert.ok(okRoot.endsWith('worktrees'));
+
+  // 2. WP-E7: sanitizeSlug deterministic hash for distinct non-ASCII labels + bounded collision retry
+  const slugA = sanitizeSlug('前端工程师', 20);
+  const slugB = sanitizeSlug('后端工程师', 20);
+  const slugA2 = sanitizeSlug('前端工程师', 20);
+  assert.match(slugA, /^w-[0-9a-f]{8}$/u);
+  assert.match(slugB, /^w-[0-9a-f]{8}$/u);
+  assert.equal(slugA, slugA2, 'sanitizeSlug hash must be deterministic');
+  assert.notEqual(
+    slugA,
+    slugB,
+    'Distinct non-ASCII labels must not collapse to the same slug',
+  );
+  assert.equal(sanitizeSlug('   ', 20), 'worker');
+  assert.equal(sanitizeSlug('alpha-worker', 20), 'alpha-worker');
+
+  // Verify collision re-check retries past colliding dir & colliding git branch.
+  const collisionDataDir = path.join(eRoot, 'collision-data');
+  mkdirSync(collisionDataDir, { recursive: true });
+  const suffixQueue = ['aaa111', 'bbb222', 'ccc333'];
+  let suffixIdx = 0;
+  const wm = new WorkspaceManager({
+    dataDir: collisionDataDir,
+    generateSuffix: () => suffixQueue[suffixIdx++] ?? 'zzz999',
+  });
+  const firstWt = wm.createWorktree({
+    sourcePath: anyRepo,
+    ownerId: 'owner1',
+    label: '前端工程师',
+  });
+  // Pre-occupy the first collision dir (`aaa111`) and pre-create the second collision branch (`bbb222`)
+  const expectedShortLabel = sanitizeSlug('前端工程师', 20);
+  const occupiedDir = path.join(
+    collisionDataDir,
+    'worktrees',
+    `wt-owner1-${expectedShortLabel}-aaa111`,
+  );
+  mkdirSync(occupiedDir, { recursive: true });
+  execFileSync(
+    'git',
+    ['branch', `worker/owner1/${expectedShortLabel}-bbb222`],
+    { cwd: anyRepo },
+  );
+
+  const secondWt = wm.createWorktree({
+    sourcePath: anyRepo,
+    ownerId: 'owner1',
+    label: '前端工程师',
+  });
+  assert.equal(
+    secondWt.branch,
+    `worker/owner1/${expectedShortLabel}-ccc333`,
+    'createWorktree must re-check collisions and skip both occupied directory and existing branch',
+  );
+  assert.notEqual(secondWt.path, firstWt.path);
+
+  // Exhausting all 16 collision attempts must throw WORKTREE_NAME_COLLISION.
+  const exhaustWm = new WorkspaceManager({
+    dataDir: collisionDataDir,
+    generateSuffix: () => 'aaa111',
+  });
+  assert.throws(
+    () =>
+      exhaustWm.createWorktree({
+        sourcePath: anyRepo,
+        ownerId: 'owner1',
+        label: '前端工程师',
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'WORKTREE_NAME_COLLISION',
+    'createWorktree must fail cleanly with WORKTREE_NAME_COLLISION after bounded retries',
+  );
+
+  // Clean up worktrees created against anyRepo.
+  wm.cleanupWorktree({
+    kind: 'share',
+    path: firstWt.path,
+    sourcePath: anyRepo,
+    baseRevision: firstWt.baseRevision,
+    branch: firstWt.branch,
+    lifecycle: 'retained',
+    hasActiveOwner: false,
+    force: true,
+  });
+  wm.cleanupWorktree({
+    kind: 'share',
+    path: secondWt.path,
+    sourcePath: anyRepo,
+    baseRevision: secondWt.baseRevision,
+    branch: secondWt.branch,
+    lifecycle: 'retained',
+    hasActiveOwner: false,
+    force: true,
+  });
+
+  // 3. WP-E8: Linux raw /proc/<pid>/stat start ticks parsing & drift-free orphan detection
+  const statStandard =
+    '12345 (node) S 1 12345 12345 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 4 0 987654321 1000000 500';
+  assert.equal(parseLinuxProcStatStartTicks(statStandard), 987654321);
+  const statWeirdComm =
+    '42 (my (app) worker) R 1 42 42 0 -1 4194304 1 2 3 4 5 6 7 8 9 10 11 12 44556677 1000 200';
+  assert.equal(parseLinuxProcStatStartTicks(statWeirdComm), 44556677);
+  assert.equal(
+    parseLinuxProcStatStartTicks('corrupt-line-no-paren'),
+    undefined,
+  );
+
+  const ticksDataDir = path.join(eRoot, 'linux-ticks-pm');
+  mkdirSync(path.join(ticksDataDir, 'workers'), { recursive: true });
+  const killedPids: number[] = [];
+
+  // Persist 4 synthetic active-runs entries covering:
+  //  - exact tick match despite large ms drift -> MUST kill (ticks win over ms!)
+  //  - 1-tick mismatch despite identical ms -> MUST skip as pid-reused!
+  //  - dead/reused owner detected via ownerStartTicks mismatch -> MUST allow orphan kill!
+  //  - legacy entry without processStartTicks -> MUST remain backward compatible via processStartTimeMs!
+  writeFileSync(
+    path.join(ticksDataDir, 'workers', 'active-runs.json'),
+    JSON.stringify({
+      schemaVersion: 1,
+      runs: [
+        {
+          runId: 'tick-exact-match',
+          pid: 51001,
+          processStartTimeMs: 1_700_000_000_000,
+          processStartTimeSource: 'os',
+          processStartTicks: 123_456,
+          ownership: 'per-run',
+          startedAt: new Date(1_700_000_000_000).toISOString(),
+        },
+        {
+          runId: 'tick-1-drift-reused',
+          pid: 51002,
+          processStartTimeMs: 1_700_000_000_000,
+          processStartTimeSource: 'os',
+          processStartTicks: 222_222,
+          ownership: 'per-run',
+          startedAt: new Date(1_700_000_000_000).toISOString(),
+        },
+        {
+          runId: 'owner-tick-reused-orphan',
+          pid: 51003,
+          processStartTimeMs: 1_700_000_000_000,
+          processStartTimeSource: 'os',
+          processStartTicks: 333_333,
+          ownerPid: 59999,
+          ownerStartTimeMs: 1_700_000_000_000,
+          ownerStartTicks: 888_888,
+          ownership: 'per-run',
+          startedAt: new Date(1_700_000_000_000).toISOString(),
+        },
+        {
+          runId: 'legacy-ms-only',
+          pid: 51004,
+          processStartTimeMs: 1_700_000_000_000,
+          processStartTimeSource: 'os',
+          ownership: 'per-run',
+          startedAt: new Date(1_700_000_000_000).toISOString(),
+        },
+      ],
+    }),
+    'utf8',
+  );
+
+  const livePids = new Set([51001, 51002, 51003, 51004, 59999]);
+  const tickPm = new WindowsSafeProcessManager({
+    dataDir: ticksDataDir,
+    isPidAlive: (pid) => livePids.has(pid),
+    // Deliberately return huge ms drift for 51001 and exact ms for 51002 to prove ticks govern on Linux!
+    queryProcessStartTimeMs: async (pid) => {
+      if (pid === 51001) return 1_700_000_999_999;
+      if (pid === 51002) return 1_700_000_000_000;
+      if (pid === 51004) return 1_700_000_000_010;
+      return 1_700_000_000_000;
+    },
+    queryLinuxProcessStartTicks: (pid) => {
+      if (pid === 51001) return 123_456; // exact match
+      if (pid === 51002) return 222_223; // +1 tick -> reused PID!
+      if (pid === 51003) return 333_333; // exact match
+      if (pid === 59999) return 999_999; // owner PID reused!
+      return undefined;
+    },
+    killProcessTree: async (pid) => {
+      killedPids.push(pid);
+      livePids.delete(pid);
+    },
+  });
+
+  const actions = await tickPm.recoverOrphanedRuns();
+  const byId = new Map(actions.map((a) => [a.runId, a.outcome]));
+  assert.equal(
+    byId.get('tick-exact-match'),
+    'killed',
+    'Exact raw start-tick match must kill orphan even when ms conversion drifted',
+  );
+  assert.equal(
+    byId.get('tick-1-drift-reused'),
+    'skipped-pid-reused',
+    'Even a 1-tick mismatch must refuse kill as PID reuse',
+  );
+  assert.equal(
+    byId.get('owner-tick-reused-orphan'),
+    'killed',
+    'Owner PID reuse detected by ownerStartTicks mismatch must allow orphan cleanup',
+  );
+  assert.equal(
+    byId.get('legacy-ms-only'),
+    'killed',
+    'Legacy active-runs.json entries without processStartTicks must stay backward compatible',
+  );
+  assert.deepEqual(
+    killedPids.sort((a, b) => a - b),
+    [51001, 51003, 51004],
+  );
+
+  // Verify spawn persists raw `processStartTicks` and `ownerStartTicks` into active-runs.json.
+  const spawnTicksDir = path.join(eRoot, 'linux-ticks-spawn');
+  mkdirSync(spawnTicksDir, { recursive: true });
+  const spawnPm = new WindowsSafeProcessManager({
+    dataDir: spawnTicksDir,
+    queryLinuxProcessStartTicks: (pid) =>
+      pid === process.pid ? 777_001 : 777_002,
+  });
+  const handle = await spawnPm.spawnManaged({
+    runId: 'spawn-ticks-check',
+    command: process.execPath,
+    args: ['-e', 'setTimeout(() => {}, 5000)'],
+    cwd: spawnTicksDir,
+    ownership: 'per-run',
+  });
+  try {
+    const persisted = spawnPm.readPersistedActiveRuns();
+    const rec = persisted.find((r) => r.runId === 'spawn-ticks-check');
+    assert.ok(rec, 'Spawned process must be persisted in active-runs.json');
+    assert.equal(rec.processStartTimeSource, 'os');
+    assert.equal(rec.processStartTicks, 777_002);
+    assert.equal(rec.ownerStartTicks, 777_001);
+  } finally {
+    await handle.terminateTree('test-cleanup');
+  }
+}
+
 async function main(): Promise<void> {
   // Isolate from inherited host user data directories, credentials, and Git repo selectors
   // so standalone `pnpm run verify:workers` can NEVER touch or delete user data or external repos.
@@ -4290,6 +4594,10 @@ async function main(): Promise<void> {
     {
       name: '9. Margo P0/P1/P2 hardening regressions (recovery, worktree ownership, permissions, stream EOF, shim args)',
       fn: () => testMargoHardeningRegressions(dataDir),
+    },
+    {
+      name: '10. WP-E hygiene regressions (generic Git repo worktree rejection, sanitizeSlug hash + collision retry, Linux raw start ticks)',
+      fn: () => testWpEHygieneRegressions(dataDir),
     },
   ];
 

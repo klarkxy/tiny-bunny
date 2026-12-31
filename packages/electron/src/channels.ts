@@ -19,6 +19,7 @@ export const IPC_CHANNELS = {
   searchHistory: 'tiny-bunny:search-history',
   queryHistory: 'tiny-bunny:query-history',
   locateHistoryEntry: 'tiny-bunny:locate-history-entry',
+  historyDeleteEntry: 'tiny-bunny:history:delete-entry',
   markNoticeRead: 'tiny-bunny:mark-notice-read',
   readMessages: 'tiny-bunny:read-messages',
   listMiniApps: 'tiny-bunny:list-miniapps',
@@ -187,6 +188,88 @@ export const IPC_CHANNELS = {
   swarmListDecisions: 'tiny-bunny:swarm:list-decisions',
   swarmReplyDecision: 'tiny-bunny:swarm:reply-decision',
 } as const;
+
+export const ADVANCED_IPC_ENV_VAR = 'TINY_BUNNY_ADVANCED_IPC';
+
+/**
+ * Unmounted Renderer IPC channels gated behind `TINY_BUNNY_ADVANCED_IPC=1`.
+ * When the flag is off (default), Main does not register `ipcMain.handle` for these channels.
+ * Mounted channels (`cliChatGetUsage`, `cliChatAskBtw`, `cliChatGetBtw`, `cliChatListCommands`,
+ * `cliChatExecuteCommand`, `cliBridgesGetSessionDiff`, `cliBridgesListSandboxViolations`) stay enabled.
+ */
+export const ADVANCED_IPC_CHANNELS: ReadonlySet<string> = new Set([
+  // Unmounted cli-chat capabilities
+  IPC_CHANNELS.cliChatSend,
+  IPC_CHANNELS.cliChatGetPlan,
+  IPC_CHANNELS.cliChatGetGoal,
+  IPC_CHANNELS.cliChatCreateGoal,
+  IPC_CHANNELS.cliChatUpdateGoal,
+  IPC_CHANNELS.cliChatDeleteGoal,
+  IPC_CHANNELS.cliChatListSessions,
+  IPC_CHANNELS.cliChatGetSessionTree,
+  IPC_CHANNELS.cliChatReadSession,
+  IPC_CHANNELS.cliChatUpdateSession,
+  IPC_CHANNELS.cliChatForkSession,
+  IPC_CHANNELS.cliChatPreviewRewind,
+  IPC_CHANNELS.cliChatRewindSession,
+  IPC_CHANNELS.cliChatEditMessage,
+  IPC_CHANNELS.cliChatGetFlag,
+  IPC_CHANNELS.cliChatSetFlag,
+  // Unmounted cli-bridges capabilities (CliBridgesPanel.tsx was removed in PR #78)
+  IPC_CHANNELS.cliBridgesListCronDefinitions,
+  IPC_CHANNELS.cliBridgesGetCronDefinition,
+  IPC_CHANNELS.cliBridgesCreateCronDefinition,
+  IPC_CHANNELS.cliBridgesUpdateCronDefinition,
+  IPC_CHANNELS.cliBridgesDeleteCronDefinition,
+  IPC_CHANNELS.cliBridgesSetCronEnabled,
+  IPC_CHANNELS.cliBridgesTriggerCronRun,
+  IPC_CHANNELS.cliBridgesListCronRuns,
+  IPC_CHANNELS.cliBridgesListHooks,
+  IPC_CHANNELS.cliBridgesBeginHookEdit,
+  IPC_CHANNELS.cliBridgesCreateHook,
+  IPC_CHANNELS.cliBridgesUpdateHook,
+  IPC_CHANNELS.cliBridgesDeleteHook,
+  IPC_CHANNELS.cliBridgesSetHookEnabled,
+  IPC_CHANNELS.cliBridgesSetHookScopeEnabled,
+  IPC_CHANNELS.cliBridgesGetTurnDiff,
+  IPC_CHANNELS.cliBridgesRevertTurnDiff,
+  IPC_CHANNELS.cliBridgesReapplyTurnDiff,
+  IPC_CHANNELS.cliBridgesGetMemoryConfig,
+  IPC_CHANNELS.cliBridgesUpdateMemoryConfig,
+  IPC_CHANNELS.cliBridgesGetUserMemory,
+  IPC_CHANNELS.cliBridgesWriteUserMemory,
+  IPC_CHANNELS.cliBridgesGetAgentMemory,
+  IPC_CHANNELS.cliBridgesWriteAgentMemory,
+  IPC_CHANNELS.cliBridgesListMemoryTopics,
+  IPC_CHANNELS.cliBridgesGetMemoryTopic,
+  IPC_CHANNELS.cliBridgesDeleteMemoryTopic,
+]);
+
+export function isAdvancedIpcEnabled(
+  env?: Readonly<Record<string, string | undefined>>,
+): boolean {
+  const source =
+    env ??
+    (typeof process !== 'undefined' && process?.env ? process.env : undefined);
+  return source?.[ADVANCED_IPC_ENV_VAR] === '1';
+}
+
+export function isIpcChannelAllowed(
+  channel: string,
+  advancedEnabled = isAdvancedIpcEnabled(),
+): boolean {
+  return advancedEnabled || !ADVANCED_IPC_CHANNELS.has(channel);
+}
+
+export function filterIpcInvokeHandlers<
+  T extends readonly [string, ...unknown[]],
+>(
+  handlers: readonly T[],
+  advancedEnabled = isAdvancedIpcEnabled(),
+): readonly T[] {
+  if (advancedEnabled) return handlers;
+  return handlers.filter(([channel]) => !ADVANCED_IPC_CHANNELS.has(channel));
+}
 
 /**
  * Isolated IPC channels bound strictly to managed MiniApp WebContentsView frames.

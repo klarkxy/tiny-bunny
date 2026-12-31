@@ -411,6 +411,64 @@ function isSameOrSubpath(
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
+function findEnclosingGitRepoRoot(dirPath: string): string | undefined {
+  let current = canonicalizePathWithExistingAncestor(dirPath);
+  for (;;) {
+    if (existsSync(path.join(current, '.git'))) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return undefined;
+    }
+    current = parent;
+  }
+}
+
+let cachedAppRepoRoot: string | null | undefined;
+
+/**
+ * Resolves the enclosing Tiny Bunny source repository root when running unpackaged
+ * from a Git checkout (returns `undefined` in packaged builds outside any checkout).
+ */
+function resolveAppRepoRoot(): string | undefined {
+  if (cachedAppRepoRoot !== undefined) {
+    return cachedAppRepoRoot ?? undefined;
+  }
+  try {
+    let current = canonicalizePathWithExistingAncestor(
+      path.dirname(fileURLToPath(import.meta.url)),
+    );
+    for (;;) {
+      if (existsSync(path.join(current, '.git'))) {
+        const pkgPath = path.join(current, 'package.json');
+        if (existsSync(pkgPath)) {
+          try {
+            const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+              name?: unknown;
+            };
+            if (pkg.name === 'tiny-bunny') {
+              cachedAppRepoRoot = current;
+              return current;
+            }
+          } catch {
+            // Fall through if package.json is unreadable.
+          }
+        }
+        cachedAppRepoRoot = current;
+        return current;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  } catch {
+    // Ignore path resolution failures in packaged/virtual environments.
+  }
+  cachedAppRepoRoot = null;
+  return undefined;
+}
+
 export function assertSafeElectronDataDir(dataDir: string): string {
   const trimmed = dataDir.trim();
   if (!trimmed) {
@@ -423,15 +481,25 @@ export function assertSafeElectronDataDir(dataDir: string): string {
   if (isSameOrSubpath(resolved, userMinimaxDir)) {
     throw new Error(`Refusing to share user ~/.minimax dataDir (${resolved}).`);
   }
-  if (
-    process.platform === 'win32' &&
-    isSameOrSubpath(resolved, 'H:\\Code\\tiny-bunny')
-  ) {
+  const appRepoRoot = resolveAppRepoRoot();
+  if (appRepoRoot && isSameOrSubpath(resolved, appRepoRoot)) {
     throw new Error(
-      `Refusing to place Core dataDir inside H:\\Code\\tiny-bunny (${resolved}).`,
+      `Refusing to place Core dataDir inside application repository root "${appRepoRoot}" (${resolved}).`,
     );
   }
   return resolved;
+}
+
+export function resolveShellFallbackDataDir(options: {
+  readonly isPackaged: boolean;
+  readonly userDataDir: string;
+  readonly devDataDirEnv?: string;
+}): string {
+  if (options.isPackaged) {
+    return path.join(options.userDataDir, 'core-data');
+  }
+  const devOverride = options.devDataDirEnv?.trim();
+  return devOverride || path.join(options.userDataDir, 'core-data-dev');
 }
 
 export function resolveElectronDataDir(
@@ -442,15 +510,17 @@ export function resolveElectronDataDir(
   const candidate =
     explicit?.trim() ||
     process.env.TINY_BUNNY_DATA_DIR?.trim() ||
-    fallback?.trim();
-  if (candidate) {
-    return assertSafeElectronDataDir(candidate);
+    fallback?.trim() ||
+    process.env.TINY_BUNNY_DEV_DATA_DIR?.trim() ||
+    path.join(tmpdir(), 'tiny-bunny-dev', 'desktop');
+  const resolved = assertSafeElectronDataDir(candidate);
+  const enclosingGitRepo = findEnclosingGitRepoRoot(resolved);
+  if (enclosingGitRepo) {
+    throw new Error(
+      `Refusing to place Core dataDir inside Git repository "${enclosingGitRepo}" (${resolved}).`,
+    );
   }
-  const defaultDir =
-    process.platform === 'win32' && existsSync('H:\\')
-      ? path.join('H:\\Temp\\tiny-bunny-dev', 'desktop')
-      : path.join(tmpdir(), 'tiny-bunny-dev', 'desktop');
-  return assertSafeElectronDataDir(defaultDir);
+  return resolved;
 }
 
 function resolveDefaultCoreEntry(): string {
@@ -1036,8 +1106,18 @@ export class CoreManager {
     return this.request<CoreSnapshot>('GET', '/v1/snapshot');
   }
 
-  turnOver(): Promise<void> {
-    return this.request<void>('POST', '/v1/turn-over', {});
+  /**
+   * Compatibility wrapper retained until WP-UI-2 migrates legacy Renderer call sites.
+   * Routes through the Core two-step prepare/confirm turn-over flow.
+   */
+  async turnOver(): Promise<void> {
+    const confirmation = await this.prepareTurnOver('bunny');
+    const result = await this.confirmTurnOver('bunny', {
+      confirmationId: confirmation.confirmationId,
+    });
+    if (result.status !== 'turned-over') {
+      throw new Error(`Bunny turn-over failed (${result.code}).`);
+    }
   }
 
   stopAll(): Promise<void> {
@@ -2400,6 +2480,13 @@ export class CoreManager {
     }
   }
 
+  deleteHistoryEntry(entryId: string): Promise<{ readonly deleted: number }> {
+    return this.request<{ readonly deleted: number }>(
+      'DELETE',
+      `/v1/history/entries/${encodeURIComponent(entryId)}`,
+    );
+  }
+
   markNoticeRead(noticeId: string): Promise<void> {
     return this.request<void>(
       'POST',
@@ -2900,12 +2987,22 @@ export class CoreManager {
     );
   }
 
-  turnOverMiniApp(appId: string, input?: DetailTurnOver): Promise<void> {
-    return this.request<void>(
-      'POST',
-      `/v1/miniapps/${encodeURIComponent(appId)}/turn-over`,
-      input ?? {},
-    );
+  /**
+   * Compatibility wrapper retained until WP-UI-2 migrates legacy Renderer call sites.
+   * Stages optional plugin selections and routes through the Core two-step prepare/confirm flow.
+   */
+  async turnOverMiniApp(appId: string, input?: DetailTurnOver): Promise<void> {
+    if (input?.pluginIds !== undefined) {
+      await this.updateMiniAppPlugins(appId, input.pluginIds);
+    }
+    const conversationId: ConversationId = `miniapp:${appId}`;
+    const confirmation = await this.prepareTurnOver(conversationId);
+    const result = await this.confirmTurnOver(conversationId, {
+      confirmationId: confirmation.confirmationId,
+    });
+    if (result.status !== 'turned-over') {
+      throw new Error(`MiniApp "${appId}" turn-over failed (${result.code}).`);
+    }
   }
 
   getSettings(): Promise<Settings> {

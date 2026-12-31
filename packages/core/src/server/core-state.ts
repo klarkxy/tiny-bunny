@@ -1874,8 +1874,8 @@ export class TinyBunnyCoreEngine {
           }
         }
       },
-      removeMiniAppFromBoard: (appId) => {
-        this.removeMiniAppFromBoard(appId);
+      removeMiniAppFromBoard: (appId, options) => {
+        this.removeMiniAppFromBoard(appId, options);
       },
       refreshRuntimeCapabilities: async () => {
         if (!this.runtimeHost) return;
@@ -5764,7 +5764,7 @@ export class TinyBunnyCoreEngine {
 
   private removeMiniAppFromBoard(
     appId: string,
-    options?: { readonly persist?: boolean },
+    options?: { readonly persist?: boolean; readonly clearStorage?: boolean },
   ): boolean {
     const trimmedId = appId.trim();
     if (!trimmedId) return false;
@@ -5792,7 +5792,10 @@ export class TinyBunnyCoreEngine {
         app: { ...removed, state: 'stopped' },
       });
     }
-    this.miniAppPresenter.notifyClose(trimmedId);
+    this.miniAppPresenter.notifyClose(
+      trimmedId,
+      options?.clearStorage ? { clearStorage: true } : undefined,
+    );
     return Boolean(removed);
   }
 

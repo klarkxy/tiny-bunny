@@ -109,6 +109,35 @@ function rawHttpRequest(options: {
   });
 }
 
+async function confirmConversationTurnOver(options: {
+  readonly port: number;
+  readonly token: string;
+  readonly conversationId: string;
+}): Promise<TurnOverResult> {
+  const headers = {
+    Authorization: `Bearer ${options.token}`,
+    Host: `127.0.0.1:${options.port}`,
+  };
+  const encodedId = encodeURIComponent(options.conversationId);
+  const prepRes = await rawHttpRequest({
+    port: options.port,
+    method: 'POST',
+    path: `/v1/conversations/${encodedId}/turn-over/prepare`,
+    headers,
+  });
+  assert.equal(prepRes.status, 200);
+  const prep = prepRes.json<TurnOverConfirmation>();
+  const confirmRes = await rawHttpRequest({
+    port: options.port,
+    method: 'POST',
+    path: `/v1/conversations/${encodedId}/turn-over`,
+    headers,
+    body: JSON.stringify({ confirmationId: prep.confirmationId }),
+  });
+  assert.equal(confirmRes.status, 200);
+  return confirmRes.json<TurnOverResult>();
+}
+
 interface SseStreamHandle {
   readonly events: CoreEvent[];
   waitFor(
@@ -590,14 +619,22 @@ export async function runM1ServerVerify(
     assert.equal(appChatRes.status, 200);
     await server1.engine.waitForIdle();
 
-    const appTurnOver = await rawHttpRequest({
+    // Legacy single-step unconfirmed MiniApp turn-over route must be removed (404).
+    const legacyMiniAppTurnOver = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
       path: '/v1/miniapps/notes/turn-over',
       headers: authHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({}),
     });
-    assert.equal(appTurnOver.status, 204);
+    assert.equal(legacyMiniAppTurnOver.status, 404);
+
+    const appTurnOver = await confirmConversationTurnOver({
+      port: server1.port,
+      token: server1.ownerToken,
+      conversationId: 'miniapp:notes',
+    });
+    assert.equal(appTurnOver.status, 'turned-over');
 
     const detailAfterTurnOver = (
       await rawHttpRequest({
@@ -711,13 +748,21 @@ export async function runM1ServerVerify(
     });
     assert.equal(noticeRead.status, 204);
 
-    const turnOverRes = await rawHttpRequest({
+    // Legacy single-step unconfirmed Bunny turn-over route must be removed (404).
+    const legacyTurnOverRes = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
       path: '/v1/turn-over',
       headers: authHeaders(server1.ownerToken, server1.port),
     });
-    assert.equal(turnOverRes.status, 204);
+    assert.equal(legacyTurnOverRes.status, 404);
+
+    const turnOverRes = await confirmConversationTurnOver({
+      port: server1.port,
+      token: server1.ownerToken,
+      conversationId: 'bunny',
+    });
+    assert.equal(turnOverRes.status, 'turned-over');
 
     const lowerSearch = (
       await rawHttpRequest({
@@ -1058,14 +1103,8 @@ export async function runM1ServerVerify(
         }),
       });
       assert.equal(raceWish.status, 200);
-      // Immediately trigger turn-over without waiting for offline streaming reply to finish.
-      const raceTurnOver = await rawHttpRequest({
-        port: raceServer.port,
-        method: 'POST',
-        path: '/v1/turn-over',
-        headers: authHeaders(raceServer.ownerToken, raceServer.port),
-      });
-      assert.equal(raceTurnOver.status, 204);
+      // Immediately trigger engine-level turn-over without waiting for offline streaming reply to finish.
+      await raceServer.engine.turnOverBunny('manual');
       // Wait beyond offline streaming delay to prove no stale reply leaks into bunny-seg-2.
       await new Promise((r) => setTimeout(r, 60));
       const raceSnap = (
@@ -6681,13 +6720,12 @@ export async function runM1ServerVerify(
           headers: authHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>().totalMatched;
-      const w3TurnOver = await rawHttpRequest({
+      const w3TurnOver = await confirmConversationTurnOver({
         port: w3Server.port,
-        method: 'POST',
-        path: '/v1/turn-over',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        token: w3Server.ownerToken,
+        conversationId: 'bunny',
       });
-      assert.equal(w3TurnOver.status, 204);
+      assert.equal(w3TurnOver.status, 'turned-over');
       const totalAfterTurnOver = (
         await rawHttpRequest({
           port: w3Server.port,
@@ -6995,13 +7033,12 @@ export async function runM1ServerVerify(
         0,
         'Deleted active-segment entry must NOT resurrect after a subsequent turn in the same segment',
       );
-      const turnOverAfterActiveDelete = await rawHttpRequest({
+      const turnOverAfterActiveDelete = await confirmConversationTurnOver({
         port: w3Server.port,
-        method: 'POST',
-        path: '/v1/turn-over',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        token: w3Server.ownerToken,
+        conversationId: 'bunny',
       });
-      assert.equal(turnOverAfterActiveDelete.status, 204);
+      assert.equal(turnOverAfterActiveDelete.status, 'turned-over');
       const stillGoneAfterTurnOver = (
         await rawHttpRequest({
           port: w3Server.port,
@@ -7374,13 +7411,12 @@ export async function runM1ServerVerify(
         );
 
         // Turn over -> Segment 2 starts with f-proj-a granted -> pins f-proj-a!
-        const pinTurnOver = await rawHttpRequest({
+        const pinTurnOver = await confirmConversationTurnOver({
           port: pinServer.port,
-          method: 'POST',
-          path: '/v1/turn-over',
-          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          token: pinServer.ownerToken,
+          conversationId: 'bunny',
         });
-        assert.equal(pinTurnOver.status, 204);
+        assert.equal(pinTurnOver.status, 'turned-over');
         assert.equal(
           pinServer.engine.getSnapshot().state.bunny.projectId,
           'f-proj-a',

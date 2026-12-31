@@ -514,15 +514,24 @@ describe('CoreManager probing and reactive retry', () => {
     const srv1 = await startMockCoreServer({
       ownerToken: 'tok-w1',
       onRequest: (req, res, url) => {
-        if (req.method === 'POST' && url.pathname === '/v1/turn-over') {
+        if (
+          req.method === 'POST' &&
+          url.pathname === '/v1/conversations/bunny/turn-over'
+        ) {
           turnOverCount += 1;
           if (dropNextWrite) {
             dropNextWrite = false;
             req.socket.destroy();
             return true;
           }
-          res.writeHead(204);
-          res.end();
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              status: 'turned-over',
+              previousSegmentId: 'bunny-seg-1',
+              segmentId: 'bunny-seg-2',
+            }),
+          );
           return true;
         }
         if (
@@ -587,8 +596,10 @@ describe('CoreManager probing and reactive retry', () => {
     cleanupManagers.push(cm);
     await cm.ensureRunning();
 
-    // 1. Non-idempotent POST /v1/turn-over encountering ECONNRESET MUST NOT auto-retry.
-    await assert.rejects(() => cm.turnOver());
+    // 1. Non-idempotent POST /v1/conversations/bunny/turn-over encountering ECONNRESET MUST NOT auto-retry.
+    await assert.rejects(() =>
+      cm.confirmTurnOver('bunny', { confirmationId: 'to-test-1' }),
+    );
     assert.equal(
       turnOverCount,
       1,
@@ -597,11 +608,14 @@ describe('CoreManager probing and reactive retry', () => {
 
     // Descriptor was still invalidated so the next call re-proves /v1/health and succeeds cleanly.
     srv1.requests.length = 0;
-    await cm.turnOver();
+    const confirmed = await cm.confirmTurnOver('bunny', {
+      confirmationId: 'to-test-2',
+    });
+    assert.equal(confirmed.status, 'turned-over');
     assert.equal(turnOverCount, 2);
     assert.deepEqual(
       srv1.requests.map((r) => `${r.method} ${r.path}`),
-      ['GET /v1/health', 'POST /v1/turn-over'],
+      ['GET /v1/health', 'POST /v1/conversations/bunny/turn-over'],
     );
 
     // 2. Idempotent POST /v1/conversations/:id/messages carrying requestId retries safely on ECONNRESET

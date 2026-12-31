@@ -86,10 +86,16 @@ import {
   type IpcMainEvent,
   type IpcMainInvokeEvent,
   ipcMain,
+  session,
   shell,
 } from 'electron';
 
-import { IPC_CHANNELS, type ShellLayoutMode } from './channels.js';
+import {
+  filterIpcInvokeHandlers,
+  IPC_CHANNELS,
+  isAdvancedIpcEnabled,
+  type ShellLayoutMode,
+} from './channels.js';
 import { assertSafeElectronDataDir, type CoreManager } from './core-manager.js';
 import {
   type CredentialEditTarget,
@@ -106,6 +112,7 @@ import {
   toCoreMcpCreateInput,
   toCoreMcpUpdateInput,
 } from './mcp-config-prompt.js';
+import { clearMiniAppPartitionStorage } from './miniapp-partition.js';
 import type { MiniAppViewManager } from './miniapp-view-manager.js';
 import {
   assertSafePathSegment,
@@ -127,6 +134,8 @@ export interface IpcBridgeOptions {
   readonly onPreferencesChange?: (
     preferences: Pick<Settings['preferences'], 'theme' | 'keepInTray'>,
   ) => void;
+  /** Override for `TINY_BUNNY_ADVANCED_IPC=1` gating of unmounted IPC handlers. */
+  readonly advancedIpcEnabled?: boolean;
 }
 
 const VALID_LAYOUT_MODES = new Set<ShellLayoutMode>([
@@ -2280,6 +2289,14 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
       },
     ],
     [
+      IPC_CHANNELS.historyDeleteEntry,
+      (event, entryId) => {
+        assertTrustedSender(event);
+        const validEntryId = assertSafePathSegment(entryId, 'entryId');
+        return coreManager.deleteHistoryEntry(validEntryId);
+      },
+    ],
+    [
       IPC_CHANNELS.markNoticeRead,
       (event, noticeId) => {
         assertTrustedSender(event);
@@ -3578,6 +3595,13 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
         const pluginId = assertNonEmptyString(id, 'pluginId');
         await miniAppViewManager?.closeMiniApp(pluginId).catch(() => undefined);
         await coreManager.uninstallCliPlugin(pluginId);
+        // Clear isolated `persist:miniapp-<id>` session storage after successful uninstall.
+        await (miniAppViewManager
+          ? miniAppViewManager.clearMiniAppStorage(pluginId)
+          : clearMiniAppPartitionStorage(pluginId, (partition) =>
+              session.fromPartition(partition),
+            )
+        ).catch(() => undefined);
       },
     ],
     [
@@ -4205,7 +4229,14 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
     ],
   ];
 
-  for (const [channel, handler] of invokeHandlers) {
+  const advancedIpcEnabled =
+    options.advancedIpcEnabled ?? isAdvancedIpcEnabled();
+  const activeInvokeHandlers = filterIpcInvokeHandlers(
+    invokeHandlers,
+    advancedIpcEnabled,
+  );
+
+  for (const [channel, handler] of activeInvokeHandlers) {
     ipcMain.handle(channel, handler);
   }
 
@@ -4359,7 +4390,7 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
   ipcMain.on(IPC_CHANNELS.shellLayoutMode, onLayoutMode);
 
   return () => {
-    for (const [channel] of invokeHandlers) {
+    for (const [channel] of activeInvokeHandlers) {
       ipcMain.removeHandler(channel);
     }
     ipcMain.removeListener(IPC_CHANNELS.eventsSubscribe, onSubscribe);

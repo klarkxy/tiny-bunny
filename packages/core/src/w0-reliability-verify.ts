@@ -1644,13 +1644,26 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         };
       }) as typeof liveHost2.cliService.getMessages;
 
+      const prepRes = await rawHttpRequest({
+        port: g1Server2.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/turn-over/prepare',
+        headers: authHeaders(g1Server2.ownerToken, g1Server2.port),
+      });
+      assert.equal(prepRes.status, 200);
+      const prep = prepRes.json<{ confirmationId: string }>();
       const turnOverRes = await rawHttpRequest({
         port: g1Server2.port,
         method: 'POST',
-        path: '/v1/turn-over',
+        path: '/v1/conversations/bunny/turn-over',
         headers: authHeaders(g1Server2.ownerToken, g1Server2.port),
+        body: JSON.stringify({ confirmationId: prep.confirmationId }),
       });
-      assert.equal(turnOverRes.status, 204);
+      assert.equal(turnOverRes.status, 200);
+      assert.equal(
+        turnOverRes.json<{ status: string }>().status,
+        'turned-over',
+      );
       liveHost2.cliService.getMessages = origGetMessages2;
 
       const historyReport = (
@@ -2628,12 +2641,22 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       );
 
       // Clear queue before testing offline explicit opt-in & Pure History cleanliness
-      await rawHttpRequest({
+      const g3PrepRes = await rawHttpRequest({
         port: g3Server.port,
         method: 'POST',
-        path: '/v1/turn-over',
+        path: '/v1/conversations/bunny/turn-over/prepare',
         headers: authHeaders(g3Server.ownerToken, g3Server.port),
       });
+      assert.equal(g3PrepRes.status, 200);
+      const g3Prep = g3PrepRes.json<{ confirmationId: string }>();
+      const g3ConfirmRes = await rawHttpRequest({
+        port: g3Server.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/turn-over',
+        headers: authHeaders(g3Server.ownerToken, g3Server.port),
+        body: JSON.stringify({ confirmationId: g3Prep.confirmationId }),
+      });
+      assert.equal(g3ConfirmRes.status, 200);
       const fakeHistory = g3Server.engine.searchHistory('已收到你的请求');
       assert.equal(
         fakeHistory.length,
