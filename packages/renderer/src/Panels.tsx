@@ -85,7 +85,15 @@ import {
   type WorkersBridgeSlice,
   WorkersConfigPanel,
 } from './components/WorkersConfigPanel';
+import {
+  useCliAccountBridge,
+  useCliBridgesBridge,
+  useCliExtensionsBridge,
+  useCliSecurityBridge,
+  useWorkersBridge,
+} from './context/BridgeContext';
 import { MotionSwitchPill } from './lib/motion';
+import { useOptionalAppStores } from './stores';
 
 const HISTORY_SEARCH_DEBOUNCE_MS = 150;
 const BOARD_TABS: Record<BoardTab, string> = {
@@ -299,13 +307,15 @@ export const Board = memo(function Board({
   onOpenCliPanel,
   onReadTaskMessages,
   onOpenArtifact,
-  cliBridges,
+  cliBridges: cliBridgesProp,
   onStopTask,
   onFocusPendingCard,
   onTellBunny,
   openHistorySeq = 0,
   onConsumeOpenHistory,
 }: BoardProps) {
+  const cliBridges = useCliBridgesBridge(cliBridgesProp);
+  const appStores = useOptionalAppStores();
   const [query, setQuery] = useState('');
   const [historyScope, setHistoryScope] = useState<HistorySearchScope>('all');
   const [historyArtifactsOnly, setHistoryArtifactsOnly] = useState(false);
@@ -724,42 +734,60 @@ export const Board = memo(function Board({
   // Declared after both `useViewFocusRestore` hooks so programmatically opening
   // Pure History from Task Detail / Archived Segment views wins final focus on
   // the search input instead of having focus restored back to a task row.
-  useEffect(() => {
-    if (openHistorySeq > 0 && openHistorySeq > lastOpenHistorySeqRef.current) {
-      if (archivedSegmentView) {
-        skipArchivedRestore();
-        setArchivedSegmentView(null);
-        return;
-      }
-      if (selectedTaskId || tab === 'miniapps' || !historyDetailsRef.current) {
-        return;
-      }
-      lastOpenHistorySeqRef.current = openHistorySeq;
-      const wasOpen = historyDetailsRef.current.open;
-      if (!wasOpen) {
-        suppressNextHistoryToggleSearchRef.current = historyDetailsRef.current;
-        historyDetailsRef.current.open = true;
-      }
-      const latest = latestHistoryFiltersRef.current;
-      if (onQueryHistoryRef.current || onSearchRef.current) {
-        dispatchHistorySearch(
-          latest.query,
-          latest.scope,
-          latest.artifactsOnly,
-          latest.projectMode,
-        );
-      }
-      historySearchInputRef.current?.focus();
-      onConsumeOpenHistoryRef.current?.(openHistorySeq);
+  const openPureHistorySection = useCallback((): boolean => {
+    if (archivedSegmentView) {
+      skipArchivedRestore();
+      setArchivedSegmentView(null);
+      return false;
     }
+    if (selectedTaskId || tab === 'miniapps' || !historyDetailsRef.current) {
+      return false;
+    }
+    const wasOpen = historyDetailsRef.current.open;
+    if (!wasOpen) {
+      suppressNextHistoryToggleSearchRef.current = historyDetailsRef.current;
+      historyDetailsRef.current.open = true;
+    }
+    const latest = latestHistoryFiltersRef.current;
+    if (onQueryHistoryRef.current || onSearchRef.current) {
+      dispatchHistorySearch(
+        latest.query,
+        latest.scope,
+        latest.artifactsOnly,
+        latest.projectMode,
+      );
+    }
+    historySearchInputRef.current?.focus();
+    return true;
   }, [
-    openHistorySeq,
     archivedSegmentView,
     selectedTaskId,
     tab,
     dispatchHistorySearch,
     skipArchivedRestore,
   ]);
+
+  useEffect(() => {
+    if (openHistorySeq > 0 && openHistorySeq > lastOpenHistorySeqRef.current) {
+      if (openPureHistorySection()) {
+        lastOpenHistorySeqRef.current = openHistorySeq;
+        onConsumeOpenHistoryRef.current?.(openHistorySeq);
+      }
+    }
+  }, [openHistorySeq, openPureHistorySection]);
+
+  useEffect(() => {
+    const navStore = appStores?.navigation;
+    if (!navStore) return;
+    const consumeIfPending = () => {
+      if (!navStore.getState().pendingOpenHistory) return;
+      if (openPureHistorySection()) {
+        navStore.consumeOpenHistory();
+      }
+    };
+    consumeIfPending();
+    return navStore.subscribe(consumeIfPending);
+  }, [appStores, openPureHistorySection]);
 
   useEffect(() => {
     if (prevActiveProjectIdRef.current === activeProjectId) return;
@@ -2366,11 +2394,11 @@ export function Settings({
   settings,
   onChange,
   onUpdatePreferences,
-  cliAccount,
-  cliSecurity,
-  cliExtensions,
-  cliBridges,
-  workersBridge,
+  cliAccount: cliAccountProp,
+  cliSecurity: cliSecurityProp,
+  cliExtensions: cliExtensionsProp,
+  cliBridges: cliBridgesProp,
+  workersBridge: workersBridgeProp,
   liveOccupancy,
   activeConversationId,
   onChooseAndGrantFolder,
@@ -2382,6 +2410,11 @@ export function Settings({
   onSkillsChanged,
   onOpenMiniApp,
 }: SettingsProps) {
+  const cliAccount = useCliAccountBridge(cliAccountProp);
+  const cliSecurity = useCliSecurityBridge(cliSecurityProp);
+  const cliExtensions = useCliExtensionsBridge(cliExtensionsProp);
+  const cliBridges = useCliBridgesBridge(cliBridgesProp);
+  const workersBridge = useWorkersBridge(workersBridgeProp);
   const runnableProviders = useMemo(
     () =>
       settings.models.providers.filter(

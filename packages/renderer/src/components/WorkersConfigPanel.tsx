@@ -48,6 +48,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
+import { useWorkersBridge } from '@/context/BridgeContext';
 import { cn } from '@/lib/utils';
 
 export type WorkersBridgeSlice = Pick<
@@ -63,7 +64,7 @@ export type WorkersBridgeSlice = Pick<
 export type WorkerProviderOption = Settings['models']['providers'][number];
 
 export interface WorkersConfigPanelProps {
-  readonly bridge: WorkersBridgeSlice;
+  readonly bridge?: WorkersBridgeSlice;
   readonly providers?: readonly WorkerProviderOption[];
   readonly visible?: boolean;
   readonly liveOccupancy?: WorkerOccupancySnapshot | null;
@@ -319,13 +320,14 @@ function buildOccupancyBucketsWithFallback(
  * `requestSeq` refs and dispatches strictly separated, writable-field-only update payloads.
  */
 export const WorkersConfigPanel = memo(function WorkersConfigPanel({
-  bridge,
+  bridge: bridgeProp,
   providers,
   visible = true,
   liveOccupancy,
   onNotify,
   onProfilesChanged,
 }: WorkersConfigPanelProps) {
+  const bridge = useWorkersBridge(bridgeProp) ?? ({} as WorkersBridgeSlice);
   const mountedRef = useRef(true);
   const refreshAllSeqRef = useRef(0);
   const profilesReqSeqRef = useRef(0);

@@ -4,8 +4,10 @@ import type {
   ConversationId,
 } from '@tiny-bunny/shared-contract';
 import { BarChart3, RefreshCw, X } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { AnimatedNumber, NumberFlowGroup } from './components/AnimatedNumber';
+import { useCliChatBridge } from './context/BridgeContext';
+import { useLatestRequest } from './hooks/useLatestRequest';
 
 export type CliChatDrawerTab = 'usage';
 
@@ -45,16 +47,17 @@ export function CliChatDrawer({
   tab,
   onClose,
   conversationId,
-  cliChat,
+  cliChat: cliChatProp,
   onNotify,
 }: CliChatDrawerProps) {
+  const cliChat = useCliChatBridge(cliChatProp);
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(
     null,
   );
   const [usage, setUsage] = useState<CliUsageSummary | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageError, setUsageError] = useState<string | null>(null);
-  const usageSeqRef = useRef(0);
+  const usageRequest = useLatestRequest();
 
   const loadUsage = useCallback(async () => {
     if (!cliChat) {
@@ -62,24 +65,24 @@ export function CliChatDrawer({
       setUsageError('当前未连接到核心服务，无法读取实时用量。');
       return;
     }
-    const seq = ++usageSeqRef.current;
+    const token = usageRequest.next();
     setUsageLoading(true);
     setUsageError(null);
     try {
       const next = await cliChat.getUsage(conversationId);
-      if (seq !== usageSeqRef.current) return;
+      if (!token.isCurrent()) return;
       setUsage(next);
       setUsageError(null);
     } catch (err) {
-      if (seq !== usageSeqRef.current) return;
+      if (!token.isCurrent()) return;
       const msg = err instanceof Error ? err.message : '读取用量失败';
       setUsageError(msg);
       setBanner({ ok: false, text: msg });
       onNotify?.(msg);
     } finally {
-      if (seq === usageSeqRef.current) setUsageLoading(false);
+      if (token.isCurrent()) setUsageLoading(false);
     }
-  }, [cliChat, conversationId, onNotify]);
+  }, [cliChat, conversationId, onNotify, usageRequest]);
 
   useEffect(() => {
     setBanner(null);

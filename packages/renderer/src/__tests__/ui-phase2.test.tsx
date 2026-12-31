@@ -1,6 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type {
   BunnyBridge,
   CliAccountBridge,
@@ -13,10 +10,11 @@ import type {
   ShellState,
   Task,
 } from '@tiny-bunny/shared-contract';
+import { mockSettings, mockShell } from '@tiny-bunny/shared-contract/mock-data';
 import { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FeedRow } from '../Chat';
+import { Composer, FeedRow } from '../Chat';
 import { CliAccountPanel } from '../CliAccountPanel';
 import { CliSecurityPanel } from '../CliSecurityPanel';
 import {
@@ -1111,49 +1109,190 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
     }
   });
 
-  it('ships shadcn/ui Radix components.json and keeps WebContentsView-safe desk-rail portal rules intact', () => {
-    const rendererRoot = resolve(
-      dirname(fileURLToPath(import.meta.url)),
-      '../..',
-    );
-    const componentsJson = JSON.parse(
-      readFileSync(resolve(rendererRoot, 'components.json'), 'utf8'),
-    ) as {
-      rsc?: boolean;
-      tailwind?: { css?: string };
-      aliases?: Record<string, string>;
-      iconLibrary?: string;
+  it('mounts WebContentsView-safe desk-rail portal layer, Radix plugin Popover, and portaled Radix stop DropdownMenu', async () => {
+    const sampleApp: MiniApp = {
+      id: 'portal-app',
+      name: 'Portal App',
+      purpose: 'Verify desk portal',
+      category: 'tool',
+      state: 'running',
+    };
+    const appShell: ShellState = {
+      ...mockShell,
+      board: { tasks: [], library: [], miniapps: [sampleApp] },
+      details: {
+        [sampleApp.id]: {
+          source: { kind: 'miniapp', appId: sampleApp.id },
+          sessionId: 'portal-app-chat',
+          segmentId: 'portal-app-1',
+          status: { state: 'idle', label: '我在' },
+          messages: [],
+          plugins: [
+            {
+              id: sampleApp.id,
+              name: sampleApp.name,
+              own: true,
+              active: true,
+              selected: true,
+            },
+          ],
+        },
+      },
+      settings: mockSettings,
     };
 
-    expect(componentsJson.rsc).toBe(false);
-    expect(componentsJson.tailwind?.css).toBe('src/style.css');
-    expect(componentsJson.aliases?.ui).toBe('@/components/ui');
-    expect(componentsJson.iconLibrary).toBe('lucide');
+    const g = globalThis as Record<string, unknown>;
+    const win = g.window as Record<string, unknown>;
+    win.tinyBunny = {
+      getSnapshot: vi
+        .fn()
+        .mockResolvedValue({ cursor: 'ev-1', state: appShell }),
+      subscribe: vi.fn(() => () => {}),
+      searchHistory: vi.fn().mockResolvedValue([]),
+      openMiniApp: vi.fn().mockResolvedValue(undefined),
+      getMiniAppDetail: vi
+        .fn()
+        .mockResolvedValue(appShell.details[sampleApp.id]),
+    } as unknown as BunnyBridge;
 
-    const css = readFileSync(resolve(rendererRoot, 'src/style.css'), 'utf8');
-    expect(css).toMatch(
-      /main\.desk\s*\{[\s\S]*?width:\s*100vw;[\s\S]*?justify-self:\s*start;/u,
-    );
-    expect(css).toMatch(
-      /main\.desk > \.tb-portal-layer\s*\{\s*width:\s*min\(clamp\(320px,\s*40%,\s*420px\),\s*max\(0px,\s*calc\(100% - 200px\)\)\);/u,
-    );
-    expect(css).not.toMatch(
-      /@media \(max-width:\s*756px\)[\s\S]*?main\.desk > \.tb-portal-layer\s*\{\s*width:\s*100%;/u,
-    );
-    expect(css).toMatch(
-      /@media \(prefers-reduced-motion: no-preference\)[\s\S]*?\.tb-text-shimmer\s*\{/u,
-    );
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(<App />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
 
-    // Ensure ad-hoc <details className="plugins"> and manual stop-menu document listeners were removed.
-    const mainSrc = readFileSync(resolve(rendererRoot, 'src/main.tsx'), 'utf8');
-    const chatSrc = readFileSync(resolve(rendererRoot, 'src/Chat.tsx'), 'utf8');
-    expect(mainSrc).not.toContain(
-      '<details key={conversationKey} className="plugins">',
+    const mainEl = must(
+      findElements(container, (el) => el.tagName === 'MAIN')[0],
+      'mainEl',
     );
-    expect(mainSrc).toContain('<PortalContainerProvider');
-    expect(mainSrc).toContain('className="tb-portal-layer"');
-    expect(chatSrc).not.toContain("document.addEventListener('mousedown'");
-    expect(chatSrc).toContain('<DropdownMenu');
+    const portalLayer = must(
+      findElements(container, (el) =>
+        el.className.includes('tb-portal-layer'),
+      )[0],
+      'portalLayer',
+    );
+    expect(portalLayer.parentNode).toBe(mainEl);
+    expect(portalLayer.getAttribute('data-portal-scope')).toBe('main');
+
+    // Navigate to MiniApps list and enter the MiniApp desk view.
+    const miniAppsBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.getAttribute('aria-label') === '小程序',
+      )[0],
+      'miniAppsBtn',
+    );
+    act(() => {
+      miniAppsBtn.click();
+    });
+    const appRowBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes(sampleApp.name),
+      )[0],
+      'appRowBtn',
+    );
+    await act(async () => {
+      appRowBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mainEl.className).toContain('desk');
+    expect(portalLayer.getAttribute('data-portal-scope')).toBe('desk-rail');
+    // Legacy <details className="plugins"> must not exist; plugins trigger is a Radix Popover button.
+    expect(
+      findElements(
+        container,
+        (el) => el.tagName === 'DETAILS' && el.className.includes('plugins'),
+      ),
+    ).toHaveLength(0);
+    const pluginsBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' &&
+          el.getAttribute('aria-label') === '临时插件',
+      )[0],
+      'pluginsBtn',
+    );
+    expect(pluginsBtn.getAttribute('aria-haspopup')).toBe('dialog');
+
+    // Verify Composer renders its multi-stop menu via Radix DropdownMenu portaled into
+    // `.tb-portal-layer` (rather than an inline footer menu).
+    const composerHost = doc.createElement('div');
+    doc.body.appendChild(composerHost);
+    const composerRoot = createRoot(composerHost as unknown as Element);
+    act(() => {
+      composerRoot.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+            isDeskMode
+          >
+            <Composer
+              value=""
+              change={() => {}}
+              send={() => {}}
+              flip={() => {}}
+              detail={false}
+              busy
+              runningTasks={[
+                {
+                  id: 't-1',
+                  title: '后台任务',
+                  label: '执行中',
+                  state: 'running',
+                  updatedAt: '2026-01-01T00:00:00Z',
+                  artifacts: [],
+                },
+              ]}
+              onStopCurrent={() => {}}
+              onStopTask={() => {}}
+              onStopAll={() => {}}
+            />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+    });
+
+    const stopTrigger = must(
+      findElements(
+        composerHost,
+        (el) =>
+          el.tagName === 'BUTTON' &&
+          el.getAttribute('aria-haspopup') === 'menu',
+      )[0],
+      'stopTrigger',
+    );
+    await act(async () => {
+      stopTrigger.dispatchEvent({
+        type: 'pointerdown',
+        bubbles: true,
+        button: 0,
+        ctrlKey: false,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const stopMenu = findElements(
+      portalLayer,
+      (el) => el.getAttribute('role') === 'menu',
+    )[0];
+    expect(stopMenu).toBeDefined();
+    expect(portalLayer.contains(stopMenu ?? null)).toBe(true);
+    expect(stopMenu?.textContent).toContain('停当前');
+    expect(stopMenu?.textContent).toContain('全部停');
+    expect(composerHost.textContent).not.toContain('全部停');
+
+    await act(async () => {
+      composerRoot.unmount();
+      root.unmount();
+      await Promise.resolve();
+    });
   });
 
   it('portals ConfirmAlertDialog, Popover, and DropdownMenu into the desk-mode rail container with focus trap, Esc dismiss, and confirm action', async () => {

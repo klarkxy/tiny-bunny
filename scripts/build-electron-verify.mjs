@@ -46,6 +46,7 @@ const ALL_VERIFY_ENTRIES = {
   'verify-h5': 'packages/electron/src/verify/verify-h5.ts',
   'verify-m3-shell': 'packages/electron/src/verify/verify-m3-shell.ts',
   'verify-m4-shell': 'packages/electron/src/verify/verify-m4-shell.ts',
+  'ui-snapshots': 'packages/electron/src/verify/ui-snapshots.ts',
 };
 
 function parseSelectedEntries(argv) {

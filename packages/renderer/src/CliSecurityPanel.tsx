@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmAlertDialog } from './components/ConfirmAlertDialog';
+import { useLatestRequest } from './hooks/useLatestRequest';
 
 const VIOLATION_OP_LABELS: Record<CliSandboxViolation['operation'], string> = {
   delete_denied: '拦截删除',
@@ -303,7 +304,7 @@ export function CliSecurityPanel({
   const [violationsLoaded, setViolationsLoaded] = useState(false);
   const [violationsLoading, setViolationsLoading] = useState(false);
   const [violationsError, setViolationsError] = useState<string | null>(null);
-  const violationsSeqRef = useRef(0);
+  const violationsGuard = useLatestRequest();
 
   // 4. Folder grant action state
   const [folderBusy, setFolderBusy] = useState(false);
@@ -311,8 +312,8 @@ export function CliSecurityPanel({
     string | null
   >(null);
 
-  const refreshSeqRef = useRef(0);
-  const modeLoadSeqRef = useRef(0);
+  const refreshGuard = useLatestRequest();
+  const modeLoadGuard = useLatestRequest();
   const rulesMutationSeqRef = useRef(0);
   const sandboxMutationSeqRef = useRef(0);
   const sandboxDirtyRef = useRef(false);
@@ -340,26 +341,26 @@ export function CliSecurityPanel({
   );
 
   const loadPermissionMode = useCallback(async () => {
-    const seq = ++modeLoadSeqRef.current;
+    const token = modeLoadGuard.next();
     setModeLoadError(null);
     try {
       const nextMode = await cliSecurity.getPermissionMode();
-      if (seq !== modeLoadSeqRef.current) return;
+      if (!token.isCurrent()) return;
       setModeState(nextMode);
       setModeLoadError(null);
     } catch (err) {
-      if (seq !== modeLoadSeqRef.current) return;
+      if (!token.isCurrent()) return;
       const msg =
         err instanceof Error ? err.message : '读取权限模式失败，请重试';
       setModeLoadError(msg);
       setBanner({ ok: false, text: msg });
     }
-  }, [cliSecurity]);
+  }, [cliSecurity, modeLoadGuard]);
 
   const refreshAll = useCallback(
     async (options?: { readonly preserveSandboxDraft?: boolean }) => {
-      const seq = ++refreshSeqRef.current;
-      const modeSeq = ++modeLoadSeqRef.current;
+      const token = refreshGuard.next();
+      const modeToken = modeLoadGuard.next();
       const startRulesSeq = rulesMutationSeqRef.current;
       const startSandboxSeq = sandboxMutationSeqRef.current;
       if (!options?.preserveSandboxDraft) {
@@ -372,8 +373,8 @@ export function CliSecurityPanel({
           cliSecurity.listRules(),
           cliSecurity.getSandbox(),
         ]);
-        if (seq !== refreshSeqRef.current) return;
-        if (modeSeq === modeLoadSeqRef.current) {
+        if (!token.isCurrent()) return;
+        if (modeToken.isCurrent()) {
           setModeState(nextMode);
           setModeLoadError(null);
         }
@@ -388,41 +389,41 @@ export function CliSecurityPanel({
           }
         }
       } catch (err) {
-        if (seq !== refreshSeqRef.current) return;
+        if (!token.isCurrent()) return;
         const msg =
           err instanceof Error
             ? err.message
             : '读取权限与沙箱配置失败，请稍后重试';
-        if (modeSeq === modeLoadSeqRef.current) {
+        if (modeToken.isCurrent()) {
           setModeLoadError(msg);
         }
         setBanner({ ok: false, text: msg });
       } finally {
-        if (seq === refreshSeqRef.current) setLoading(false);
+        if (token.isCurrent()) setLoading(false);
       }
     },
-    [cliSecurity],
+    [cliSecurity, modeLoadGuard, refreshGuard],
   );
 
   const loadViolations = useCallback(async () => {
     if (!cliBridges) return;
-    const seq = ++violationsSeqRef.current;
+    const token = violationsGuard.next();
     setViolationsLoading(true);
     setViolationsError(null);
     try {
       const list = await cliBridges.listSandboxViolations();
-      if (seq !== violationsSeqRef.current) return;
+      if (!token.isCurrent()) return;
       setViolations(list);
       setViolationsLoaded(true);
     } catch (err) {
-      if (seq !== violationsSeqRef.current) return;
+      if (!token.isCurrent()) return;
       setViolationsError(
         err instanceof Error ? err.message : '读取沙箱拦截记录失败',
       );
     } finally {
-      if (seq === violationsSeqRef.current) setViolationsLoading(false);
+      if (token.isCurrent()) setViolationsLoading(false);
     }
-  }, [cliBridges]);
+  }, [cliBridges, violationsGuard]);
 
   const hasLoadedOnceRef = useRef(false);
 
@@ -514,12 +515,12 @@ export function CliSecurityPanel({
       report(false, '权限模式尚未加载完成，请稍后重试');
       return;
     }
-    const seq = ++modeLoadSeqRef.current;
+    const token = modeLoadGuard.next();
 
     setSavingMode(true);
     try {
       const updated = await cliSecurity.setPermissionMode(nextMode);
-      if (seq === modeLoadSeqRef.current) {
+      if (token.isCurrent()) {
         setModeState(updated);
         setModeLoadError(null);
       }
