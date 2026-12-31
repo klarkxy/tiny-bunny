@@ -319,14 +319,30 @@ export class WorkerConcurrencyScheduler {
   }
 
   /**
-   * Atomically updates both concurrency limits and profile concurrency overrides before running
-   * a single queue scan, preventing intermediate windows where relaxed overrides mix with stale caps.
+   * Atomically updates both concurrency limits (partial merge) and profile concurrency overrides
+   * before running a single queue scan, preventing intermediate windows where relaxed overrides mix with stale caps.
    */
   updateConfigAndProfileOverrides(
     next: WorkerConcurrencyUpdateInput,
     overrides: Readonly<Record<string, number>>,
   ): WorkerConcurrencyConfig {
     const validated = validateWorkerConcurrencyConfig(next, this.config);
+    this.config = validated;
+    this.applyProfileOverridesState(overrides);
+    this.drainQueue();
+    this.emitOccupancy();
+    return this.getConfig();
+  }
+
+  /**
+   * Atomically replaces the full authoritative concurrency config (without merging onto the prior
+   * in-memory config) and profile overrides, keeping live scheduler state identical to persisted settings.
+   */
+  replaceConfigAndProfileOverrides(
+    next: WorkerConcurrencyConfig,
+    overrides: Readonly<Record<string, number>>,
+  ): WorkerConcurrencyConfig {
+    const validated = validateWorkerConcurrencyConfig(next);
     this.config = validated;
     this.applyProfileOverridesState(overrides);
     this.drainQueue();

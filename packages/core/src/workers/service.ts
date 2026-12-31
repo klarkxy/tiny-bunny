@@ -366,7 +366,7 @@ export class WorkerService {
           : {}),
       };
     });
-    this.scheduler.updateConfigAndProfileOverrides(
+    this.scheduler.replaceConfigAndProfileOverrides(
       committed.concurrency,
       this.collectProfileOverrides(),
     );
@@ -391,14 +391,14 @@ export class WorkerService {
         concurrency: validated,
       };
     });
-    return this.scheduler.updateConfigAndProfileOverrides(
+    return this.scheduler.replaceConfigAndProfileOverrides(
       committed.concurrency,
       this.collectProfileOverrides(),
     );
   }
 
   syncConcurrencyFromSettings(config: WorkerConcurrencyConfig): void {
-    this.scheduler.updateConfigAndProfileOverrides(
+    this.scheduler.replaceConfigAndProfileOverrides(
       config,
       this.collectProfileOverrides(),
     );

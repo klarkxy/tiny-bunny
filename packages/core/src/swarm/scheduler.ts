@@ -304,6 +304,9 @@ export class SwarmScheduler {
   /** Tracks unconfirmed runs detached from deleted swarms so `unconfirmedRuns` stays clean while reaper/shutdown still reclaim them. */
   private readonly orphanedRuns = new Map<string, ActiveMemberRun>();
   private readonly memberLastCompletedSeq = new Map<string, number>();
+  private readonly pendingRecoveryTimers = new Set<
+    ReturnType<typeof setTimeout>
+  >();
   private unconfirmedReaperTimer?: ReturnType<typeof setInterval>;
   private shuttingDown = false;
 
@@ -408,6 +411,77 @@ export class SwarmScheduler {
     } catch {
       // Isolate observer callback failures.
     }
+  }
+
+  private scheduleSetupRecoveryRetry(input: {
+    readonly swarmId: string;
+    readonly memberId: string;
+    readonly runId: string;
+    readonly retryableState: 'pending' | 'waiting';
+    readonly claimedDeliveryIds: readonly string[];
+    readonly errorMessage: string;
+    deliveriesReverted: boolean;
+    memberReset: boolean;
+    attempt?: number;
+  }): void {
+    const delaysMs = [250, 1_000, 3_000] as const;
+    const attempt = input.attempt ?? 0;
+    const delayMs = delaysMs[attempt];
+    if (delayMs === undefined || this.shuttingDown || this.store.isClosed()) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.pendingRecoveryTimers.delete(timer);
+      if (this.shuttingDown || this.store.isClosed()) return;
+      if (!input.deliveriesReverted && input.claimedDeliveryIds.length > 0) {
+        try {
+          this.store.revertDeliveriesToPending(input.claimedDeliveryIds);
+          input.deliveriesReverted = true;
+        } catch (err) {
+          console.error(
+            `[SwarmScheduler] Deferred delivery revert attempt ${attempt + 1} failed for "${input.memberId}":`,
+            err,
+          );
+        }
+      }
+      if (!input.memberReset) {
+        try {
+          const current = this.store.getMemberInternal(input.memberId);
+          if (
+            current?.state !== 'working' ||
+            current.activeRunId !== input.runId
+          ) {
+            input.memberReset = true;
+          } else {
+            const reverted = this.store.updateMember(input.memberId, {
+              state: input.retryableState,
+              stopReason: null,
+              activeRunId: null,
+              queuePosition: null,
+              blockedBy: null,
+              lastError: input.errorMessage,
+            });
+            input.memberReset = Boolean(reverted);
+            if (reverted) {
+              this.emitMemberUpdated(reverted);
+            }
+          }
+        } catch (err) {
+          console.error(
+            `[SwarmScheduler] Deferred member reset attempt ${attempt + 1} failed for "${input.memberId}":`,
+            err,
+          );
+        }
+      }
+      if (!input.deliveriesReverted || !input.memberReset) {
+        this.scheduleSetupRecoveryRetry({
+          ...input,
+          attempt: attempt + 1,
+        });
+      }
+    }, delayMs);
+    timer.unref?.();
+    this.pendingRecoveryTimers.add(timer);
   }
 
   private clearUnconfirmedBlockedBy(memberId: string): void {
@@ -1106,9 +1180,9 @@ export class SwarmScheduler {
             );
           }
         }
+        const retryableState =
+          initialMember.state === 'pending' ? 'pending' : 'waiting';
         try {
-          const retryableState =
-            initialMember.state === 'pending' ? 'pending' : 'waiting';
           const reverted = this.store.updateMember(member.id, {
             state: retryableState,
             stopReason: null,
@@ -1126,6 +1200,18 @@ export class SwarmScheduler {
             `[SwarmScheduler] Failed to reset member "${member.id}" to retryable state:`,
             stateError,
           );
+        }
+        if (!deliveriesReverted || !memberReset) {
+          this.scheduleSetupRecoveryRetry({
+            swarmId: initialSwarm.id,
+            memberId: member.id,
+            runId: entry.runId,
+            retryableState,
+            claimedDeliveryIds: [...entry.claimedDeliveryIds],
+            errorMessage: message,
+            deliveriesReverted,
+            memberReset,
+          });
         }
         try {
           const safeMessage = sanitizeNoticeErrorText(message);
@@ -1614,6 +1700,10 @@ export class SwarmScheduler {
       clearInterval(this.unconfirmedReaperTimer);
       this.unconfirmedReaperTimer = undefined;
     }
+    for (const timer of this.pendingRecoveryTimers) {
+      clearTimeout(timer);
+    }
+    this.pendingRecoveryTimers.clear();
     const effectiveTimeout =
       timeoutMs && timeoutMs > 0 ? timeoutMs : this.shutdownAbortTimeoutMs;
 
