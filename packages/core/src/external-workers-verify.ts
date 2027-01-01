@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type {
   ExternalBackendId,
@@ -3125,7 +3126,7 @@ async function testQaAuditRegressions(tempRoot: string): Promise<void> {
       'utf8',
     );
 
-    const fallbackFiles = synthesizeFallbackWorktreeDiff({
+    const fallbackFiles = await synthesizeFallbackWorktreeDiff({
       workspaceDir: symRepo,
     });
     const combinedDiff = JSON.stringify(fallbackFiles);
@@ -5739,6 +5740,188 @@ async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
   }
 }
 
+async function testAsyncBatchedFallbackDiffAndNonBlockingTimer(
+  tempRoot: string,
+): Promise<void> {
+  // 1. Verify batched `synthesizeFallbackWorktreeDiff` matches per-file behavior across:
+  //    modified, untracked added, staged-only added, deleted, renamed, binary, and symlinked files.
+  const repoDir = path.join(tempRoot, 'batched-diff-parity-repo');
+  const outsideDir = path.join(tempRoot, 'batched-diff-outside');
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  writeFileSync(
+    path.join(outsideDir, 'secret-outside.txt'),
+    'OUTSIDE_SYMLINK_SECRET_DATA\n',
+    'utf8',
+  );
+
+  runGitChecked(repoDir, ['init']);
+  runGitChecked(repoDir, ['config', 'user.email', 'verify@example.com']);
+  runGitChecked(repoDir, ['config', 'user.name', 'Verify']);
+
+  for (let i = 0; i < 25; i += 1) {
+    writeFileSync(
+      path.join(repoDir, `batch-${String(i).padStart(2, '0')}.ts`),
+      `export const v${i} = ${i};\n`,
+      'utf8',
+    );
+  }
+  writeFileSync(path.join(repoDir, 'to-delete.txt'), 'delete me\n', 'utf8');
+  writeFileSync(path.join(repoDir, 'rename-src.txt'), 'rename body\n', 'utf8');
+  runGitChecked(repoDir, ['add', '.']);
+  runGitChecked(repoDir, ['commit', '-m', 'seed batched diff fixture']);
+
+  // Modify 25 tracked files
+  for (let i = 0; i < 25; i += 1) {
+    writeFileSync(
+      path.join(repoDir, `batch-${String(i).padStart(2, '0')}.ts`),
+      `export const v${i} = ${i + 100};\n`,
+      'utf8',
+    );
+  }
+  // Untracked added file
+  writeFileSync(
+    path.join(repoDir, 'untracked-new.txt'),
+    'brand new untracked\n',
+    'utf8',
+  );
+  // Staged-only added file
+  writeFileSync(
+    path.join(repoDir, 'staged-added.txt'),
+    'staged addition content\n',
+    'utf8',
+  );
+  runGitChecked(repoDir, ['add', 'staged-added.txt']);
+  // Deleted tracked file
+  rmSync(path.join(repoDir, 'to-delete.txt'));
+  // Renamed tracked file
+  runGitChecked(repoDir, ['mv', 'rename-src.txt', 'rename-dst.txt']);
+  // Binary file (NUL bytes)
+  writeFileSync(
+    path.join(repoDir, 'binary-asset.bin'),
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]),
+  );
+  // Symlink escaping workspace
+  try {
+    symlinkSync(
+      path.join(outsideDir, 'secret-outside.txt'),
+      path.join(repoDir, 'escape-symlink.txt'),
+      'file',
+    );
+  } catch {
+    // Unprivileged Windows without Developer Mode may forbid file symlinks.
+  }
+
+  let timerTicks = 0;
+  let lastTick = performance.now();
+  let maxTimerGapMs = 0;
+  const heartbeat = setInterval(() => {
+    const now = performance.now();
+    const gap = now - lastTick;
+    if (gap > maxTimerGapMs) maxTimerGapMs = gap;
+    lastTick = now;
+    timerTicks += 1;
+  }, 10);
+
+  let diffFiles: Awaited<ReturnType<typeof synthesizeFallbackWorktreeDiff>> =
+    [];
+  const startedAt = performance.now();
+  try {
+    // Run 3 back-to-back iterations so timer has ample observation window while async Git runs.
+    for (let iter = 0; iter < 3; iter += 1) {
+      diffFiles = await synthesizeFallbackWorktreeDiff({
+        workspaceDir: repoDir,
+        maxFiles: 50,
+      });
+    }
+  } finally {
+    clearInterval(heartbeat);
+  }
+  const elapsedMs = performance.now() - startedAt;
+
+  if (elapsedMs >= 40) {
+    assert.ok(
+      timerTicks >= 2,
+      `Expected concurrent 10ms timer to tick during async synthesizeFallbackWorktreeDiff (elapsed=${elapsedMs.toFixed(1)}ms, ticks=${timerTicks})`,
+    );
+  }
+  assert.ok(
+    maxTimerGapMs < 100,
+    `Concurrent 10ms timer stalled for ${maxTimerGapMs.toFixed(1)}ms during synthesizeFallbackWorktreeDiff (expected non-blocking < 100ms)`,
+  );
+
+  const byPath = new Map(diffFiles.map((f) => [f.relativePath, f]));
+
+  // Modified tracked files
+  const mod0 = byPath.get('batch-00.ts');
+  assert.equal(mod0?.kind, 'modified');
+  assert.ok(mod0?.diff?.includes('+export const v0 = 100;'));
+  const mod24 = byPath.get('batch-24.ts');
+  assert.equal(mod24?.kind, 'modified');
+  assert.ok(mod24?.diff?.includes('+export const v24 = 124;'));
+
+  // Untracked added file
+  const untracked = byPath.get('untracked-new.txt');
+  assert.equal(untracked?.kind, 'added');
+  assert.ok(untracked?.diff?.includes('+brand new untracked'));
+
+  // Staged added file
+  const staged = byPath.get('staged-added.txt');
+  assert.equal(staged?.kind, 'added');
+  assert.ok(staged?.diff?.includes('+staged addition content'));
+
+  // Deleted tracked file
+  const deleted = byPath.get('to-delete.txt');
+  assert.equal(deleted?.kind, 'deleted');
+  assert.ok(deleted?.diff?.includes('-delete me'));
+
+  // Renamed tracked file
+  const renamed = byPath.get('rename-dst.txt');
+  assert.equal(renamed?.kind, 'renamed');
+  assert.ok(
+    renamed?.diff?.includes('rename-dst.txt'),
+    'Renamed file must include unified diff metadata',
+  );
+
+  // Binary and symlink files must be excluded
+  assert.equal(
+    byPath.has('binary-asset.bin'),
+    false,
+    'Binary files must be filtered out of batched fallback diff',
+  );
+  assert.equal(
+    byPath.has('escape-symlink.txt'),
+    false,
+    'Symlinked files escaping workspace must be filtered out of batched fallback diff',
+  );
+  assert.ok(
+    !JSON.stringify(diffFiles).includes('OUTSIDE_SYMLINK_SECRET_DATA'),
+    'Outside symlink content must never leak into fallback diff',
+  );
+
+  // 2. Unborn HEAD staged-only addition (exercises batched `--cached` fallback)
+  const unbornRepo = path.join(tempRoot, 'batched-diff-unborn-repo');
+  mkdirSync(unbornRepo, { recursive: true });
+  runGitChecked(unbornRepo, ['init']);
+  writeFileSync(
+    path.join(unbornRepo, 'first-staged.txt'),
+    'unborn staged content\n',
+    'utf8',
+  );
+  runGitChecked(unbornRepo, ['add', 'first-staged.txt']);
+  const unbornDiff = await synthesizeFallbackWorktreeDiff({
+    workspaceDir: unbornRepo,
+  });
+  const firstStaged = unbornDiff.find(
+    (f) => f.relativePath === 'first-staged.txt',
+  );
+  assert.equal(firstStaged?.kind, 'added');
+  assert.ok(
+    firstStaged?.diff?.includes('+unborn staged content'),
+    'Staged-only addition on unborn HEAD must synthesize diff via batched --cached',
+  );
+}
+
 async function main(): Promise<void> {
   scrubInheritedEnvironment();
   enforceZeroTelemetryEnvironment();
@@ -5792,10 +5975,15 @@ async function main(): Promise<void> {
 
     await testWpA2ReadOnlyApprovalCodexPoolAndRedaction(tempRoot, acpSdkUrl);
     console.log(
-      '[verify:external-workers] 8/8 PASS: WP-A2 read-only fail-closed (READ_ONLY_UNENFORCEABLE + READ_ONLY_VIOLATION), unified fail-closed isMutatingToolRequest, Claude --permission-prompt-tool stdio + initialize handshake, Codex pool isolation / thread resume binding / -32601 dispatch / sandboxPolicy, and full stream/approval/pre-truncation stderr redaction',
+      '[verify:external-workers] 8/9 PASS: WP-A2 read-only fail-closed (READ_ONLY_UNENFORCEABLE + READ_ONLY_VIOLATION), unified fail-closed isMutatingToolRequest, Claude --permission-prompt-tool stdio + initialize handshake, Codex pool isolation / thread resume binding / -32601 dispatch / sandboxPolicy, and full stream/approval/pre-truncation stderr redaction',
     );
 
-    console.log('[verify:external-workers] ALL CHECKS PASSED (8/8)');
+    await testAsyncBatchedFallbackDiffAndNonBlockingTimer(tempRoot);
+    console.log(
+      '[verify:external-workers] 9/9 PASS: Async batched synthesizeFallbackWorktreeDiff (modified, added, staged-only, deleted, renamed, binary/symlink filtering & non-blocking 10ms timer)',
+    );
+
+    console.log('[verify:external-workers] ALL CHECKS PASSED (9/9)');
   } finally {
     try {
       rmSync(tempRoot, {

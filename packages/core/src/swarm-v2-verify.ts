@@ -428,7 +428,7 @@ async function testDirectWorkerSingleHopAndReflow(
   });
 
   try {
-    const started = swarm.startSwarm({
+    const started = await swarm.startSwarm({
       mode: 'direct-worker',
       title: 'Quick Refactor',
       goal: 'Create feature.txt',
@@ -523,18 +523,18 @@ async function testTeamModePeerCollaborationAndConcurrencyCaps(
           // Turn 1: spawn author, verifier, and 3 sharded workers, then broadcast @all!
           const swarmId = req.metadata?.swarmId;
           assert.ok(swarmId && swarmRef);
-          swarmRef.addMembers(swarmId, {
+          await swarmRef.addMembers(swarmId, {
             name: 'author',
             brief: 'Implement patch and hand off to @verifier',
             role: 'worker',
             profileId: 'builtin:worker',
           });
-          swarmRef.addMembers(swarmId, {
+          await swarmRef.addMembers(swarmId, {
             name: 'verifier',
             brief: 'Verify author patch and report to @coordinator',
             role: 'verifier',
           });
-          swarmRef.addMembers(swarmId, {
+          await swarmRef.addMembers(swarmId, {
             name: 'shard',
             brief: 'Process slice',
             role: 'worker',
@@ -628,7 +628,7 @@ async function testTeamModePeerCollaborationAndConcurrencyCaps(
   swarmRef = swarm;
 
   try {
-    const started = swarm.startSwarm({
+    const started = await swarm.startSwarm({
       mode: 'team',
       title: 'Multi-Agent Release',
       goal: 'Implement and verify feature across shards',
@@ -802,7 +802,7 @@ async function testProfilesCatalogAndModelSwitchRollback(
     assert.ok(profiles.every((p) => p.availableHeadroom >= 1));
 
     // 2. Anti-hallucination: unknown profile & raw model override rejected BEFORE worktree creation!
-    assert.throws(
+    await assert.rejects(
       () =>
         swarm.startSwarm({
           mode: 'direct-worker',
@@ -812,7 +812,7 @@ async function testProfilesCatalogAndModelSwitchRollback(
         }),
       /does not exist/iu,
     );
-    assert.throws(
+    await assert.rejects(
       () =>
         swarm.startSwarm({
           mode: 'direct-worker',
@@ -824,7 +824,7 @@ async function testProfilesCatalogAndModelSwitchRollback(
     );
 
     // 3. Model hot-switch readback mismatch rolls back atomically (runtime AND SQLite untouched)!
-    const team = swarm.startSwarm({
+    const team = await swarm.startSwarm({
       mode: 'team',
       title: 'Switch Test',
       goal: 'Test hot-switch',
@@ -832,7 +832,7 @@ async function testProfilesCatalogAndModelSwitchRollback(
     });
     await swarm.waitForIdle(3_000);
 
-    const added = swarm.addMembers(team.swarm.id, {
+    const added = await swarm.addMembers(team.swarm.id, {
       name: 'dev',
       brief: 'Initial brief',
       profileId: 'builtin:worker',
@@ -930,13 +930,13 @@ async function testU8HostToolContributorAndLiveInjection(
     assert.deepEqual(plainWorkerTools, []);
 
     // 3. Team Coordinator gets `[swarm]`; Team Leaf Worker gets ONLY `[swarm_board]` (anti-recursion!).
-    const team = swarm.startSwarm({
+    const team = await swarm.startSwarm({
       mode: 'team',
       title: 'U8 Scope Test',
       goal: 'Check role tool scoping',
     });
     await swarm.waitForIdle(3_000);
-    const added = swarm.addMembers(team.swarm.id, {
+    const added = await swarm.addMembers(team.swarm.id, {
       name: 'leaf',
       brief: 'Leaf task',
       role: 'worker',
@@ -1217,7 +1217,7 @@ async function testDecisionInboxIsolationAndWaitingSlotPolicy(
 
     server.engine.swarm.setBuiltinDriverOverride(driver);
 
-    const swarmA = server.engine.swarm.startSwarm({
+    const swarmA = await server.engine.swarm.startSwarm({
       mode: 'direct-worker',
       title: 'Approval Worker A',
       goal: 'Run bash requiring approval',
@@ -1295,7 +1295,7 @@ async function testDecisionInboxIsolationAndWaitingSlotPolicy(
     assert.equal(occWhileWaiting.waitingCount, 1);
     assert.equal(occWhileWaiting.globalActive, 0);
 
-    const swarmB = server.engine.swarm.startSwarm({
+    const swarmB = await server.engine.swarm.startSwarm({
       mode: 'direct-worker',
       title: 'Concurrent Worker B',
       goal: 'Run while A awaits approval',
@@ -1390,7 +1390,7 @@ async function testDecisionInboxIsolationAndWaitingSlotPolicy(
       autoStartMonitor: false,
     });
     try {
-      swarmReqAbort.startSwarm({
+      await swarmReqAbort.startSwarm({
         mode: 'direct-worker',
         goal: 'Per-request abort resumes lease',
         profileId: 'builtin:worker',
@@ -1441,7 +1441,7 @@ async function testDecisionInboxIsolationAndWaitingSlotPolicy(
       autoStartMonitor: false,
     });
     try {
-      const s = swarmTimeout.startSwarm({
+      const s = await swarmTimeout.startSwarm({
         mode: 'direct-worker',
         goal: 'Timeout test',
         profileId: 'builtin:worker',
@@ -1510,7 +1510,7 @@ async function testShutdownVsStopKillAndWorktreeRetention(
     autoStartMonitor: false,
   });
 
-  const startedA = swarmA.startSwarm({
+  const startedA = await swarmA.startSwarm({
     mode: 'team',
     title: 'Graceful Shutdown Test',
     goal: 'Stay active during shutdown',
@@ -1592,14 +1592,14 @@ async function testShutdownVsStopKillAndWorktreeRetention(
   });
 
   try {
-    const teamB = swarmB.startSwarm({
+    const teamB = await swarmB.startSwarm({
       mode: 'team',
       title: 'Kill Retention Test',
       goal: 'Verify kill retains dirty worktree and holds lease until exit',
     });
     await swarmB.waitForIdle(3_000);
 
-    const added = swarmB.addMembers(teamB.swarm.id, {
+    const added = await swarmB.addMembers(teamB.swarm.id, {
       name: 'dirty-dev',
       brief: 'Write uncommitted file',
       workspace: 'share',
@@ -1676,7 +1676,7 @@ async function testShutdownVsStopKillAndWorktreeRetention(
     );
 
     // Explicit cleanup with force removes it cleanly!
-    wsB.workspaceManager.cleanupWorktree({
+    await wsB.workspaceManager.cleanupWorktree({
       kind: 'share',
       path: dirtyDev.worktreePath,
       sourcePath: repoDir,
@@ -1724,7 +1724,7 @@ async function testShutdownVsStopKillAndWorktreeRetention(
       autoStartMonitor: false,
     });
     try {
-      const sC = swarmC.startSwarm({
+      const sC = await swarmC.startSwarm({
         mode: 'direct-worker',
         goal: 'Unconfirmed abort fail test',
         profileId: 'builtin:worker',
@@ -1788,22 +1788,22 @@ async function testDirectedPingPongAndStallMonitor(
   });
 
   try {
-    const team = swarm.startSwarm({
+    const team = await swarm.startSwarm({
       mode: 'team',
       title: 'Monitor Test',
       goal: 'Verify directed ping-pong and stall filtering',
     });
     await swarm.waitForIdle(3_000);
 
-    const aRes = swarm.addMembers(team.swarm.id, {
+    const aRes = await swarm.addMembers(team.swarm.id, {
       name: 'alice',
       brief: 'Peer A',
     });
-    const bRes = swarm.addMembers(team.swarm.id, {
+    const bRes = await swarm.addMembers(team.swarm.id, {
       name: 'bob',
       brief: 'Peer B',
     });
-    const cRes = swarm.addMembers(team.swarm.id, {
+    const cRes = await swarm.addMembers(team.swarm.id, {
       name: 'charlie',
       brief: 'Peer C',
     });
@@ -2127,7 +2127,7 @@ async function testReadOnlyUnavailableDriverAndExternalDriver(
   try {
     // 1. Pluggable external WorkerDriver with access='read':
     //    forces sandboxMode='read-only', approvalPolicy='read-only', and auto-denies write permission!
-    const roSwarm = swarm.startSwarm({
+    const roSwarm = await swarm.startSwarm({
       mode: 'direct-worker',
       title: 'Read-Only External Audit',
       goal: 'Audit repository read-only',
@@ -2147,7 +2147,7 @@ async function testReadOnlyUnavailableDriverAndExternalDriver(
     assert.equal(roDecs[0]?.resolutionReason, 'readonly_access_violation');
 
     // 2. Pluggable external WorkerDriver read-write in isolated worktree -> completes & reflows!
-    const extRw = swarm.startSwarm({
+    const extRw = await swarm.startSwarm({
       mode: 'direct-worker',
       title: 'External ACP Feature',
       goal: 'Generate external-output.txt',
@@ -2161,7 +2161,7 @@ async function testReadOnlyUnavailableDriverAndExternalDriver(
     assert.ok(externalDriverCalls.includes('acp:gemini:read-write'));
 
     // 3. Fail-closed unavailable runtime/driver (E2): zero fake offline execution!
-    const failClosed = swarm.startSwarm({
+    const failClosed = await swarm.startSwarm({
       mode: 'direct-worker',
       title: 'Unavailable Codex',
       goal: 'Should fail closed cleanly',
@@ -2183,7 +2183,7 @@ async function testReadOnlyUnavailableDriverAndExternalDriver(
     );
 
     // Also test builtin driver fail-closed when live runtime is unavailable (no override)!
-    const builtinFailSwarm = swarm.startSwarm({
+    const builtinFailSwarm = await swarm.startSwarm({
       mode: 'direct-worker',
       title: 'Builtin No Runtime',
       goal: 'Must fail closed without live runtime',
@@ -2522,14 +2522,14 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
 
     let zombieWorktreePath = '';
     try {
-      const team = swarm1.startSwarm({
+      const team = await swarm1.startSwarm({
         mode: 'team',
         title: 'Zombie Cancel Guard',
         goal: 'Test unconfirmed cancel guards',
       });
       await swarm1.waitForIdle(3_000);
 
-      const added = swarm1.addMembers(team.swarm.id, {
+      const added = await swarm1.addMembers(team.swarm.id, {
         name: 'zombie',
         brief: 'Hang forever',
         workspace: 'share',
@@ -2574,7 +2574,7 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
       await swarm1.shutdown().catch(() => undefined);
       if (zombieWorktreePath && existsSync(zombieWorktreePath)) {
         try {
-          ws1.workspaceManager.cleanupWorktree({
+          await ws1.workspaceManager.cleanupWorktree({
             kind: 'share',
             path: zombieWorktreePath,
             sourcePath: repoDir,
@@ -2602,7 +2602,7 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
     });
     try {
       // Protected ~/.minimax directory MUST be rejected with 400 INVALID_WORKSPACE_PATH!
-      assert.throws(
+      await assert.rejects(
         () =>
           swarm2.startSwarm({
             mode: 'direct-worker',
@@ -2612,7 +2612,7 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
         /INVALID_WORKSPACE_PATH|protected/iu,
       );
       // Non-existent path rejected!
-      assert.throws(
+      await assert.rejects(
         () =>
           swarm2.startSwarm({
             mode: 'direct-worker',
@@ -2622,7 +2622,7 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
         /INVALID_WORKSPACE_PATH|does not exist/iu,
       );
       // File path (not directory) rejected!
-      assert.throws(
+      await assert.rejects(
         () =>
           swarm2.startSwarm({
             mode: 'direct-worker',
@@ -2632,7 +2632,7 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
         /INVALID_WORKSPACE_PATH|must be an existing directory/iu,
       );
       // Null byte rejected!
-      assert.throws(
+      await assert.rejects(
         () =>
           swarm2.startSwarm({
             mode: 'direct-worker',
@@ -2701,14 +2701,14 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
       },
     });
     try {
-      const team3 = swarm3.startSwarm({
+      const team3 = await swarm3.startSwarm({
         mode: 'team',
         title: 'Finish Cancel Test',
         goal: 'Ensure finish cancels active workers before reflow',
       });
       await swarm3.waitForIdle(3_000);
 
-      const added = swarm3.addMembers(team3.swarm.id, {
+      const added = await swarm3.addMembers(team3.swarm.id, {
         name: 'long-worker',
         brief: 'Run long task',
         workspace: 'share',
@@ -2868,7 +2868,7 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
       autoStartMonitor: false,
     });
     try {
-      const team4 = swarm4.startSwarm({
+      const team4 = await swarm4.startSwarm({
         mode: 'team',
         title: 'Switch Race & Ext Reset',
         goal: 'Test switch lock and acp:agy -> acp:gemini session reset',
@@ -2876,7 +2876,7 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
       await swarm4.waitForIdle(3_000);
 
       // Part 4a: acp:agy -> acp:gemini (both external-acp) MUST reset runtimeSessionId!
-      const extAdded = swarm4.addMembers(team4.swarm.id, {
+      const extAdded = await swarm4.addMembers(team4.swarm.id, {
         name: 'ext-dev',
         brief: 'Run on agy',
         profileId: 'ext-claude-acp',
@@ -2902,7 +2902,7 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
       );
 
       // Part 4b: Concurrent switchMemberModel while slow selectModel is in flight rejects 409 MEMBER_BUSY!
-      const biAdded = swarm4.addMembers(team4.swarm.id, {
+      const biAdded = await swarm4.addMembers(team4.swarm.id, {
         name: 'bi-dev',
         brief: 'Run builtin',
         profileId: 'builtin:worker',
@@ -2997,7 +2997,7 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
       autoStartMonitor: false,
     });
     try {
-      const sA = swarm5.startSwarm({
+      const sA = await swarm5.startSwarm({
         mode: 'direct-worker',
         goal: 'Dual concurrent approvals',
         workerName: 'dual-a',
@@ -3011,7 +3011,7 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
       assert.equal(bothPending, true);
 
       // Occupy the single global slot with Worker B (isolated worktree so it does not contend on workspace lock) so both resumes MUST queue!
-      swarm5.startSwarm({
+      await swarm5.startSwarm({
         mode: 'direct-worker',
         goal: 'Hold slot',
         workerName: 'holder-b',
@@ -3135,7 +3135,7 @@ async function testMargoP2P3PolishRegressions(rootDir: string): Promise<void> {
 
     try {
       // 4. Reject os.homedir() and filesystem root in workspacePath (4f6cb72b6d79)
-      assert.throws(
+      await assert.rejects(
         () =>
           swarmA.startSwarm({
             mode: 'direct-worker',
@@ -3145,7 +3145,7 @@ async function testMargoP2P3PolishRegressions(rootDir: string): Promise<void> {
           }),
         { code: 'INVALID_WORKSPACE_PATH', status: 400 },
       );
-      assert.throws(
+      await assert.rejects(
         () =>
           swarmA.startSwarm({
             mode: 'direct-worker',
@@ -3157,12 +3157,12 @@ async function testMargoP2P3PolishRegressions(rootDir: string): Promise<void> {
       );
 
       // Start two team swarms so we can test cross-swarm parentMemberId & caller identity isolation.
-      const team1 = swarmA.startSwarm({
+      const team1 = await swarmA.startSwarm({
         mode: 'team',
         goal: 'Team 1 polish checks',
         profileId: 'builtin:worker',
       });
-      const team2 = swarmA.startSwarm({
+      const team2 = await swarmA.startSwarm({
         mode: 'team',
         goal: 'Team 2 foreign swarm',
         profileId: 'builtin:worker',
@@ -3183,7 +3183,7 @@ async function testMargoP2P3PolishRegressions(rootDir: string): Promise<void> {
       assert.ok(coord1SessionId);
 
       // 9. n === 1 generates `<name>-1` with groupId `<name>` (06cb1ba3011e)
-      const n1Added = swarmA.addMembers(team1.swarm.id, {
+      const n1Added = await swarmA.addMembers(team1.swarm.id, {
         name: 'shard',
         brief: 'Single shard check',
         profileId: 'builtin:worker',
@@ -3196,7 +3196,7 @@ async function testMargoP2P3PolishRegressions(rootDir: string): Promise<void> {
       assert.ok(shard1Id);
 
       // 9. Foreign parentMemberId rejects 400 INVALID_PARENT_MEMBER (b33f7ad2ecbc)
-      assert.throws(
+      await assert.rejects(
         () =>
           swarmA.addMembers(team1.swarm.id, {
             name: 'badparent',
@@ -3232,7 +3232,7 @@ async function testMargoP2P3PolishRegressions(rootDir: string): Promise<void> {
         throw new Error('Injected mid-batch SQLite failure');
       }) as typeof swarmA.store.createMembersWithBriefsAtomic;
       try {
-        assert.throws(
+        await assert.rejects(
           () =>
             swarmA.addMembers(team1.swarm.id, {
               name: 'rollbackwt',
@@ -3486,7 +3486,7 @@ async function testMargoP2P3PolishRegressions(rootDir: string): Promise<void> {
       autoStartMonitor: false,
     });
     try {
-      const s = swarm5.startSwarm({
+      const s = await swarm5.startSwarm({
         mode: 'direct-worker',
         goal: 'Two pending decisions',
         workerName: 'rem-worker',
@@ -3548,17 +3548,17 @@ async function testMargoP2P3PolishRegressions(rootDir: string): Promise<void> {
       },
     });
     try {
-      const team = swarm6.startSwarm({
+      const team = await swarm6.startSwarm({
         mode: 'team',
         goal: 'Ping pong cooldown test',
         profileId: 'builtin:worker',
       });
-      const addedA = swarm6.addMembers(team.swarm.id, {
+      const addedA = await swarm6.addMembers(team.swarm.id, {
         name: 'alice',
         brief: 'Alice',
         profileId: 'builtin:worker',
       });
-      const addedB = swarm6.addMembers(team.swarm.id, {
+      const addedB = await swarm6.addMembers(team.swarm.id, {
         name: 'bob',
         brief: 'Bob',
         profileId: 'builtin:worker',
@@ -3650,7 +3650,7 @@ async function testMargoP2P3PolishRegressions(rootDir: string): Promise<void> {
       autoStartMonitor: false,
     });
     try {
-      const team = swarm7.startSwarm({
+      const team = await swarm7.startSwarm({
         mode: 'team',
         goal: 'Test multi-message initial brief batch',
         profileId: 'builtin:worker',
@@ -3658,7 +3658,7 @@ async function testMargoP2P3PolishRegressions(rootDir: string): Promise<void> {
       await blockerStartedPromise;
 
       // Add helper while single global slot is held by coordinator -> helper stays queued!
-      swarm7.addMembers(team.swarm.id, {
+      await swarm7.addMembers(team.swarm.id, {
         name: 'helper',
         brief: 'Implement the parser carefully',
         profileId: 'builtin:worker',
@@ -3739,7 +3739,7 @@ async function testWpBSchedulerAndLeaseRegressions(
       autoStartMonitor: false,
     });
     try {
-      const sA = swarm1.startSwarm({
+      const sA = await swarm1.startSwarm({
         mode: 'direct-worker',
         title: 'Writer A',
         goal: 'Edit non-isolated repo',
@@ -3755,7 +3755,7 @@ async function testWpBSchedulerAndLeaseRegressions(
       assert.equal(decUp, true);
 
       // Start writer B on the SAME non-isolated repoDir -> MUST stay queued!
-      const sB = swarm1.startSwarm({
+      const sB = await swarm1.startSwarm({
         mode: 'direct-worker',
         title: 'Writer B',
         goal: 'Also edit same non-isolated repo',
@@ -3830,7 +3830,7 @@ async function testWpBSchedulerAndLeaseRegressions(
         return origUpdateMember(memberId, patch);
       }) as typeof swarm2.store.updateMember;
 
-      const s = swarm2.startSwarm({
+      const s = await swarm2.startSwarm({
         mode: 'direct-worker',
         title: 'Setup Throw Lease Leak Test',
         goal: 'Fail before startTurn once',
@@ -3912,7 +3912,7 @@ async function testWpBSchedulerAndLeaseRegressions(
       autoStartMonitor: false,
     });
     try {
-      const s = swarm3.startSwarm({
+      const s = await swarm3.startSwarm({
         mode: 'direct-worker',
         title: 'Rate Limit Normalization',
         goal: 'Emit 429 with untrusted hint',
@@ -4005,13 +4005,13 @@ async function testWpBSchedulerAndLeaseRegressions(
       autoStartMonitor: false,
     });
     try {
-      const team = swarm4.startSwarm({
+      const team = await swarm4.startSwarm({
         mode: 'team',
         title: 'Unconfirmed Cancel BlockedBy',
         goal: 'Expose blockedBy when unconfirmed cancel blocks scheduleMember',
       });
       await swarm4.waitForIdle(3_000);
-      const added = swarm4.addMembers(team.swarm.id, {
+      const added = await swarm4.addMembers(team.swarm.id, {
         name: 'stuck-dev',
         brief: 'Hang on cancel',
         profileId: 'builtin:worker',
@@ -4105,13 +4105,13 @@ async function testWpBSchedulerAndLeaseRegressions(
       },
     });
     try {
-      const team = swarm5a.startSwarm({
+      const team = await swarm5a.startSwarm({
         mode: 'team',
         title: 'Reaper Dead PID',
         goal: 'Reclaim dead PID unconfirmed cancel',
       });
       await swarm5a.waitForIdle(3_000);
-      const added = swarm5a.addMembers(team.swarm.id, {
+      const added = await swarm5a.addMembers(team.swarm.id, {
         name: 'dead-pid-dev',
         brief: 'Hang with PID',
         profileId: 'builtin:worker',
@@ -4194,13 +4194,13 @@ async function testWpBSchedulerAndLeaseRegressions(
       },
     });
     try {
-      const team = swarm5b.startSwarm({
+      const team = await swarm5b.startSwarm({
         mode: 'team',
         title: 'Reaper Max Age',
         goal: 'Force terminateTree after max age',
       });
       await swarm5b.waitForIdle(3_000);
-      const added = swarm5b.addMembers(team.swarm.id, {
+      const added = await swarm5b.addMembers(team.swarm.id, {
         name: 'timeout-dev',
         brief: 'Hang past max age',
         profileId: 'builtin:worker',
@@ -4284,13 +4284,13 @@ async function testWpBSchedulerAndLeaseRegressions(
       },
     });
     try {
-      const team = swarm5c.startSwarm({
+      const team = await swarm5c.startSwarm({
         mode: 'team',
         title: 'Delete Swarm Unconfirmed Cleanup',
         goal: 'Clean unconfirmedRuns on deleteSwarm',
       });
       await swarm5c.waitForIdle(3_000);
-      const added = swarm5c.addMembers(team.swarm.id, {
+      const added = await swarm5c.addMembers(team.swarm.id, {
         name: 'orphan-dev',
         brief: 'Hang during deleteSwarm',
         profileId: 'builtin:worker',
@@ -4368,7 +4368,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       },
     });
     try {
-      const started = swarm.startSwarm({
+      const started = await swarm.startSwarm({
         mode: 'team',
         title: 'WP-C1 Single Finish Path',
         goal: 'Ensure [done] text does not terminate swarm',
@@ -4428,7 +4428,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
             .getSwarmSnapshot(swarmId)
             .members.some((m) => m.name === 'leaf')
         ) {
-          swarmRef.addMembers(swarmId, {
+          await swarmRef.addMembers(swarmId, {
             name: 'leaf',
             brief: 'Do work and reply',
             workspace: 'inherit',
@@ -4464,7 +4464,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
     });
     swarmRef = swarm;
     try {
-      const started = swarm.startSwarm({
+      const started = await swarm.startSwarm({
         mode: 'team',
         title: 'WP-C2 Limits & WP-C5 Injection Guard',
         goal: 'Stop at maxTurns and truncate/wrap member posts',
@@ -4530,7 +4530,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       );
 
       // WP-C2: maxMembers rejection returns 400
-      const capSwarm = swarm.startSwarm({
+      const capSwarm = await swarm.startSwarm({
         mode: 'team',
         title: 'Max Members Cap',
         goal: 'Test maxMembers',
@@ -4538,7 +4538,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       });
       await swarm.waitForIdle(3_000);
       // coordinator (1) + leaf (2) -> already at 2, adding one more must throw HTTP 400!
-      assert.throws(
+      await assert.rejects(
         () =>
           swarm.addMembers(capSwarm.swarm.id, {
             name: 'extra',
@@ -4586,7 +4586,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       autoStartMonitor: false,
     });
     try {
-      const inherited = swarm.startSwarm({
+      const inherited = await swarm.startSwarm({
         mode: 'team',
         title: 'Inherited Global Limits',
         goal: 'Inherit swarmLimits from worker settings',
@@ -4630,7 +4630,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       },
     });
     try {
-      const started = swarm.startSwarm({
+      const started = await swarm.startSwarm({
         mode: 'team',
         title: 'Stall Limit Test',
         goal: 'Stop after exceeding maxStallNudges',
@@ -4715,7 +4715,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       autoStartMonitor: false,
     });
     try {
-      assert.throws(
+      await assert.rejects(
         () =>
           swarm.startSwarm({
             mode: 'team',
@@ -4734,7 +4734,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
         'WP-C3: startSwarm with external coordinator must reject 400 COORDINATOR_REQUIRES_BUILTIN',
       );
 
-      const started = swarm.startSwarm({
+      const started = await swarm.startSwarm({
         mode: 'team',
         title: 'Switch Coord Reject',
         goal: 'Start builtin then reject switch to external',
@@ -4787,7 +4787,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
     });
     let crashSwarmId = '';
     try {
-      const started = swarm1.startSwarm({
+      const started = await swarm1.startSwarm({
         mode: 'direct-worker',
         title: 'At-Least-Once Reflow Crash',
         goal: 'Reflow must survive crash injection',
@@ -4871,7 +4871,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       },
     });
     try {
-      const stopTarget = swarmSF.startSwarm({
+      const stopTarget = await swarmSF.startSwarm({
         mode: 'team',
         title: 'Manual Stop Reflow',
         goal: 'Stay active until manual stop',
@@ -4886,7 +4886,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
         'WP-C4: manually stopped swarm must trigger completion reflow',
       );
 
-      const failTarget = swarmSF.startSwarm({
+      const failTarget = await swarmSF.startSwarm({
         mode: 'team',
         title: 'Team Failed Reflow',
         goal: 'FAIL_TEAM_COORDINATOR',
@@ -4932,7 +4932,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       );
       rawDb.close();
 
-      assert.throws(
+      await assert.rejects(
         () =>
           swarm.startSwarm({
             mode: 'team',
@@ -4947,7 +4947,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
         'WP-C6: failed team startSwarm must leave ZERO orphan swarm rows in SQLite',
       );
 
-      assert.throws(
+      await assert.rejects(
         () =>
           swarm.startSwarm({
             mode: 'direct-worker',
@@ -5003,21 +5003,21 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       autoStartMonitor: false,
     });
     try {
-      const started = swarm.startSwarm({
+      const started = await swarm.startSwarm({
         mode: 'team',
         title: 'WP-C7 Leaf Reporting',
         goal: 'Test leaf @coordinator and failure reporting',
       });
       await swarm.waitForIdle(3_000);
 
-      swarm.addMembers(started.swarm.id, {
+      await swarm.addMembers(started.swarm.id, {
         name: 'other-peer',
         brief: 'Peer',
         workspace: 'inherit',
       });
       await swarm.waitForIdle(3_000);
 
-      swarm.addMembers(started.swarm.id, {
+      await swarm.addMembers(started.swarm.id, {
         name: 'leaf-mention',
         brief: 'Mention only other-peer',
         workspace: 'inherit',
@@ -5035,7 +5035,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       );
 
       const coordCountBeforeFail = coordPrompts.length;
-      swarm.addMembers(started.swarm.id, {
+      await swarm.addMembers(started.swarm.id, {
         name: 'leaf-fail',
         brief: 'Will fail',
         workspace: 'inherit',
@@ -5172,27 +5172,33 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       },
     });
     try {
-      const team = swarm.startSwarm({
+      const team = await swarm.startSwarm({
         mode: 'team',
         title: 'WP-C9 Cycle & Turn-Count Monitor',
         goal: 'Test turn-count ping-pong and 3-node cycle',
       });
       await swarm.waitForIdle(3_000);
-      const a = swarm.addMembers(team.swarm.id, {
-        name: 'node-a',
-        brief: 'A',
-        workspace: 'inherit',
-      }).members[0];
-      const b = swarm.addMembers(team.swarm.id, {
-        name: 'node-b',
-        brief: 'B',
-        workspace: 'inherit',
-      }).members[0];
-      const c = swarm.addMembers(team.swarm.id, {
-        name: 'node-c',
-        brief: 'C',
-        workspace: 'inherit',
-      }).members[0];
+      const a = (
+        await swarm.addMembers(team.swarm.id, {
+          name: 'node-a',
+          brief: 'A',
+          workspace: 'inherit',
+        })
+      ).members[0];
+      const b = (
+        await swarm.addMembers(team.swarm.id, {
+          name: 'node-b',
+          brief: 'B',
+          workspace: 'inherit',
+        })
+      ).members[0];
+      const c = (
+        await swarm.addMembers(team.swarm.id, {
+          name: 'node-c',
+          brief: 'C',
+          workspace: 'inherit',
+        })
+      ).members[0];
       assert.ok(a && b && c);
       await swarm.waitForIdle(3_000);
 
@@ -5247,16 +5253,20 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       );
 
       // 1b. 2-node pair ping-pong across 30 minutes (no 60s window limitation!)
-      const d = swarm.addMembers(team.swarm.id, {
-        name: 'node-d',
-        brief: 'D',
-        workspace: 'inherit',
-      }).members[0];
-      const e = swarm.addMembers(team.swarm.id, {
-        name: 'node-e',
-        brief: 'E',
-        workspace: 'inherit',
-      }).members[0];
+      const d = (
+        await swarm.addMembers(team.swarm.id, {
+          name: 'node-d',
+          brief: 'D',
+          workspace: 'inherit',
+        })
+      ).members[0];
+      const e = (
+        await swarm.addMembers(team.swarm.id, {
+          name: 'node-e',
+          brief: 'E',
+          workspace: 'inherit',
+        })
+      ).members[0];
       assert.ok(d && e);
       await swarm.waitForIdle(3_000);
       let pairDetected = false;
@@ -5335,14 +5345,14 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
     let swarmId = '';
     let stubbornId = '';
     try {
-      const team = swarm1.startSwarm({
+      const team = await swarm1.startSwarm({
         mode: 'team',
         title: 'WP-C12 Unconfirmed Shutdown',
         goal: 'Do not revert unconfirmed cancel deliveries to pending',
       });
       swarmId = team.swarm.id;
       await swarm1.waitForIdle(3_000);
-      const added = swarm1.addMembers(swarmId, {
+      const added = await swarm1.addMembers(swarmId, {
         name: 'stubborn',
         brief: 'Never confirms cancel',
         workspace: 'inherit',
@@ -5405,7 +5415,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
     });
     let resumeSwarmId = '';
     try {
-      const t = swarmA.startSwarm({
+      const t = await swarmA.startSwarm({
         mode: 'team',
         title: 'WP-C12 Resume Warning',
         goal: 'Test resume warning on first turn after restart',
@@ -5475,14 +5485,14 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       autoStartMonitor: false,
     });
     try {
-      const gitSwarm = swarm.startSwarm({
+      const gitSwarm = await swarm.startSwarm({
         mode: 'team',
         title: 'WP-C13 Default Worktree',
         goal: 'Verify default workspace for team write members',
       });
       await swarm.waitForIdle(3_000);
 
-      const writeAdded = swarm.addMembers(gitSwarm.swarm.id, {
+      const writeAdded = await swarm.addMembers(gitSwarm.swarm.id, {
         name: 'writer-default',
         brief: 'Write without explicit workspace',
       });
@@ -5493,7 +5503,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       );
       assert.ok(writeAdded.members[0]?.worktreePath);
 
-      const roAdded = swarm.addMembers(gitSwarm.swarm.id, {
+      const roAdded = await swarm.addMembers(gitSwarm.swarm.id, {
         name: 'reader-default',
         brief: 'Read-only without explicit workspace',
         role: 'readonly',
@@ -5504,14 +5514,14 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
         'WP-C13: read-only team member with omitted workspace must remain "inherit"',
       );
 
-      const nonGitSwarm = swarm.startSwarm({
+      const nonGitSwarm = await swarm.startSwarm({
         mode: 'team',
         title: 'WP-C13 Non-Git Fallback',
         goal: 'Fallback cleanly in non-Git workspace',
         workspacePath: nonGitDir,
       });
       await swarm.waitForIdle(3_000);
-      const nonGitAdded = swarm.addMembers(nonGitSwarm.swarm.id, {
+      const nonGitAdded = await swarm.addMembers(nonGitSwarm.swarm.id, {
         name: 'non-git-writer',
         brief: 'Write in non-Git dir',
       });
@@ -5789,13 +5799,13 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       autoStartMonitor: false,
     });
     try {
-      const zSwarm = swarmZero.startSwarm({
+      const zSwarm = await swarmZero.startSwarm({
         mode: 'team',
         title: 'Zero Commit Repo',
         goal: 'Test default workspace on uncommitted git init repo',
       });
       await swarmZero.waitForIdle(3_000);
-      const zAdded = swarmZero.addMembers(zSwarm.swarm.id, {
+      const zAdded = await swarmZero.addMembers(zSwarm.swarm.id, {
         name: 'writer-zero',
         brief: 'Should fall back to inherit cleanly',
       });
@@ -5911,7 +5921,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       autoStartMonitor: false,
     });
     try {
-      const oSwarm = swarmOrphan.startSwarm({
+      const oSwarm = await swarmOrphan.startSwarm({
         mode: 'team',
         title: 'Orphan Cleanup Guard & Coord Read',
         goal: 'Verify orphaned run blocks retained worktree cleanup',
@@ -5919,7 +5929,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       await swarmOrphan.waitForIdle(3_000);
 
       // Add a leaf whose message will be read by coordinator via swarm(action="read")
-      swarmOrphan.addMembers(oSwarm.swarm.id, {
+      await swarmOrphan.addMembers(oSwarm.swarm.id, {
         name: 'reader-leaf',
         brief: 'Post untrusted message',
         workspace: 'inherit',
@@ -5945,7 +5955,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       );
 
       // Add stubborn writer in isolated worktree -> stop (unconfirmed) -> deleteSwarm -> moves to orphanedRuns
-      const oAdded = swarmOrphan.addMembers(oSwarm.swarm.id, {
+      const oAdded = await swarmOrphan.addMembers(oSwarm.swarm.id, {
         name: 'orphan-writer',
         brief: 'Stay alive after deleteSwarm',
         workspace: 'share',
@@ -5956,7 +5966,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
       await swarmOrphan.stopMember(oSwarm.swarm.id, oMember.id);
       await swarmOrphan.deleteSwarm(oSwarm.swarm.id, { force: true });
 
-      const retainedList = swarmOrphan.listRetainedWorktrees();
+      const retainedList = await swarmOrphan.listRetainedWorktrees();
       const orphanRec = retainedList.find(
         (r) => r.worktreePath === oMember.worktreePath,
       );
@@ -5966,7 +5976,7 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
         true,
         'Orphaned unconfirmed run must still report hasActiveOwner=true',
       );
-      assert.throws(
+      await assert.rejects(
         () =>
           swarmOrphan.cleanupRetainedWorktree(orphanRec.id, { force: true }),
         (err: unknown) =>

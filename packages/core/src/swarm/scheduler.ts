@@ -1,5 +1,6 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
 import type {
   ExternalWorkerTargetSpec,
   SwarmMemberRecord,
@@ -48,7 +49,7 @@ export interface SwarmSchedulerHooks {
     readonly swarmId: string;
     readonly member: SwarmMemberInternalRecord;
     readonly result: WorkerRunResult;
-  }) => void;
+  }) => void | Promise<void>;
   readonly onTeamTurnCompleted?: (input: {
     readonly swarmId: string;
     readonly member: SwarmMemberInternalRecord;
@@ -159,35 +160,48 @@ function buildCleanGitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
+const execFileAsync = promisify(execFile);
+const DIFF_STAT_MAX_BUFFER = 2 * 1024 * 1024;
+
 /**
  * Collects a short, sanitized `git diff --stat` + untracked file count summary for an isolated
  * worktree so external/leaf workers automatically attach diff evidence when posting to the board.
  */
-export function collectWorktreeDiffStatSafe(
+export async function collectWorktreeDiffStatSafe(
   worktreePath: string | undefined,
-): string | undefined {
+): Promise<string | undefined> {
   if (!worktreePath) return undefined;
   try {
     const env = buildCleanGitEnv();
-    const diffStat = execFileSync('git', ['diff', '--stat', 'HEAD'], {
-      cwd: worktreePath,
-      env,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    }).trim();
-    const status = execFileSync('git', ['status', '--porcelain'], {
-      cwd: worktreePath,
-      env,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    }).trim();
-    if (!diffStat && !status) return undefined;
+    const { stdout: diffStatRaw } = await execFileAsync(
+      'git',
+      ['diff', '--stat', 'HEAD'],
+      {
+        cwd: worktreePath,
+        env,
+        encoding: 'utf8',
+        windowsHide: true,
+        maxBuffer: DIFF_STAT_MAX_BUFFER,
+      },
+    );
+    const diffStat = diffStatRaw.trim();
     if (diffStat) {
       const lastLine = diffStat.split(/\r?\n/u).pop()?.trim();
       if (lastLine) return lastLine.slice(0, 240);
     }
+    const { stdout: statusRaw } = await execFileAsync(
+      'git',
+      ['status', '--porcelain'],
+      {
+        cwd: worktreePath,
+        env,
+        encoding: 'utf8',
+        windowsHide: true,
+        maxBuffer: DIFF_STAT_MAX_BUFFER,
+      },
+    );
+    const status = statusRaw.trim();
+    if (!status) return undefined;
     const changedLines = status
       .split(/\r?\n/u)
       .map((line) => line.trim())
@@ -1022,7 +1036,12 @@ export class SwarmScheduler {
         member.target.kind === 'external'
           ? `No external WorkerDriver is registered for backend "${member.target.backendId}" (fail-closed).`
           : 'Builtin WorkerDriver is unavailable (fail-closed).';
-      this.failMemberRunBeforeStart(initialSwarm, member, entry, errorMessage);
+      await this.failMemberRunBeforeStart(
+        initialSwarm,
+        member,
+        entry,
+        errorMessage,
+      );
       return;
     }
 
@@ -1088,7 +1107,7 @@ export class SwarmScheduler {
         return;
       }
       const msg = error instanceof Error ? error.message : String(error);
-      this.failMemberRunBeforeStart(initialSwarm, member, entry, msg);
+      await this.failMemberRunBeforeStart(initialSwarm, member, entry, msg);
       return;
     }
 
@@ -1380,7 +1399,7 @@ export class SwarmScheduler {
         return;
       }
       const message = error instanceof Error ? error.message : String(error);
-      this.handleFailedTurnOutcome(latestSwarm, member, {
+      await this.handleFailedTurnOutcome(latestSwarm, member, {
         runId: entry.runId,
         status: 'failed',
         error: message,
@@ -1531,7 +1550,7 @@ export class SwarmScheduler {
 
       if (postSwarm.mode === 'direct-worker') {
         try {
-          this.hooks.onDirectWorkerFinished?.({
+          await this.hooks.onDirectWorkerFinished?.({
             swarmId: postSwarm.id,
             member: finalMember,
             result,
@@ -1542,7 +1561,7 @@ export class SwarmScheduler {
       } else {
         const diffStat =
           finalMember.workspaceKind === 'share'
-            ? collectWorktreeDiffStatSafe(finalMember.worktreePath)
+            ? await collectWorktreeDiffStatSafe(finalMember.worktreePath)
             : undefined;
         try {
           this.hooks.onTeamTurnCompleted?.({
@@ -1601,7 +1620,7 @@ export class SwarmScheduler {
       this.store.cancelDeliveriesForMember(postMember.id);
       if (postSwarm.mode === 'direct-worker') {
         try {
-          this.hooks.onDirectWorkerFinished?.({
+          await this.hooks.onDirectWorkerFinished?.({
             swarmId: postSwarm.id,
             member: finalMember,
             result: {
@@ -1628,15 +1647,15 @@ export class SwarmScheduler {
     }
 
     // status === 'failed'
-    this.handleFailedTurnOutcome(postSwarm, postMember, result);
+    await this.handleFailedTurnOutcome(postSwarm, postMember, result);
   }
 
-  private failMemberRunBeforeStart(
+  private async failMemberRunBeforeStart(
     swarm: SwarmRecord,
     member: SwarmMemberInternalRecord,
     entry: ActiveMemberRun,
     errorMessage: string,
-  ): void {
+  ): Promise<void> {
     if (this.store.isClosed()) return;
     this.store.cancelDeliveriesForMember(member.id);
     const updated = this.store.updateMember(member.id, {
@@ -1651,7 +1670,7 @@ export class SwarmScheduler {
     if (updated) this.emitMemberUpdated(updated);
     if (swarm.mode === 'direct-worker') {
       try {
-        this.hooks.onDirectWorkerFinished?.({
+        await this.hooks.onDirectWorkerFinished?.({
           swarmId: swarm.id,
           member: finalMember,
           result: {
@@ -1676,11 +1695,11 @@ export class SwarmScheduler {
     }
   }
 
-  private handleFailedTurnOutcome(
+  private async handleFailedTurnOutcome(
     swarm: SwarmRecord,
     member: SwarmMemberInternalRecord,
     result: WorkerRunResult,
-  ): void {
+  ): Promise<void> {
     if (this.store.isClosed()) return;
     const errorMessage = result.error?.trim() || 'Worker turn failed.';
     this.store.cancelDeliveriesForMember(member.id);
@@ -1697,7 +1716,7 @@ export class SwarmScheduler {
     if (updated) this.emitMemberUpdated(updated);
     if (swarm.mode === 'direct-worker') {
       try {
-        this.hooks.onDirectWorkerFinished?.({
+        await this.hooks.onDirectWorkerFinished?.({
           swarmId: swarm.id,
           member: finalMember,
           result: { ...result, status: 'failed', error: errorMessage },

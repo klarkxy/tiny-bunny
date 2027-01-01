@@ -134,7 +134,7 @@ export async function handleWorkersHttpRoute(
   }
 
   if (pathname === '/v1/workers/retained-worktrees' && method === 'GET') {
-    const worktrees = ctx.swarm ? ctx.swarm.listRetainedWorktrees() : [];
+    const worktrees = ctx.swarm ? await ctx.swarm.listRetainedWorktrees() : [];
     sendJson(res, 200, { worktrees });
     return true;
   }
@@ -180,7 +180,7 @@ export async function handleWorkersHttpRoute(
       }
       options = raw.force !== undefined ? { force: raw.force } : {};
     }
-    const result = ctx.swarm.cleanupRetainedWorktree(worktreeId, options);
+    const result = await ctx.swarm.cleanupRetainedWorktree(worktreeId, options);
     sendJson(res, 200, result);
     return true;
   }

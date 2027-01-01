@@ -13,6 +13,7 @@ import {
 } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import type {
   CoreWorkerAdaptersResponse,
   CoreWorkerProfilesResponse,
@@ -50,6 +51,7 @@ import {
   type ExternalAgentAdapter,
   ExternalAgentWorkerDriver,
   findEnclosingGitRepoRoot,
+  inspectGitWorkspace,
   parseLinuxProcStatStartTicks,
   resolveSafeWorktreeBaseRoot,
   resolveWindowsSafeCommand,
@@ -1102,7 +1104,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
   runGitChecked(repoDir, ['commit', '-m', 'init']);
 
   // Non-Git directory rejected.
-  assert.throws(
+  await assert.rejects(
     () =>
       manager.createWorktree({
         ownerId: 'run-1',
@@ -1114,7 +1116,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
   );
 
   // Path traversal tokens rejected.
-  assert.throws(
+  await assert.rejects(
     () =>
       manager.createWorktree({
         ownerId: '../escape',
@@ -1125,7 +1127,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
       err instanceof HttpError && err.code === 'PATH_TRAVERSAL_REJECTED',
   );
 
-  const created = manager.createWorktree({
+  const created = await manager.createWorktree({
     ownerId: 'run-42',
     label: 'coder',
     sourcePath: repoDir,
@@ -1138,7 +1140,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
   );
 
   // Active owner cannot be cleaned up.
-  assert.throws(
+  await assert.rejects(
     () =>
       manager.cleanupWorktree({
         kind: 'share',
@@ -1154,7 +1156,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
   );
 
   // Path traversal cleanup outside worktreeBaseRoot rejected!
-  assert.throws(
+  await assert.rejects(
     () =>
       manager.cleanupWorktree({
         kind: 'share',
@@ -1175,7 +1177,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
 
   // Dirty file blocks non-force cleanup.
   writeFileSync(path.join(retained.path, 'wip.txt'), 'uncommitted\n', 'utf8');
-  const dirtyStatus = manager.inspectSafety({
+  const dirtyStatus = await manager.inspectSafety({
     kind: 'share',
     path: retained.path,
     baseRevision: retained.baseRevision,
@@ -1183,7 +1185,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
     hasActiveOwner: false,
   });
   assert.equal(dirtyStatus.dirty, true);
-  assert.throws(
+  await assert.rejects(
     () =>
       manager.cleanupWorktree({
         kind: 'share',
@@ -1201,7 +1203,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
   // Unmerged commit ALSO blocks non-force cleanup.
   runGitChecked(retained.path, ['add', 'wip.txt']);
   runGitChecked(retained.path, ['commit', '-m', 'worker wip']);
-  const unmergedStatus = manager.inspectSafety({
+  const unmergedStatus = await manager.inspectSafety({
     kind: 'share',
     path: retained.path,
     baseRevision: retained.baseRevision,
@@ -1210,7 +1212,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
   });
   assert.equal(unmergedStatus.dirty, false);
   assert.equal(unmergedStatus.unmergedCommits, 1);
-  assert.throws(
+  await assert.rejects(
     () =>
       manager.cleanupWorktree({
         kind: 'share',
@@ -1226,7 +1228,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
   );
 
   // Explicit force cleanup succeeds cleanly.
-  const cleaned = manager.cleanupWorktree({
+  const cleaned = await manager.cleanupWorktree({
     kind: 'share',
     path: retained.path,
     sourcePath: repoDir,
@@ -1239,7 +1241,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
   assert.equal(cleaned.removed, true);
   assert.equal(cleaned.lifecycle, 'cleaned');
   assert.equal(existsSync(retained.path), false);
-  const pruned = manager.pruneWorktrees(repoDir);
+  const pruned = await manager.pruneWorktrees(repoDir);
   assert.equal(pruned.pruned, true);
 
   // P1/P0 regression: unregistered broken dir fails closed with WORKSPACE_OWNERSHIP_MISMATCH,
@@ -1251,7 +1253,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
     'gitdir: /nonexistent/broken\n',
     'utf8',
   );
-  const corruptSafety = manager.inspectSafety({
+  const corruptSafety = await manager.inspectSafety({
     kind: 'share',
     path: corruptedDir,
     lifecycle: 'retained',
@@ -1259,7 +1261,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
   });
   assert.equal(corruptSafety.inspectionFailed, true);
   assert.equal(corruptSafety.dirty, true);
-  assert.throws(
+  await assert.rejects(
     () =>
       manager.cleanupWorktree({
         kind: 'share',
@@ -1272,13 +1274,13 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
       err instanceof HttpError && err.code === 'WORKSPACE_OWNERSHIP_MISMATCH',
   );
 
-  const corruptRegisteredWt = manager.createWorktree({
+  const corruptRegisteredWt = await manager.createWorktree({
     ownerId: 'corrupt-reg',
     label: 'coder',
     sourcePath: repoDir,
   });
   // Non-existent baseRevision causes git rev-list inspection failure -> must fail closed!
-  assert.throws(
+  await assert.rejects(
     () =>
       manager.cleanupWorktree({
         kind: 'share',
@@ -1292,7 +1294,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
     (err: unknown) =>
       err instanceof HttpError && err.code === 'WORKSPACE_HAS_UNMERGED_WORK',
   );
-  manager.cleanupWorktree({
+  await manager.cleanupWorktree({
     kind: 'share',
     path: corruptRegisteredWt.path,
     sourcePath: repoDir,
@@ -1305,7 +1307,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
   rmSync(corruptedDir, { recursive: true, force: true });
 
   // P1 regression: refuse non-managed branches (`main`, flag-injection `--all`) and invalid baseRevision.
-  assert.throws(
+  await assert.rejects(
     () =>
       manager.cleanupWorktree({
         kind: 'share',
@@ -1319,7 +1321,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
     (err: unknown) =>
       err instanceof HttpError && err.code === 'INVALID_WORKTREE_BRANCH',
   );
-  assert.throws(
+  await assert.rejects(
     () =>
       manager.cleanupWorktree({
         kind: 'share',
@@ -1333,7 +1335,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
     (err: unknown) =>
       err instanceof HttpError && err.code === 'INVALID_WORKTREE_BRANCH',
   );
-  assert.throws(
+  await assert.rejects(
     () =>
       manager.cleanupWorktree({
         kind: 'share',
@@ -1472,7 +1474,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
     false,
     'WorkspaceManager default base root must be outside legacyDataDir',
   );
-  const legacySafety = legacyWm.inspectSafety({
+  const legacySafety = await legacyWm.inspectSafety({
     kind: 'share',
     path: legacyWtPath,
     baseRevision: legacyDetachedHead,
@@ -1484,7 +1486,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
     1,
     'inspectSafety must read legacy <dataDir>/worktrees/.worktree-meta baseRevision',
   );
-  assert.throws(
+  await assert.rejects(
     () =>
       legacyWm.cleanupWorktree({
         kind: 'share',
@@ -1500,7 +1502,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
   );
   // Arbitrary files inside legacyDataDir (like ipc.json) outside legacy worktrees dir MUST STILL be rejected!
   writeFileSync(path.join(legacyDataDir, 'ipc.json'), '{}', 'utf8');
-  assert.throws(
+  await assert.rejects(
     () =>
       legacyWm.cleanupWorktree({
         kind: 'share',
@@ -1515,7 +1517,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
     'Files inside dataDir outside legacy worktrees directory must still be rejected',
   );
   // Force cleanup of legacy worktree succeeds and cleans up legacy .worktree-meta file!
-  const legacyCleaned = legacyWm.cleanupWorktree({
+  const legacyCleaned = await legacyWm.cleanupWorktree({
     kind: 'share',
     path: legacyWtPath,
     sourcePath: legacyRepoDir,
@@ -1541,12 +1543,12 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
     legacyWorktreesDir,
     process.platform === 'win32' ? 'junction' : 'dir',
   );
-  const newRootWt = legacyWm.createWorktree({
+  const newRootWt = await legacyWm.createWorktree({
     ownerId: 'new-root-ok',
     label: 'clean',
     sourcePath: legacyRepoDir,
   });
-  const newRootCleaned = legacyWm.cleanupWorktree({
+  const newRootCleaned = await legacyWm.cleanupWorktree({
     kind: 'share',
     path: newRootWt.path,
     sourcePath: legacyRepoDir,
@@ -1560,7 +1562,7 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
     true,
     'Symlinked legacy <dataDir>/worktrees must not break cleanup of worktrees in the new baseRoot',
   );
-  assert.throws(
+  await assert.rejects(
     () =>
       legacyWm.inspectSafety({
         kind: 'share',
@@ -2829,7 +2831,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     const wm = new WorkspaceManager({ dataDir: wmDataDir });
 
     // P2 79f109c7cbcf: leading underscores sanitize cleanly so cleanup accepts created branch.
-    const underscoreWt = wm.createWorktree({
+    const underscoreWt = await wm.createWorktree({
       ownerId: '_run1',
       label: '_coder',
       sourcePath: repoDir,
@@ -2838,7 +2840,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       underscoreWt.branch,
       /^worker\/[a-z0-9][a-z0-9_-]*\/[a-z0-9][a-z0-9_-]*$/u,
     );
-    const cleanedUnderscore = wm.cleanupWorktree({
+    const cleanedUnderscore = await wm.cleanupWorktree({
       kind: 'share',
       path: underscoreWt.path,
       sourcePath: repoDir,
@@ -2852,7 +2854,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     // P0 12567bf6d0ce + P0 dd820035fe17: detached HEAD commit + omitted baseRevision MUST fail closed,
     // and detached HEAD MUST NEVER delete a branch (even with force=true) because the branch name may
     // have been deleted and reused by another task!
-    const detachedWt = wm.createWorktree({
+    const detachedWt = await wm.createWorktree({
       ownerId: 'det1',
       label: 'worker',
       sourcePath: repoDir,
@@ -2861,7 +2863,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     writeFileSync(path.join(detachedWt.path, 'unique.txt'), 'unique\n', 'utf8');
     runGitChecked(detachedWt.path, ['add', 'unique.txt']);
     runGitChecked(detachedWt.path, ['commit', '-m', 'detached-only']);
-    assert.throws(
+    await assert.rejects(
       () =>
         wm.cleanupWorktree({
           kind: 'share',
@@ -2876,7 +2878,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     // Simulate another task deleting & recreating the same branch name while detachedWt is detached!
     runGitChecked(repoDir, ['branch', '-D', detachedWt.branch]);
     runGitChecked(repoDir, ['branch', detachedWt.branch]);
-    assert.throws(
+    await assert.rejects(
       () =>
         wm.cleanupWorktree({
           kind: 'share',
@@ -2897,7 +2899,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       'Recreated branch must NOT be deleted when detached worktree no longer binds it',
     );
     // Omitting `branch` cleans up the detached worktree with explicit force=true while preserving the branch.
-    wm.cleanupWorktree({
+    await wm.cleanupWorktree({
       kind: 'share',
       path: detachedWt.path,
       sourcePath: repoDir,
@@ -2915,7 +2917,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     // P0 dd820035fe17: missing worktree with mismatched branch MUST NOT delete unrelated branch!
     runGitChecked(repoDir, ['branch', 'worker/run-b/coder']);
     const missingPath = path.join(wm.getWorktreeBaseRoot(), 'wt-run-a-coder');
-    assert.throws(
+    await assert.rejects(
       () =>
         wm.cleanupWorktree({
           kind: 'share',
@@ -2939,7 +2941,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     );
 
     // P0 dd820035fe17 (recheck): missing dir externally pruned + reused branch name MUST fail even with force=true!
-    const reusedWt = wm.createWorktree({
+    const reusedWt = await wm.createWorktree({
       ownerId: 'reuse-a',
       label: 'task',
       sourcePath: repoDir,
@@ -2949,7 +2951,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     runGitChecked(repoDir, ['branch', '-D', reusedWt.branch]);
     // Another task reuses the exact same branch name on a new commit.
     runGitChecked(repoDir, ['branch', reusedWt.branch]);
-    assert.throws(
+    await assert.rejects(
       () =>
         wm.cleanupWorktree({
           kind: 'share',
@@ -2972,12 +2974,12 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
 
     // P0 952e4a7c4ea0: missing detached-HEAD worktree with unique commit MUST block non-force cleanup,
     // and targeted missing-dir cleanup MUST NOT prune unrelated missing worktrees!
-    const detMissingWt = wm.createWorktree({
+    const detMissingWt = await wm.createWorktree({
       ownerId: 'det-miss',
       label: 'one',
       sourcePath: repoDir,
     });
-    const otherMissingWt = wm.createWorktree({
+    const otherMissingWt = await wm.createWorktree({
       ownerId: 'det-miss',
       label: 'two',
       sourcePath: repoDir,
@@ -2995,7 +2997,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     // P0 dd820035fe17: missing detached worktree passing `branch` MUST fail even with force=true!
     runGitChecked(repoDir, ['branch', '-D', detMissingWt.branch]);
     runGitChecked(repoDir, ['branch', detMissingWt.branch]);
-    assert.throws(
+    await assert.rejects(
       () =>
         wm.cleanupWorktree({
           kind: 'share',
@@ -3018,7 +3020,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       ]).includes(detMissingWt.branch),
     );
     // Omitting `branch` still blocks non-force cleanup on unique detached HEAD commit!
-    assert.throws(
+    await assert.rejects(
       () =>
         wm.cleanupWorktree({
           kind: 'share',
@@ -3032,7 +3034,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
         err instanceof HttpError && err.code === 'WORKSPACE_HAS_UNMERGED_WORK',
     );
     // Passing caller-supplied baseRevision == detachedHeadRev MUST NOT bypass trackedRecord.baseRevision!
-    assert.throws(
+    await assert.rejects(
       () =>
         wm.cleanupWorktree({
           kind: 'share',
@@ -3046,7 +3048,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
         err instanceof HttpError && err.code === 'WORKSPACE_HAS_UNMERGED_WORK',
     );
     // Force cleanup of detMissingWt (without branch) removes ONLY detMissingWt and leaves otherMissingWt intact!
-    wm.cleanupWorktree({
+    await wm.cleanupWorktree({
       kind: 'share',
       path: detMissingWt.path,
       sourcePath: repoDir,
@@ -3069,7 +3071,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       'Targeted missing-worktree removal must NOT prune unrelated missing worktrees',
     );
     runGitChecked(repoDir, ['branch', '-D', detMissingWt.branch]);
-    wm.cleanupWorktree({
+    await wm.cleanupWorktree({
       kind: 'share',
       path: otherMissingWt.path,
       sourcePath: repoDir,
@@ -3082,19 +3084,19 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
 
     // P0 bf49f7e597cb: non-force missing-dir cleanup removes ONLY the targeted admin entry
     // without invoking `git worktree remove --force` and without pruning unrelated missing worktrees!
-    const cleanMissingWt = wm.createWorktree({
+    const cleanMissingWt = await wm.createWorktree({
       ownerId: 'clean-miss',
       label: 'one',
       sourcePath: repoDir,
     });
-    const siblingMissingWt = wm.createWorktree({
+    const siblingMissingWt = await wm.createWorktree({
       ownerId: 'clean-miss',
       label: 'two',
       sourcePath: repoDir,
     });
     rmSync(cleanMissingWt.path, { recursive: true, force: true });
     rmSync(siblingMissingWt.path, { recursive: true, force: true });
-    const cleanedMissingNonForce = wm.cleanupWorktree({
+    const cleanedMissingNonForce = await wm.cleanupWorktree({
       kind: 'share',
       path: cleanMissingWt.path,
       sourcePath: repoDir,
@@ -3127,7 +3129,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       '',
       'Non-force missing-dir cleanup must delete owned clean branch',
     );
-    wm.cleanupWorktree({
+    await wm.cleanupWorktree({
       kind: 'share',
       path: siblingMissingWt.path,
       sourcePath: repoDir,
@@ -3140,7 +3142,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
 
     // P0 9c97448dbc44: legacy `.worktrees-registry.json` preserves original baseRevision (blocking caller
     // baseRevision bypass on detached HEAD), and corrupt legacy registry fails closed!
-    const legacyWt = wm.createWorktree({
+    const legacyWt = await wm.createWorktree({
       ownerId: 'legacy-u',
       label: 'task',
       sourcePath: repoDir,
@@ -3172,7 +3174,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       }),
       'utf8',
     );
-    assert.throws(
+    await assert.rejects(
       () =>
         wm.cleanupWorktree({
           kind: 'share',
@@ -3189,7 +3191,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     // Corrupt legacy registry (when per-worktree meta is absent) MUST fail closed!
     rmSync(metaDir, { recursive: true, force: true });
     writeFileSync(legacyRegistryFile, '{corrupt legacy json', 'utf8');
-    assert.throws(
+    await assert.rejects(
       () =>
         wm.cleanupWorktree({
           kind: 'share',
@@ -3204,7 +3206,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       'Corrupt legacy .worktrees-registry.json must fail closed for non-force cleanup',
     );
     rmSync(legacyRegistryFile, { force: true });
-    wm.cleanupWorktree({
+    await wm.cleanupWorktree({
       kind: 'share',
       path: legacyWt.path,
       sourcePath: repoDir,
@@ -3226,7 +3228,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       path.join(symWm.getWorktreeBaseRoot(), '.worktree-meta'),
       process.platform === 'win32' ? 'junction' : 'dir',
     );
-    assert.throws(
+    await assert.rejects(
       () =>
         symWm.createWorktree({
           ownerId: 'sym-test',
@@ -4554,7 +4556,7 @@ async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
     dataDir: collisionDataDir,
     generateSuffix: () => suffixQueue[suffixIdx++] ?? 'zzz999',
   });
-  const firstWt = wm.createWorktree({
+  const firstWt = await wm.createWorktree({
     sourcePath: anyRepo,
     ownerId: 'owner1',
     label: '前端工程师',
@@ -4572,7 +4574,7 @@ async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
     { cwd: anyRepo },
   );
 
-  const secondWt = wm.createWorktree({
+  const secondWt = await wm.createWorktree({
     sourcePath: anyRepo,
     ownerId: 'owner1',
     label: '前端工程师',
@@ -4589,7 +4591,7 @@ async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
     dataDir: collisionDataDir,
     generateSuffix: () => 'aaa111',
   });
-  assert.throws(
+  await assert.rejects(
     () =>
       exhaustWm.createWorktree({
         sourcePath: anyRepo,
@@ -4602,7 +4604,7 @@ async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
   );
 
   // Clean up worktrees created against anyRepo.
-  wm.cleanupWorktree({
+  await wm.cleanupWorktree({
     kind: 'share',
     path: firstWt.path,
     sourcePath: anyRepo,
@@ -4612,7 +4614,7 @@ async function testWpEHygieneRegressions(dataDir: string): Promise<void> {
     hasActiveOwner: false,
     force: true,
   });
-  wm.cleanupWorktree({
+  await wm.cleanupWorktree({
     kind: 'share',
     path: secondWt.path,
     sourcePath: anyRepo,
@@ -5201,7 +5203,7 @@ async function testWpBSchedulerAndLeaseCorrectness(
       false,
       'Plain user Git repository must NOT be treated as a managed isolated worktree',
     );
-    const managedWt = wsMgr.createWorktree({
+    const managedWt = await wsMgr.createWorktree({
       ownerId: 'wpb-ext-1',
       label: 'ext-worker',
       sourcePath: plainRepo,
@@ -5310,7 +5312,7 @@ async function testWpBSchedulerAndLeaseCorrectness(
     assert.equal(secondStarted, true);
     assert.equal(extSched.getOccupancySnapshot().globalActive, 0);
 
-    wsMgr.cleanupWorktree({
+    await wsMgr.cleanupWorktree({
       kind: 'share',
       path: managedWt.path,
       sourcePath: plainRepo,
@@ -5339,6 +5341,128 @@ async function testWpBSchedulerAndLeaseCorrectness(
       'Native Bunny occupancy mirror must count ONLY known running tasks, NOT waiting/queued/unknown tasks',
     );
   }
+}
+
+async function testAsyncGitNonBlockingAndRepoMutationSerialization(
+  dataDir: string,
+): Promise<void> {
+  // 1. Compound `inspectGitWorkspace` handles unborn HEAD (no commits) and normal HEAD cleanly.
+  const unbornRepo = path.join(dataDir, 'async-git-unborn-repo');
+  mkdirSync(unbornRepo, { recursive: true });
+  runGitChecked(unbornRepo, ['init']);
+  const unbornInfo = await inspectGitWorkspace(unbornRepo);
+  assert.equal(unbornInfo.isGit, true, 'Unborn repo must be detected as Git');
+  assert.ok(unbornInfo.repoRoot, 'Unborn repo must resolve repoRoot');
+  assert.equal(
+    unbornInfo.headRevision,
+    undefined,
+    'Unborn repo must not have headRevision',
+  );
+
+  const repoDir = path.join(dataDir, 'async-git-repo');
+  mkdirSync(repoDir, { recursive: true });
+  runGitChecked(repoDir, ['init']);
+  runGitChecked(repoDir, ['config', 'user.email', 'verify@example.com']);
+  runGitChecked(repoDir, ['config', 'user.name', 'Verify']);
+  for (let i = 0; i < 30; i += 1) {
+    writeFileSync(
+      path.join(repoDir, `file-${String(i).padStart(2, '0')}.txt`),
+      `initial content ${i}\n`,
+      'utf8',
+    );
+  }
+  runGitChecked(repoDir, ['add', '.']);
+  runGitChecked(repoDir, ['commit', '-m', 'init async git test repo']);
+
+  const committedInfo = await inspectGitWorkspace(repoDir);
+  assert.equal(committedInfo.isGit, true);
+  assert.ok(committedInfo.repoRoot);
+  assert.ok(
+    committedInfo.headRevision &&
+      /^[0-9a-f]{7,64}$/iu.test(committedInfo.headRevision),
+    'Committed repo must resolve hex headRevision in compound rev-parse',
+  );
+  assert.ok(committedInfo.branch, 'Committed repo must resolve branch name');
+
+  // 2. Concurrent 10ms heartbeat timer must keep firing (no synchronous event-loop freeze)
+  // while 4 worktrees are provisioned concurrently and serialized safely per repoRoot.
+  const wmDataDir = path.join(dataDir, 'async-wm-data');
+  mkdirSync(wmDataDir, { recursive: true });
+  const wm = new WorkspaceManager({ dataDir: wmDataDir });
+
+  let timerTicks = 0;
+  let lastTick = performance.now();
+  let maxTimerGapMs = 0;
+  const heartbeat = setInterval(() => {
+    const now = performance.now();
+    const gap = now - lastTick;
+    if (gap > maxTimerGapMs) maxTimerGapMs = gap;
+    lastTick = now;
+    timerTicks += 1;
+  }, 10);
+
+  let createdWorktrees: Awaited<
+    ReturnType<WorkspaceManager['createWorktree']>
+  >[] = [];
+  const startedAt = performance.now();
+  try {
+    createdWorktrees = await Promise.all(
+      [1, 2, 3, 4].map((idx) =>
+        wm.createWorktree({
+          ownerId: 'async-owner',
+          label: `worker-${idx}`,
+          sourcePath: repoDir,
+          resolvedGit: committedInfo,
+        }),
+      ),
+    );
+    const safeties = await Promise.all(
+      createdWorktrees.map((wt) =>
+        wm.inspectSafety({
+          kind: 'share',
+          path: wt.path,
+          baseRevision: wt.baseRevision,
+          lifecycle: 'retained',
+          hasActiveOwner: false,
+        }),
+      ),
+    );
+    for (const safety of safeties) {
+      assert.equal(safety.exists, true);
+      assert.equal(safety.dirty, false);
+      assert.equal(safety.unmergedCommits, 0);
+    }
+    await Promise.all(
+      createdWorktrees.map((wt, idx) =>
+        wm.cleanupWorktree({
+          kind: 'share',
+          path: wt.path,
+          sourcePath: repoDir,
+          baseRevision: wt.baseRevision,
+          branch: wt.branch,
+          lifecycle: 'retained',
+          hasActiveOwner: false,
+          resolvedSourceGit: committedInfo,
+          preflightSafety: safeties[idx],
+        }),
+      ),
+    );
+  } finally {
+    clearInterval(heartbeat);
+  }
+  const totalElapsedMs = performance.now() - startedAt;
+
+  assert.equal(createdWorktrees.length, 4);
+  if (totalElapsedMs >= 40) {
+    assert.ok(
+      timerTicks >= 2,
+      `Expected concurrent 10ms timer to fire during async Git worktree operations (elapsed=${totalElapsedMs.toFixed(1)}ms, ticks=${timerTicks})`,
+    );
+  }
+  assert.ok(
+    maxTimerGapMs < 100,
+    `Concurrent 10ms timer was stalled for ${maxTimerGapMs.toFixed(1)}ms during async worktree provisioning/cleanup (expected non-blocking < 100ms)`,
+  );
 }
 
 async function main(): Promise<void> {
@@ -5406,6 +5530,10 @@ async function main(): Promise<void> {
     {
       name: '11. WP-E hygiene regressions (generic Git repo worktree rejection, sanitizeSlug hash + collision retry, Linux raw start ticks)',
       fn: () => testWpEHygieneRegressions(dataDir),
+    },
+    {
+      name: '12. Async Git non-blocking timer regression, compound rev-parse & per-repo mutation serialization',
+      fn: () => testAsyncGitNonBlockingAndRepoMutationSerialization(dataDir),
     },
   ];
 

@@ -1,18 +1,16 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { type Dirent, existsSync } from 'node:fs';
 import {
-  closeSync,
-  type Dirent,
-  existsSync,
-  lstatSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  readlinkSync,
-  readSync,
-  realpathSync,
-} from 'node:fs';
+  lstat,
+  open,
+  readdir,
+  readFile,
+  readlink,
+  realpath,
+} from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type {
   ExternalBackendId,
   ExternalWorkerTargetSpec,
@@ -157,17 +155,20 @@ function buildSanitizedGitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-function runGitSafe(
+const execFileAsync = promisify(execFile);
+const FALLBACK_FS_CONCURRENCY = 8;
+const MAX_BATCH_DIFF_PATH_ARGS_BYTES = 8 * 1024;
+
+async function runGitSafe(
   cwd: string,
   args: readonly string[],
   maxBuffer = 2 * 1024 * 1024,
-): { readonly ok: boolean; readonly stdout: string } {
+): Promise<{ readonly ok: boolean; readonly stdout: string }> {
   try {
-    const stdout = execFileSync('git', args, {
+    const { stdout } = await execFileAsync('git', [...args], {
       cwd,
       env: buildSanitizedGitEnv(),
       encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       maxBuffer,
     });
@@ -177,12 +178,12 @@ function runGitSafe(
   }
 }
 
-function isBinaryFileHead(absPath: string): boolean {
-  let fd: number | undefined;
+async function isBinaryFileHead(absPath: string): Promise<boolean> {
+  let fh: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    fd = openSync(absPath, 'r');
+    fh = await open(absPath, 'r');
     const buf = Buffer.alloc(8192);
-    const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
     for (let i = 0; i < bytesRead; i += 1) {
       if (buf[i] === 0) return true;
     }
@@ -190,14 +191,240 @@ function isBinaryFileHead(absPath: string): boolean {
   } catch {
     return true;
   } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore
+    if (fh !== undefined) {
+      await fh.close().catch(() => undefined);
+    }
+  }
+}
+
+function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    !trimmed.startsWith('"') ||
+    !trimmed.endsWith('"') ||
+    trimmed.length < 2
+  ) {
+    return trimmed;
+  }
+  const inner = trimmed.slice(1, -1);
+  const bytes: number[] = [];
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === '\\' && i + 1 < inner.length) {
+      const next = inner[i + 1];
+      if (next && next >= '0' && next <= '7') {
+        const oct = inner.slice(i + 1, i + 4);
+        if (/^[0-7]{3}$/u.test(oct)) {
+          bytes.push(Number.parseInt(oct, 8));
+          i += 3;
+          continue;
+        }
+      }
+      i += 1;
+      switch (next) {
+        case 'a':
+          bytes.push(0x07);
+          break;
+        case 'b':
+          bytes.push(0x08);
+          break;
+        case 'f':
+          bytes.push(0x0c);
+          break;
+        case 'n':
+          bytes.push(0x0a);
+          break;
+        case 'r':
+          bytes.push(0x0d);
+          break;
+        case 't':
+          bytes.push(0x09);
+          break;
+        case 'v':
+          bytes.push(0x0b);
+          break;
+        case '\\':
+          bytes.push(0x5c);
+          break;
+        case '"':
+          bytes.push(0x22);
+          break;
+        default:
+          if (next) bytes.push(...Buffer.from(next, 'utf8'));
+          break;
+      }
+      continue;
+    }
+    if (ch) {
+      bytes.push(...Buffer.from(ch, 'utf8'));
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+function stripDiffPrefix(rawPath: string, prefix: 'a/' | 'b/'): string {
+  const withoutTrailingTab = rawPath.endsWith('\t')
+    ? rawPath.slice(0, -1)
+    : rawPath;
+  const unquoted = unquoteGitPath(withoutTrailingTab);
+  return unquoted.startsWith(prefix) ? unquoted.slice(prefix.length) : unquoted;
+}
+
+function extractDiffChunkRelativePath(
+  chunk: string,
+  workspaceDir: string,
+): string | undefined {
+  const lines = chunk.split(/\r?\n/u);
+  let renameToPath: string | undefined;
+  let plusPath: string | undefined;
+  let minusPath: string | undefined;
+  let headerLine: string | undefined;
+
+  for (const line of lines) {
+    if (line.startsWith('@@ ')) break;
+    if (!headerLine && line.startsWith('diff --git ')) {
+      headerLine = line;
+      continue;
+    }
+    if (line.startsWith('rename to ')) {
+      renameToPath = unquoteGitPath(line.slice('rename to '.length));
+    } else if (line.startsWith('+++ ')) {
+      const candidate = line.slice('+++ '.length);
+      if (candidate !== '/dev/null') {
+        plusPath = stripDiffPrefix(candidate, 'b/');
+      }
+    } else if (line.startsWith('--- ')) {
+      const candidate = line.slice('--- '.length);
+      if (candidate !== '/dev/null') {
+        minusPath = stripDiffPrefix(candidate, 'a/');
       }
     }
   }
+
+  const chosen = renameToPath ?? plusPath ?? minusPath;
+  if (chosen) {
+    return normalizeSafeRelativePath(chosen, workspaceDir) ?? undefined;
+  }
+
+  if (headerLine) {
+    const rest = headerLine.slice('diff --git '.length);
+    const quotedMatch = /^"(?:\\.|[^"\\])*"\s+("(?:\\.|[^"\\])*")$/u.exec(rest);
+    if (quotedMatch?.[1]) {
+      return (
+        normalizeSafeRelativePath(
+          stripDiffPrefix(quotedMatch[1], 'b/'),
+          workspaceDir,
+        ) ?? undefined
+      );
+    }
+    const splitIdx = rest.lastIndexOf(' b/');
+    if (splitIdx > 0) {
+      const bPath = rest.slice(splitIdx + ' b/'.length);
+      return normalizeSafeRelativePath(bPath, workspaceDir) ?? undefined;
+    }
+  }
+
+  return undefined;
+}
+
+function splitBatchedGitDiff(
+  rawOutput: string,
+  workspaceDir: string,
+): Map<string, string> {
+  const byPath = new Map<string, string>();
+  if (!rawOutput.trim()) return byPath;
+
+  const chunks = rawOutput.split(/(?=^diff --git )/mu);
+  for (const chunk of chunks) {
+    if (!chunk.startsWith('diff --git ')) continue;
+    const relPath = extractDiffChunkRelativePath(chunk, workspaceDir);
+    if (!relPath) continue;
+    const existing = byPath.get(relPath);
+    byPath.set(relPath, existing ? `${existing}${chunk}` : chunk);
+  }
+  return byPath;
+}
+
+function chunkPathsByArgBytes(paths: readonly string[]): string[][] {
+  const batches: string[][] = [];
+  let current: string[] = [];
+  let currentBytes = 0;
+  for (const p of paths) {
+    const pBytes = Buffer.byteLength(p, 'utf8') + 1;
+    if (
+      current.length > 0 &&
+      currentBytes + pBytes > MAX_BATCH_DIFF_PATH_ARGS_BYTES
+    ) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(p);
+    currentBytes += pBytes;
+  }
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}
+
+async function mapBounded<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      if (idx >= items.length) return;
+      results[idx] = await fn(items[idx] as T);
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+  return results;
+}
+
+async function collectBatchedTrackedDiffs(
+  workspaceAbs: string,
+  paths: readonly string[],
+  diffArgsPrefix: readonly string[],
+  maxBuffer: number,
+): Promise<Map<string, string>> {
+  const merged = new Map<string, string>();
+  if (paths.length === 0) return merged;
+
+  const batches = chunkPathsByArgBytes(paths);
+  for (const batch of batches) {
+    const batchRes = await runGitSafe(
+      workspaceAbs,
+      ['-c', 'core.quotepath=false', ...diffArgsPrefix, '--', ...batch],
+      maxBuffer,
+    );
+    if (batchRes.ok) {
+      const split = splitBatchedGitDiff(batchRes.stdout, workspaceAbs);
+      for (const [k, v] of split.entries()) {
+        merged.set(k, v);
+      }
+    } else {
+      // Fallback to bounded async per-file git diff if a batch exceeds maxBuffer.
+      await mapBounded(batch, FALLBACK_FS_CONCURRENCY, async (relPath) => {
+        const single = await runGitSafe(
+          workspaceAbs,
+          ['-c', 'core.quotepath=false', ...diffArgsPrefix, '--', relPath],
+          2 * 1024 * 1024,
+        );
+        if (single.ok && single.stdout.trim()) {
+          merged.set(relPath, single.stdout);
+        }
+      });
+    }
+  }
+  return merged;
 }
 
 interface PorcelainEntry {
@@ -254,19 +481,37 @@ function parsePorcelainZ(output: string): PorcelainEntry[] {
   return entries;
 }
 
-function collectGitBinaryPaths(workspaceDir: string): Set<string> {
+async function collectGitBinaryPaths(
+  workspaceDir: string,
+  hasHead: boolean,
+): Promise<Set<string>> {
   const binaryPaths = new Set<string>();
-  const numstat = runGitSafe(workspaceDir, [
-    'diff',
-    'HEAD',
-    '--numstat',
-    '-z',
-    '--no-ext-diff',
-  ]);
-  const raw = numstat.ok
-    ? numstat.stdout
-    : runGitSafe(workspaceDir, ['diff', '--numstat', '-z', '--no-ext-diff'])
-        .stdout;
+  const primary = hasHead
+    ? await runGitSafe(workspaceDir, [
+        'diff',
+        'HEAD',
+        '--numstat',
+        '-z',
+        '--no-ext-diff',
+      ])
+    : await runGitSafe(workspaceDir, [
+        'diff',
+        '--numstat',
+        '-z',
+        '--no-ext-diff',
+      ]);
+  const raw = primary.ok
+    ? primary.stdout
+    : hasHead
+      ? (
+          await runGitSafe(workspaceDir, [
+            'diff',
+            '--numstat',
+            '-z',
+            '--no-ext-diff',
+          ])
+        ).stdout
+      : '';
   if (!raw) return binaryPaths;
 
   for (const part of raw.split('\0')) {
@@ -287,10 +532,10 @@ function collectGitBinaryPaths(workspaceDir: string): Set<string> {
  * - Skips binary files (NUL bytes / Git numstat `-`) and oversized files (`> maxSourceFileBytes`).
  * - Redacts secrets and host workspace paths across every unified diff payload.
  */
-export function synthesizeFallbackWorktreeDiff(
+export async function synthesizeFallbackWorktreeDiff(
   options: FallbackGitDiffOptions,
-): readonly SynthesizedDiffFile[] {
-  const wsInfo = inspectGitWorkspace(options.workspaceDir);
+): Promise<readonly SynthesizedDiffFile[]> {
+  const wsInfo = await inspectGitWorkspace(options.workspaceDir);
   if (!wsInfo.isGit) return [];
 
   const workspaceAbs = path.resolve(options.workspaceDir);
@@ -301,43 +546,30 @@ export function synthesizeFallbackWorktreeDiff(
   const maxSourceBytes =
     options.maxSourceFileBytes ?? DEFAULT_MAX_SOURCE_FILE_BYTES_FOR_DIFF;
   const extraSecrets = options.extraSecrets ?? [];
+  const hasHead = Boolean(wsInfo.headRevision);
 
-  const statusRes = runGitSafe(workspaceAbs, [
-    'status',
-    '--porcelain=v1',
-    '-z',
-    '-uall',
-  ]);
-  if (!statusRes.ok || !statusRes.stdout) return [];
+  const [statusRes, gitBinaryPaths, canonicalWorkspaceRoot] = await Promise.all(
+    [
+      runGitSafe(workspaceAbs, ['status', '--porcelain=v1', '-z', '-uall']),
+      collectGitBinaryPaths(workspaceAbs, hasHead),
+      realpath(workspaceAbs).catch(() => null),
+    ],
+  );
+  if (!statusRes.ok || !statusRes.stdout || !canonicalWorkspaceRoot) return [];
 
   const entries = parsePorcelainZ(statusRes.stdout);
   if (entries.length === 0) return [];
 
-  const gitBinaryPaths = collectGitBinaryPaths(workspaceAbs);
-  const hasHead = runGitSafe(workspaceAbs, [
-    'rev-parse',
-    '--verify',
-    'HEAD',
-  ]).ok;
-
-  const files: SynthesizedDiffFile[] = [];
-  const seen = new Set<string>();
-  let totalDiffBytes = 0;
-
-  let canonicalWorkspaceRoot: string;
-  try {
-    canonicalWorkspaceRoot = realpathSync(workspaceAbs);
-  } catch {
-    return [];
-  }
   const canonicalRootForCompare =
     process.platform === 'win32'
       ? canonicalWorkspaceRoot.toLowerCase()
       : canonicalWorkspaceRoot;
 
-  const isStrictlyContainedInWorkspace = (absTarget: string): boolean => {
+  const isStrictlyContainedInWorkspace = async (
+    absTarget: string,
+  ): Promise<boolean> => {
     try {
-      const realTarget = realpathSync(absTarget);
+      const realTarget = await realpath(absTarget);
       const targetForCompare =
         process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
       const rel = path.relative(canonicalRootForCompare, targetForCompare);
@@ -352,8 +584,18 @@ export function synthesizeFallbackWorktreeDiff(
     }
   };
 
+  interface EligibleEntry {
+    readonly safeRel: string;
+    readonly absFile: string;
+    readonly kind: PorcelainEntry['kind'];
+    readonly untracked: boolean;
+  }
+
+  const eligible: EligibleEntry[] = [];
+  const seen = new Set<string>();
+
   for (const entry of entries) {
-    if (files.length >= maxFiles) break;
+    if (eligible.length >= maxFiles) break;
     const safeRel = normalizeSafeRelativePath(entry.rawPath, workspaceAbs);
     if (!safeRel || seen.has(safeRel)) continue;
     seen.add(safeRel);
@@ -362,46 +604,104 @@ export function synthesizeFallbackWorktreeDiff(
 
     const absFile = path.resolve(workspaceAbs, safeRel);
     if (entry.kind !== 'deleted') {
-      if (!existsSync(absFile)) continue;
-      let stat: ReturnType<typeof lstatSync>;
+      let stat: Awaited<ReturnType<typeof lstat>>;
       try {
-        // Use lstatSync + realpath containment to refuse untracked symlinks / escapes (#347 #4).
-        stat = lstatSync(absFile);
+        // Use lstat + realpath containment to refuse untracked symlinks / escapes (#347 #4).
+        stat = await lstat(absFile);
       } catch {
         continue;
       }
       if (stat.isSymbolicLink() || !stat.isFile()) continue;
-      if (!isStrictlyContainedInWorkspace(absFile)) continue;
+      if (!(await isStrictlyContainedInWorkspace(absFile))) continue;
       if (stat.size > maxSourceBytes) continue;
-      if (isBinaryFileHead(absFile)) continue;
+      if (await isBinaryFileHead(absFile)) continue;
     }
+
+    eligible.push({
+      safeRel,
+      absFile,
+      kind: entry.kind,
+      untracked: entry.untracked,
+    });
+  }
+
+  if (eligible.length === 0) return [];
+
+  const trackedPaths = eligible
+    .filter((e) => !e.untracked)
+    .map((e) => e.safeRel);
+  const untrackedEntries = eligible.filter((e) => e.untracked);
+
+  const batchMaxBuffer = Math.max(16 * 1024 * 1024, maxTotalBytes * 8);
+  const primaryDiffPrefix = hasHead
+    ? ['diff', 'HEAD', '--no-ext-diff', '--no-color']
+    : ['diff', '--no-ext-diff', '--no-color'];
+
+  const [trackedDiffMap, untrackedDiffPairs] = await Promise.all([
+    collectBatchedTrackedDiffs(
+      workspaceAbs,
+      trackedPaths,
+      primaryDiffPrefix,
+      batchMaxBuffer,
+    ),
+    mapBounded(untrackedEntries, FALLBACK_FS_CONCURRENCY, async (entry) => {
+      try {
+        const content = await readFile(entry.absFile, 'utf8');
+        return {
+          safeRel: entry.safeRel,
+          ok: true as const,
+          rawDiff: formatSimpleUnifiedDiff(entry.safeRel, null, content),
+        };
+      } catch {
+        return { safeRel: entry.safeRel, ok: false as const, rawDiff: '' };
+      }
+    }),
+  ]);
+
+  // For staged-only additions (e.g. unborn HEAD or index-only `A`), batch one `--cached` diff call.
+  const missingAddedPaths = eligible
+    .filter(
+      (e) =>
+        !e.untracked &&
+        e.kind === 'added' &&
+        !(trackedDiffMap.get(e.safeRel) ?? '').trim(),
+    )
+    .map((e) => e.safeRel);
+  if (missingAddedPaths.length > 0) {
+    const cachedDiffMap = await collectBatchedTrackedDiffs(
+      workspaceAbs,
+      missingAddedPaths,
+      ['diff', '--cached', '--no-ext-diff', '--no-color'],
+      batchMaxBuffer,
+    );
+    for (const [k, v] of cachedDiffMap.entries()) {
+      if (v.trim()) {
+        trackedDiffMap.set(k, v);
+      }
+    }
+  }
+
+  const untrackedDiffMap = new Map<
+    string,
+    { readonly ok: boolean; readonly rawDiff: string }
+  >();
+  for (const item of untrackedDiffPairs) {
+    untrackedDiffMap.set(item.safeRel, item);
+  }
+
+  const files: SynthesizedDiffFile[] = [];
+  let totalDiffBytes = 0;
+
+  for (const entry of eligible) {
+    if (files.length >= maxFiles) break;
 
     let rawDiff = '';
     if (entry.untracked) {
-      try {
-        const content = readFileSync(absFile, 'utf8');
-        rawDiff = formatSimpleUnifiedDiff(safeRel, null, content);
-      } catch {
-        continue;
-      }
+      const untrackedResult = untrackedDiffMap.get(entry.safeRel);
+      if (!untrackedResult?.ok) continue;
+      rawDiff = untrackedResult.rawDiff;
     } else {
-      const diffArgs = hasHead
-        ? ['diff', 'HEAD', '--no-ext-diff', '--no-color', '--', safeRel]
-        : ['diff', '--no-ext-diff', '--no-color', '--', safeRel];
-      const diffRes = runGitSafe(workspaceAbs, diffArgs);
-      if (diffRes.ok && diffRes.stdout.trim()) {
-        rawDiff = diffRes.stdout;
-      } else if (entry.kind === 'added') {
-        const cachedRes = runGitSafe(workspaceAbs, [
-          'diff',
-          '--cached',
-          '--no-ext-diff',
-          '--no-color',
-          '--',
-          safeRel,
-        ]);
-        rawDiff = cachedRes.ok ? cachedRes.stdout : '';
-      }
+      rawDiff = trackedDiffMap.get(entry.safeRel) ?? '';
     }
 
     if (/^Binary files .* differ$/mu.test(rawDiff)) {
@@ -427,7 +727,7 @@ export function synthesizeFallbackWorktreeDiff(
     }
 
     files.push({
-      relativePath: safeRel,
+      relativePath: entry.safeRel,
       kind: entry.kind,
       ...(finalDiff !== undefined ? { diff: finalDiff } : {}),
     });
@@ -450,16 +750,16 @@ interface ReadOnlyWorkspaceSnapshot {
   readonly walkComplete: boolean;
 }
 
-function fingerprintFileForReadOnlyCheck(
+async function fingerprintFileForReadOnlyCheck(
   absPath: string,
   allowContentHash = true,
-): string {
+): Promise<string> {
   try {
-    const st = lstatSync(absPath);
+    const st = await lstat(absPath);
     if (st.isSymbolicLink()) {
       let target = '';
       try {
-        target = readlinkSync(absPath);
+        target = await readlink(absPath);
       } catch {
         // ignore
       }
@@ -471,7 +771,7 @@ function fingerprintFileForReadOnlyCheck(
     if (st.isFile()) {
       if (allowContentHash && st.size <= MAX_READONLY_SNAPSHOT_HASH_BYTES) {
         const hash = createHash('sha256')
-          .update(readFileSync(absPath))
+          .update(await readFile(absPath))
           .digest('hex')
           .slice(0, 24);
         return `file:${st.size}:${hash}`;
@@ -484,17 +784,17 @@ function fingerprintFileForReadOnlyCheck(
   }
 }
 
-function walkDirectoryFingerprints(
+async function walkDirectoryFingerprints(
   rootAbs: string,
   relPrefix: string,
   fingerprints: Map<string, string>,
   maxEntries: number,
   counter: { count: number; exceeded: boolean },
-): void {
+): Promise<void> {
   if (counter.exceeded) return;
   let items: Dirent[];
   try {
-    items = readdirSync(rootAbs, { withFileTypes: true });
+    items = await readdir(rootAbs, { withFileTypes: true });
   } catch {
     return;
   }
@@ -509,12 +809,18 @@ function walkDirectoryFingerprints(
     const rel = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
     const abs = path.join(rootAbs, dirent.name);
     if (dirent.isDirectory()) {
-      fingerprints.set(rel, fingerprintFileForReadOnlyCheck(abs, false));
-      walkDirectoryFingerprints(abs, rel, fingerprints, maxEntries, counter);
+      fingerprints.set(rel, await fingerprintFileForReadOnlyCheck(abs, false));
+      await walkDirectoryFingerprints(
+        abs,
+        rel,
+        fingerprints,
+        maxEntries,
+        counter,
+      );
     } else {
       fingerprints.set(
         rel,
-        fingerprintFileForReadOnlyCheck(
+        await fingerprintFileForReadOnlyCheck(
           abs,
           counter.count <= MAX_READONLY_HASH_ENTRIES,
         ),
@@ -523,23 +829,19 @@ function walkDirectoryFingerprints(
   }
 }
 
-function captureReadOnlyWorkspaceSnapshot(
+async function captureReadOnlyWorkspaceSnapshot(
   workspaceAbs: string,
-): ReadOnlyWorkspaceSnapshot {
-  const wsInfo = inspectGitWorkspace(workspaceAbs);
+): Promise<ReadOnlyWorkspaceSnapshot> {
+  const wsInfo = await inspectGitWorkspace(workspaceAbs);
   const gitStatusFingerprints = new Map<string, string>();
   const walkFingerprints = new Map<string, string>();
 
   if (wsInfo.isGit) {
-    const headRes = runGitSafe(workspaceAbs, ['rev-parse', '--verify', 'HEAD']);
-    gitStatusFingerprints.set(
-      '\0HEAD',
-      headRes.ok ? headRes.stdout.trim() : 'no-head',
-    );
+    gitStatusFingerprints.set('\0HEAD', wsInfo.headRevision ?? 'no-head');
 
     // Include `--ignored=traditional` so writes to `.gitignore`d files/dirs (e.g. `.env`, `dist/`)
     // are caught while collapsing huge ignored directories like `node_modules/` into a single entry.
-    const statusRes = runGitSafe(workspaceAbs, [
+    const statusRes = await runGitSafe(workspaceAbs, [
       'status',
       '--porcelain=v1',
       '-z',
@@ -559,11 +861,11 @@ function captureReadOnlyWorkspaceSnapshot(
           if (baseName === '.git') {
             continue;
           }
-          const fp = fingerprintFileForReadOnlyCheck(absFile, true);
+          const fp = await fingerprintFileForReadOnlyCheck(absFile, true);
           walkFingerprints.set(rel, `ignored:${fp}`);
           // Collapse `node_modules/` to its top-level directory fingerprint instead of recursing.
           if (baseName !== 'node_modules' && fp.startsWith('dir:')) {
-            walkDirectoryFingerprints(
+            await walkDirectoryFingerprints(
               absFile,
               rel,
               walkFingerprints,
@@ -576,7 +878,7 @@ function captureReadOnlyWorkspaceSnapshot(
         const contentFp =
           entry.kind === 'deleted'
             ? 'deleted'
-            : fingerprintFileForReadOnlyCheck(absFile, true);
+            : await fingerprintFileForReadOnlyCheck(absFile, true);
         gitStatusFingerprints.set(
           rel,
           `${entry.kind}:${entry.untracked ? 'u' : 't'}:${contentFp}`,
@@ -594,7 +896,7 @@ function captureReadOnlyWorkspaceSnapshot(
   // Bounded deterministic snapshot for non-Git directories; retain partial fingerprints on overflow
   // instead of discarding them so mutations in walked files are still caught.
   const counter = { count: 0, exceeded: false };
-  walkDirectoryFingerprints(
+  await walkDirectoryFingerprints(
     workspaceAbs,
     '',
     walkFingerprints,
@@ -1225,7 +1527,7 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
     // during the turn is caught and failed with `READ_ONLY_VIOLATION` (WP-A2).
     const preReadOnlySnapshot =
       effectiveAccess === 'read'
-        ? captureReadOnlyWorkspaceSnapshot(workspaceAbs)
+        ? await captureReadOnlyWorkspaceSnapshot(workspaceAbs)
         : undefined;
 
     let emittedExplicitDiff = false;
@@ -1439,16 +1741,18 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
             this.getOverlappingWriteSeqSum(workspaceNorm) !== preWriteSeqSum;
           let changedPaths: readonly string[] = [];
           if (!concurrentWriterObserved) {
-            const fallbackDiffFiles = synthesizeFallbackWorktreeDiff({
-              workspaceDir: workspaceAbs,
-              dataDir,
-              maxFiles: this.deps.maxDiffFiles,
-              maxBytesPerFile: this.deps.maxDiffBytesPerFile,
-              maxTotalBytes: this.deps.maxTotalDiffBytes,
-              maxSourceFileBytes: this.deps.maxSourceFileBytesForDiff,
-              extraSecrets,
-            });
-            const postSnapshot = captureReadOnlyWorkspaceSnapshot(workspaceAbs);
+            const [fallbackDiffFiles, postSnapshot] = await Promise.all([
+              synthesizeFallbackWorktreeDiff({
+                workspaceDir: workspaceAbs,
+                dataDir,
+                maxFiles: this.deps.maxDiffFiles,
+                maxBytesPerFile: this.deps.maxDiffBytesPerFile,
+                maxTotalBytes: this.deps.maxTotalDiffBytes,
+                maxSourceFileBytes: this.deps.maxSourceFileBytesForDiff,
+                extraSecrets,
+              }),
+              captureReadOnlyWorkspaceSnapshot(workspaceAbs),
+            ]);
             changedPaths = diffReadOnlyWorkspaceSnapshots(
               workspaceAbs,
               preReadOnlySnapshot,
@@ -1491,7 +1795,7 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
           effectiveAccess === 'read-write' &&
           !emittedExplicitDiff
         ) {
-          const fallbackFiles = synthesizeFallbackWorktreeDiff({
+          const fallbackFiles = await synthesizeFallbackWorktreeDiff({
             workspaceDir: workspaceAbs,
             dataDir,
             maxFiles: this.deps.maxDiffFiles,

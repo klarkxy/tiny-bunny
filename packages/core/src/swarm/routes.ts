@@ -108,7 +108,9 @@ export async function handleSwarmHttpRoute(
         await readJsonBody(req),
         'POST /v1/swarms',
       );
-      const snapshot = swarm.startSwarm(body as unknown as SwarmStartInput);
+      const snapshot = await swarm.startSwarm(
+        body as unknown as SwarmStartInput,
+      );
       sendJson(res, 200, snapshot);
       return true;
     }
@@ -232,7 +234,7 @@ export async function handleSwarmHttpRoute(
       await readJsonBody(req),
       'POST /v1/swarms/:id/members',
     );
-    const result = swarm.addMembers(
+    const result = await swarm.addMembers(
       swarmId,
       body as unknown as SwarmAddMemberInput,
     );

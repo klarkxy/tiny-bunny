@@ -55,7 +55,11 @@ import {
 } from '../workers/drivers/builtin-pi-driver.js';
 import type { WorkerRouteSuccess } from '../workers/router.js';
 import type { WorkerService } from '../workers/service.js';
-import { inspectGitWorkspace } from '../workers/workspace-manager.js';
+import {
+  type GitWorkspaceInfo,
+  inspectGitWorkspace,
+  type WorkspaceSafetyStatus,
+} from '../workers/workspace-manager.js';
 import {
   assertBroadcastAllowed,
   assertNoIdentitySpoofFields,
@@ -93,6 +97,29 @@ import {
   createSwarmHostToolContributor,
   type SwarmToolCallerScope,
 } from './tools.js';
+
+const WORKTREE_INSPECT_CONCURRENCY = 4;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const current = nextIndex;
+      nextIndex += 1;
+      if (current >= items.length) return;
+      results[current] = await fn(items[current] as T, current);
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+  return results;
+}
 
 export type SwarmCoreEventPayload =
   | { readonly type: 'swarm.created'; readonly swarm: SwarmRecord }
@@ -451,8 +478,8 @@ export class SwarmService {
         onMemberUpdated: (member) => {
           this.emitEvent({ type: 'swarm.member.updated', member });
         },
-        onDirectWorkerFinished: ({ swarmId, member, result }) => {
-          this.handleDirectWorkerFinished(swarmId, member, result);
+        onDirectWorkerFinished: async ({ swarmId, member, result }) => {
+          await this.handleDirectWorkerFinished(swarmId, member, result);
         },
         onTeamTurnCompleted: (info) => {
           this.handleTeamTurnCompleted(info);
@@ -776,7 +803,7 @@ export class SwarmService {
    * Starts a new Swarm in either `direct-worker` (single-hop) or `team` (Coordinator + Board) mode.
    * Validates routing through `WorkerRouter` BEFORE provisioning any Git worktree or SQLite rows.
    */
-  startSwarm(input: SwarmStartInput): SwarmSnapshot {
+  async startSwarm(input: SwarmStartInput): Promise<SwarmSnapshot> {
     this.assertOpen();
     const goal = readOptionalTrimmedString(input.goal, 'goal', 32_000);
     if (!goal) {
@@ -890,11 +917,12 @@ export class SwarmService {
           }
         | undefined;
       if (workspaceKind === 'share') {
-        const wt = this.deps.workerService.workspaceManager.createWorktree({
-          ownerId: swarmId,
-          label: workerName,
-          sourcePath: rootWorkspacePath,
-        });
+        const wt =
+          await this.deps.workerService.workspaceManager.createWorktree({
+            ownerId: swarmId,
+            label: workerName,
+            sourcePath: rootWorkspacePath,
+          });
         createdWorktree = {
           path: wt.path,
           branch: wt.branch,
@@ -957,7 +985,7 @@ export class SwarmService {
       } catch (error) {
         if (createdWorktree) {
           try {
-            this.deps.workerService.workspaceManager.cleanupWorktree({
+            await this.deps.workerService.workspaceManager.cleanupWorktree({
               kind: 'share',
               path: createdWorktree.path,
               sourcePath: rootWorkspacePath,
@@ -1080,11 +1108,11 @@ export class SwarmService {
    * Adds one or sharded (`tasks` / `n`) teammates to an active `team` swarm.
    * Validates routing via `WorkerRouter` BEFORE creating any Git worktrees.
    */
-  addMembers(
+  async addMembers(
     swarmId: string,
     input: SwarmAddMemberInput,
     options?: { readonly callerMemberId?: string },
-  ): SwarmAddMemberResult {
+  ): Promise<SwarmAddMemberResult> {
     this.assertOpen();
     const swarm = this.store.getSwarm(swarmId);
     if (!swarm) {
@@ -1228,7 +1256,7 @@ export class SwarmService {
     // non-Git directories, uncommitted `git init` repos, and read-only members.
     const rootGit =
       input.workspace === undefined && effectiveMemberAccess === 'read-write'
-        ? inspectGitWorkspace(swarm.rootWorkspacePath)
+        ? await inspectGitWorkspace(swarm.rootWorkspacePath)
         : undefined;
     const workspaceKind: SwarmWorkspaceKind =
       input.workspace !== undefined
@@ -1346,12 +1374,17 @@ export class SwarmService {
       readonly branch: string;
       readonly baseRevision: string;
     };
+    const batchGit: GitWorkspaceInfo | undefined =
+      workspaceKind === 'share'
+        ? (rootGit ?? (await inspectGitWorkspace(swarm.rootWorkspacePath)))
+        : undefined;
+
     const provisionedWorktrees: Array<ProvisionedWorktree | undefined> = [];
-    const rollbackWorktrees = (): void => {
+    const rollbackWorktrees = async (): Promise<void> => {
       for (const wt of provisionedWorktrees) {
         if (!wt) continue;
         try {
-          this.deps.workerService.workspaceManager.cleanupWorktree({
+          await this.deps.workerService.workspaceManager.cleanupWorktree({
             kind: 'share',
             path: wt.path,
             sourcePath: swarm.rootWorkspacePath,
@@ -1360,6 +1393,7 @@ export class SwarmService {
             lifecycle: 'retained',
             hasActiveOwner: false,
             force: true,
+            ...(batchGit ? { resolvedSourceGit: batchGit } : {}),
           });
         } catch {
           // Best-effort rollback of freshly provisioned worktrees on batch failure.
@@ -1370,11 +1404,13 @@ export class SwarmService {
     try {
       for (const item of planned) {
         if (workspaceKind === 'share') {
-          const wt = this.deps.workerService.workspaceManager.createWorktree({
-            ownerId: swarm.id,
-            label: item.name,
-            sourcePath: swarm.rootWorkspacePath,
-          });
+          const wt =
+            await this.deps.workerService.workspaceManager.createWorktree({
+              ownerId: swarm.id,
+              label: item.name,
+              sourcePath: swarm.rootWorkspacePath,
+              ...(batchGit ? { resolvedGit: batchGit } : {}),
+            });
           provisionedWorktrees.push({
             path: wt.path,
             branch: wt.branch,
@@ -1385,7 +1421,7 @@ export class SwarmService {
         }
       }
     } catch (error) {
-      rollbackWorktrees();
+      await rollbackWorktrees();
       throw error;
     }
 
@@ -1436,7 +1472,7 @@ export class SwarmService {
         }),
       });
     } catch (error) {
-      rollbackWorktrees();
+      await rollbackWorktrees();
       throw error;
     }
 
@@ -2245,6 +2281,7 @@ export class SwarmService {
 
     const retainedWorktrees: string[] = [];
     const members = this.store.listMembersInternal(swarmId);
+    let batchSourceGit: GitWorkspaceInfo | undefined;
     for (const member of members) {
       if (member.workspaceKind !== 'share' || !member.worktreePath) continue;
       if (member.workspaceLifecycle === 'cleaned') {
@@ -2271,38 +2308,50 @@ export class SwarmService {
         continue;
       }
       try {
-        const safety = this.deps.workerService.workspaceManager.inspectSafety({
-          kind: 'share',
-          path: member.worktreePath,
-          ...(member.baseRevision ? { baseRevision: member.baseRevision } : {}),
-          lifecycle: 'retained',
-          hasActiveOwner: false,
-        });
-        const hasUnsafeWork =
-          safety.inspectionFailed || safety.dirty || safety.unmergedCommits > 0;
-        if (hasUnsafeWork && !options?.force) {
-          retainedWorktrees.push(member.worktreePath);
-          const retainReason = safety.inspectionFailed
-            ? 'inspection-failed'
-            : safety.dirty
-              ? 'dirty'
-              : 'unmerged-commits';
-          this.store.recordRetainedWorktree({
-            swarmId: swarm.id,
-            swarmTitle: swarm.title,
-            memberId: member.id,
-            memberName: member.name,
-            sourceWorkspacePath: swarm.rootWorkspacePath,
-            worktreePath: member.worktreePath,
-            ...(member.branch ? { branch: member.branch } : {}),
-            ...(member.baseRevision
-              ? { baseRevision: member.baseRevision }
-              : {}),
-            reason: retainReason,
-          });
-          continue;
+        let preflightSafety: WorkspaceSafetyStatus | undefined;
+        if (!options?.force) {
+          const safety =
+            await this.deps.workerService.workspaceManager.inspectSafety({
+              kind: 'share',
+              path: member.worktreePath,
+              ...(member.baseRevision
+                ? { baseRevision: member.baseRevision }
+                : {}),
+              lifecycle: 'retained',
+              hasActiveOwner: false,
+            });
+          const hasUnsafeWork =
+            safety.inspectionFailed ||
+            safety.dirty ||
+            safety.unmergedCommits > 0;
+          if (hasUnsafeWork) {
+            retainedWorktrees.push(member.worktreePath);
+            const retainReason = safety.inspectionFailed
+              ? 'inspection-failed'
+              : safety.dirty
+                ? 'dirty'
+                : 'unmerged-commits';
+            this.store.recordRetainedWorktree({
+              swarmId: swarm.id,
+              swarmTitle: swarm.title,
+              memberId: member.id,
+              memberName: member.name,
+              sourceWorkspacePath: swarm.rootWorkspacePath,
+              worktreePath: member.worktreePath,
+              ...(member.branch ? { branch: member.branch } : {}),
+              ...(member.baseRevision
+                ? { baseRevision: member.baseRevision }
+                : {}),
+              reason: retainReason,
+            });
+            continue;
+          }
+          preflightSafety = safety;
         }
-        this.deps.workerService.workspaceManager.cleanupWorktree({
+        if (batchSourceGit === undefined) {
+          batchSourceGit = await inspectGitWorkspace(swarm.rootWorkspacePath);
+        }
+        await this.deps.workerService.workspaceManager.cleanupWorktree({
           kind: 'share',
           path: member.worktreePath,
           sourcePath: swarm.rootWorkspacePath,
@@ -2311,6 +2360,8 @@ export class SwarmService {
           lifecycle: 'retained',
           hasActiveOwner: false,
           ...(options?.force ? { force: true } : {}),
+          resolvedSourceGit: batchSourceGit,
+          ...(preflightSafety ? { preflightSafety } : {}),
         });
         this.store.deleteRetainedWorktreeByPath(member.worktreePath);
       } catch {
@@ -2358,64 +2409,70 @@ export class SwarmService {
 
   // --- Retained / Orphan Worktrees Management (WP-C11) ---
 
-  listRetainedWorktrees(): readonly RetainedWorktreeRecord[] {
+  async listRetainedWorktrees(): Promise<readonly RetainedWorktreeRecord[]> {
     this.assertOpen();
     const stored = this.store.listRetainedWorktrees();
-    return stored.map((rec) => {
-      const existsOnDisk = existsSync(rec.worktreePath);
-      const hasActiveOwner = this.scheduler.hasLiveOrOrphanedRunForMember(
-        rec.memberId,
-      );
-      let dirty = false;
-      let unmergedCommits = 0;
-      let inspectionFailed = false;
-      if (existsOnDisk) {
-        try {
-          const safety = this.deps.workerService.workspaceManager.inspectSafety(
-            {
-              kind: 'share',
-              path: rec.worktreePath,
-              ...(rec.baseRevision ? { baseRevision: rec.baseRevision } : {}),
-              lifecycle: 'retained',
-              hasActiveOwner,
-            },
-          );
-          dirty = safety.dirty;
-          unmergedCommits = safety.unmergedCommits;
-          inspectionFailed = Boolean(safety.inspectionFailed);
-        } catch {
-          inspectionFailed = true;
+    return mapWithConcurrency(
+      stored,
+      WORKTREE_INSPECT_CONCURRENCY,
+      async (rec): Promise<RetainedWorktreeRecord> => {
+        const existsOnDisk = existsSync(rec.worktreePath);
+        const hasActiveOwner = this.scheduler.hasLiveOrOrphanedRunForMember(
+          rec.memberId,
+        );
+        let dirty = false;
+        let unmergedCommits = 0;
+        let inspectionFailed = false;
+        let diffStat: string | undefined;
+        if (existsOnDisk) {
+          const [safetyResult, diffStatResult] = await Promise.all([
+            this.deps.workerService.workspaceManager
+              .inspectSafety({
+                kind: 'share',
+                path: rec.worktreePath,
+                ...(rec.baseRevision ? { baseRevision: rec.baseRevision } : {}),
+                lifecycle: 'retained',
+                hasActiveOwner,
+              })
+              .catch(() => null),
+            collectWorktreeDiffStatSafe(rec.worktreePath),
+          ]);
+          if (safetyResult) {
+            dirty = safetyResult.dirty;
+            unmergedCommits = safetyResult.unmergedCommits;
+            inspectionFailed = Boolean(safetyResult.inspectionFailed);
+          } else {
+            inspectionFailed = true;
+          }
+          diffStat = diffStatResult;
         }
-      }
-      const diffStat = existsOnDisk
-        ? collectWorktreeDiffStatSafe(rec.worktreePath)
-        : undefined;
-      return {
-        id: rec.id,
-        swarmId: rec.swarmId,
-        swarmTitle: rec.swarmTitle,
-        memberId: rec.memberId,
-        memberName: rec.memberName,
-        sourceWorkspacePath: rec.sourceWorkspacePath,
-        worktreePath: rec.worktreePath,
-        ...(rec.branch ? { branch: rec.branch } : {}),
-        ...(rec.baseRevision ? { baseRevision: rec.baseRevision } : {}),
-        reason: rec.reason,
-        retainedAt: rec.retainedAt,
-        existsOnDisk,
-        hasActiveOwner,
-        dirty,
-        unmergedCommits,
-        inspectionFailed,
-        ...(diffStat ? { diffStat } : {}),
-      };
-    });
+        return {
+          id: rec.id,
+          swarmId: rec.swarmId,
+          swarmTitle: rec.swarmTitle,
+          memberId: rec.memberId,
+          memberName: rec.memberName,
+          sourceWorkspacePath: rec.sourceWorkspacePath,
+          worktreePath: rec.worktreePath,
+          ...(rec.branch ? { branch: rec.branch } : {}),
+          ...(rec.baseRevision ? { baseRevision: rec.baseRevision } : {}),
+          reason: rec.reason,
+          retainedAt: rec.retainedAt,
+          existsOnDisk,
+          hasActiveOwner,
+          dirty,
+          unmergedCommits,
+          inspectionFailed,
+          ...(diffStat ? { diffStat } : {}),
+        };
+      },
+    );
   }
 
-  cleanupRetainedWorktree(
+  async cleanupRetainedWorktree(
     id: string,
     options?: RetainedWorktreeCleanupInput,
-  ): RetainedWorktreeCleanupResult {
+  ): Promise<RetainedWorktreeCleanupResult> {
     this.assertOpen();
     const rec = this.store.getRetainedWorktree(id);
     if (!rec) {
@@ -2440,17 +2497,19 @@ export class SwarmService {
     const existsOnDisk = existsSync(rec.worktreePath);
     const sourceExistsOnDisk = existsSync(rec.sourceWorkspacePath);
     if (existsOnDisk || sourceExistsOnDisk) {
-      if (existsOnDisk) {
-        const safety = this.deps.workerService.workspaceManager.inspectSafety({
-          kind: 'share',
-          path: rec.worktreePath,
-          ...(rec.baseRevision ? { baseRevision: rec.baseRevision } : {}),
-          lifecycle: 'retained',
-          hasActiveOwner: false,
-        });
+      let preflightSafety: WorkspaceSafetyStatus | undefined;
+      if (existsOnDisk && !force) {
+        const safety =
+          await this.deps.workerService.workspaceManager.inspectSafety({
+            kind: 'share',
+            path: rec.worktreePath,
+            ...(rec.baseRevision ? { baseRevision: rec.baseRevision } : {}),
+            lifecycle: 'retained',
+            hasActiveOwner: false,
+          });
         const hasUnsafeWork =
           safety.inspectionFailed || safety.dirty || safety.unmergedCommits > 0;
-        if (hasUnsafeWork && !force) {
+        if (hasUnsafeWork) {
           throw new HttpError(
             409,
             'WORKTREE_UNSAFE_TO_CLEANUP',
@@ -2462,13 +2521,14 @@ export class SwarmService {
             },
           );
         }
+        preflightSafety = safety;
       }
       // Always invoke `cleanupWorktree` whenever either the worktree directory or the source
       // repo exists on disk:
       // - If worktree directory is gone while source repo exists, prunes stale `git worktree list` & branch.
       // - If source repo is missing while worktree directory still exists on disk, `cleanupWorktree`
       //   fails loudly (400 WORKSPACE_NOT_GIT) rather than silently dropping the DB record with files left on disk!
-      this.deps.workerService.workspaceManager.cleanupWorktree({
+      await this.deps.workerService.workspaceManager.cleanupWorktree({
         kind: 'share',
         path: rec.worktreePath,
         sourcePath: rec.sourceWorkspacePath,
@@ -2477,6 +2537,7 @@ export class SwarmService {
         lifecycle: 'retained',
         hasActiveOwner: false,
         ...(force ? { force: true } : {}),
+        ...(preflightSafety ? { preflightSafety } : {}),
       });
     }
 
@@ -2535,7 +2596,7 @@ export class SwarmService {
 
   // --- Completion Reflow & Scheduler Callbacks ---
 
-  private handleDirectWorkerFinished(
+  private async handleDirectWorkerFinished(
     swarmId: string,
     member: SwarmMemberInternalRecord,
     result: {
@@ -2543,7 +2604,7 @@ export class SwarmService {
       readonly text?: string;
       readonly error?: string;
     },
-  ): void {
+  ): Promise<void> {
     if (this.store.isClosed()) return;
     const swarm = this.store.getSwarm(swarmId);
     if (swarm?.status !== 'active') return;
@@ -2555,8 +2616,11 @@ export class SwarmService {
 
     const diffStat =
       member.workspaceKind === 'share'
-        ? collectWorktreeDiffStatSafe(member.worktreePath)
+        ? await collectWorktreeDiffStatSafe(member.worktreePath)
         : undefined;
+    if (this.store.isClosed()) return;
+    const latestSwarm = this.store.getSwarm(swarmId);
+    if (latestSwarm?.status !== 'active') return;
     const boardBody = diffStat
       ? `${summaryText}\n\n[worktree diff: ${diffStat}]`
       : summaryText;
@@ -2860,7 +2924,11 @@ export class SwarmService {
     this.inFlightReflows.add(swarm.id);
     try {
       const members = this.store.listMembersInternal(swarm.id);
-      const worktrees: SwarmReflowWorktreeSummary[] = [];
+      const shareTargets: Array<{
+        readonly member: SwarmMemberInternalRecord;
+        readonly worktreePath: string;
+        readonly nextLifecycle: SwarmMemberInternalRecord['workspaceLifecycle'];
+      }> = [];
 
       for (const member of members) {
         if (member.workspaceKind === 'share' && member.worktreePath) {
@@ -2895,13 +2963,29 @@ export class SwarmService {
                       : 'swarm-stopped',
             });
           }
+          shareTargets.push({
+            member,
+            worktreePath: member.worktreePath,
+            nextLifecycle,
+          });
+        }
+      }
+
+      const worktrees: SwarmReflowWorktreeSummary[] = await mapWithConcurrency(
+        shareTargets,
+        WORKTREE_INSPECT_CONCURRENCY,
+        async ({
+          member,
+          worktreePath,
+          nextLifecycle,
+        }): Promise<SwarmReflowWorktreeSummary> => {
           let dirty = false;
           let unmergedCommits = 0;
-          try {
-            const safety =
-              this.deps.workerService.workspaceManager.inspectSafety({
+          const [safety, diffStat] = await Promise.all([
+            this.deps.workerService.workspaceManager
+              .inspectSafety({
                 kind: 'share',
-                path: member.worktreePath,
+                path: worktreePath,
                 ...(member.baseRevision
                   ? { baseRevision: member.baseRevision }
                   : {}),
@@ -2909,24 +2993,26 @@ export class SwarmService {
                 hasActiveOwner: this.scheduler.isMemberActiveOrQueued(
                   member.id,
                 ),
-              });
+              })
+              .catch(() => null),
+            collectWorktreeDiffStatSafe(worktreePath),
+          ]);
+          if (safety) {
             dirty = safety.dirty;
             unmergedCommits = safety.unmergedCommits;
-          } catch {
-            // Best-effort safety inspection for reflow summary.
           }
-          const diffStat = collectWorktreeDiffStatSafe(member.worktreePath);
-          worktrees.push({
+          return {
             memberName: member.name,
-            worktreePath: member.worktreePath,
+            worktreePath,
             ...(member.branch ? { branch: member.branch } : {}),
             lifecycle: nextLifecycle,
             dirty,
             unmergedCommits,
             ...(diffStat ? { diffStat } : {}),
-          });
-        }
-      }
+          };
+        },
+      );
+      if (this.store.isClosed()) return;
 
       const refreshedMembers = this.store.listMembersInternal(swarm.id);
       const summaryText =
@@ -3076,7 +3162,7 @@ export class SwarmService {
           rawInput.mode === 'direct-worker' || rawInput.mode === 'team'
             ? rawInput.mode
             : undefined;
-        const snapshot = this.startSwarm({
+        const snapshot = await this.startSwarm({
           ...(mode ? { mode } : {}),
           goal,
           ...(typeof rawInput.title === 'string'
@@ -3152,7 +3238,7 @@ export class SwarmService {
             ? rawInput.n
             : undefined;
 
-        const result = this.addMembers(
+        const result = await this.addMembers(
           swarmId,
           {
             name,
