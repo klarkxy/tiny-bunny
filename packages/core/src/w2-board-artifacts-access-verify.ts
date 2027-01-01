@@ -2937,6 +2937,23 @@ async function run(): Promise<void> {
                       true,
                       'Concurrent MiniApp removal during sync must succeed',
                     );
+                    activeRestartedServer.engine.registerMiniAppArtifact({
+                      id: 'art-race-filler-000',
+                      appId: 'direct-miniapp',
+                      title: 'Direct MiniApp Deliverable',
+                      pathOrUrl: reportFile,
+                      workspaceDir,
+                    });
+                    activeRestartedServer.engine.addLibraryItem({
+                      id: 'art-race-filler-001',
+                      title: 'Direct Library Item Update',
+                      kind: 'document',
+                      source: { kind: 'bunny' },
+                      createdAt: new Date(baseTime + 9999).toISOString(),
+                      summary: '直接写入的交付物',
+                      fileStatus: 'available',
+                      openable: 'system',
+                    });
                     resolve();
                   } catch (err) {
                     reject(err);
@@ -3005,6 +3022,23 @@ async function run(): Promise<void> {
       'Concurrent MiniApp removal during async sync must NOT be overwritten by stale miniapps snapshot',
     );
     assert.equal(reportItemAfter?.openable, 'system');
+    const directMiniAppAfter = afterRaceLibrary.find(
+      (i) => i.id === 'art-race-filler-000',
+    );
+    assert.equal(
+      directMiniAppAfter?.title,
+      'Direct MiniApp Deliverable',
+      'Concurrent registerMiniAppArtifact write during async sync must NOT be overwritten by stale catalog snapshot',
+    );
+    assert.equal(directMiniAppAfter?.source.kind, 'miniapp');
+    const directLibraryAfter = afterRaceLibrary.find(
+      (i) => i.id === 'art-race-filler-001',
+    );
+    assert.equal(
+      directLibraryAfter?.title,
+      'Direct Library Item Update',
+      'Concurrent addLibraryItem write during async sync must NOT be overwritten by stale catalog snapshot',
+    );
 
     // Concurrent MiniApp mutation during async revoke-folder revalidation:
     // revoking a folder must still transition all revoked artifacts to `unavailable` even when
@@ -3084,35 +3118,116 @@ async function run(): Promise<void> {
       'revoke-race-miniapp',
     );
 
+    const restartedEventsEngine = restartedServer.engine as unknown as {
+      events: {
+        emit: (
+          payload: {
+            readonly type: string;
+            readonly item?: LibraryItem;
+          },
+          at?: string,
+        ) => unknown;
+      };
+      state: {
+        board: {
+          library: LibraryItem[];
+        };
+      };
+    };
+    const originalEventsEmit = restartedEventsEngine.events.emit.bind(
+      restartedEventsEngine.events,
+    );
     let revokeDone = false;
     let miniAppRemovedDuringRevoke = false;
-    const revokeRacePromise = httpReq(restartedServer, 'PUT', '/v1/settings', {
-      kind: 'revoke-folder',
-      folderId: 'folder-revoke-race',
-    }).finally(() => {
-      revokeDone = true;
-    });
-    await new Promise<void>((resolve, reject) => {
-      setTimeout(() => {
-        try {
-          miniAppRemovedDuringRevoke = !revokeDone;
-          assert.equal(
-            restartedRemoveFn.removeMiniAppFromBoard('revoke-race-miniapp'),
-            true,
-            'Concurrent MiniApp removal during revoke-folder revalidation must succeed',
-          );
-          resolve();
-        } catch (err) {
-          reject(err);
-        }
-      }, 2);
-    });
-    const revokeRaceRes = await revokeRacePromise;
+    let unavailableCountAtMutation = 0;
+    let stillAvailableCountAtMutation = 0;
+    let revalidationSignalSeen = false;
+    let resolveMidRevalidationRemoval!: () => void;
+    let rejectMidRevalidationRemoval!: (err: unknown) => void;
+    const midRevalidationRemovalPromise = new Promise<void>(
+      (resolve, reject) => {
+        resolveMidRevalidationRemoval = resolve;
+        rejectMidRevalidationRemoval = reject;
+      },
+    );
+
+    // Anchor removeMiniAppFromBoard deterministically to the first `library.added` event
+    // transitioning an `art-revoke-race-*` item to `unavailable` (which only fires after
+    // `onFolderRevoked` completes and chunk 0 of `revalidateAllArtifactsBoundaryAsync` runs),
+    // then execute on `setImmediate` at the chunk-0/chunk-1 yield boundary while chunks 1..N
+    // are still pending.
+    restartedEventsEngine.events.emit = (payload, at) => {
+      const emitted = originalEventsEmit(payload, at);
+      if (
+        !revalidationSignalSeen &&
+        payload.type === 'library.added' &&
+        payload.item?.id.startsWith('art-revoke-race-') &&
+        payload.item.fileStatus === 'unavailable'
+      ) {
+        revalidationSignalSeen = true;
+        setImmediate(() => {
+          try {
+            const liveRevokeItems =
+              restartedEventsEngine.state.board.library.filter((item) =>
+                item.id.startsWith('art-revoke-race-'),
+              );
+            unavailableCountAtMutation = liveRevokeItems.filter(
+              (item) => item.fileStatus === 'unavailable',
+            ).length;
+            stillAvailableCountAtMutation = liveRevokeItems.filter(
+              (item) => item.fileStatus === 'available',
+            ).length;
+            miniAppRemovedDuringRevoke = !revokeDone;
+            assert.equal(
+              restartedRemoveFn.removeMiniAppFromBoard('revoke-race-miniapp'),
+              true,
+              'Concurrent MiniApp removal during revoke-folder revalidation must succeed',
+            );
+            resolveMidRevalidationRemoval();
+          } catch (err) {
+            rejectMidRevalidationRemoval(err);
+          }
+        });
+      }
+      return emitted;
+    };
+
+    let revokeRaceRes: Awaited<ReturnType<typeof httpReq>>;
+    try {
+      const revokeRacePromise = httpReq(
+        restartedServer,
+        'PUT',
+        '/v1/settings',
+        {
+          kind: 'revoke-folder',
+          folderId: 'folder-revoke-race',
+        },
+      ).finally(() => {
+        revokeDone = true;
+      });
+      revokeRaceRes = await revokeRacePromise;
+      assert.equal(
+        revalidationSignalSeen,
+        true,
+        'Expected in-flight revalidation library.added signal to fire during revoke-folder',
+      );
+      await midRevalidationRemovalPromise;
+    } finally {
+      restartedEventsEngine.events.emit = originalEventsEmit;
+    }
     assert.equal(revokeRaceRes.status, 200);
     assert.equal(
       miniAppRemovedDuringRevoke,
       true,
       'MiniApp removal must execute while async revoke-folder revalidation is still in flight',
+    );
+    assert.ok(
+      unavailableCountAtMutation > 0,
+      `Expected chunk 0 of revalidateAllArtifactsBoundaryAsync to have already marked items unavailable (got ${unavailableCountAtMutation})`,
+    );
+    assert.ok(
+      stillAvailableCountAtMutation > 0,
+      `Expected remaining chunks of revalidateAllArtifactsBoundaryAsync to still be pending/available at mutation time (got ${stillAvailableCountAtMutation})`,
     );
 
     const afterRevokeLibrary = (
