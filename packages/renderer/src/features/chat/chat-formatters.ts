@@ -32,13 +32,13 @@ export function formatTurnOverFailure(
     case 'busy':
       return '当前回复还在进行中，已为你保留全部对话、草稿和排队消息，请等完成或停止后再试。';
     case 'confirmation-expired':
-      return '翻篇确认已过期，已为你保留当前内容，请再点一次确认翻篇。';
+      return '确认已过期，当前内容已保留，请重新确认。';
     case 'stale-segment':
-      return '页面状态刚刚更新，已为你保留当前内容，请重新确认翻篇。';
+      return '对话已更新，当前内容已保留，请重新确认。';
     case 'runtime-unavailable':
       return `${SERVICE_NAME}暂不可用，已为你保留全部对话、草稿和排队消息，请稍后再试。`;
     case 'reset-failed':
-      return '重置上下文未成功，已为你保留全部对话、草稿和排队消息，可稍后重试。';
+      return '未能开始新对话，已为你保留全部对话、草稿和排队消息，可稍后重试。';
   }
 }
 

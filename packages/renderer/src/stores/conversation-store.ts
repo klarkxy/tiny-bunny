@@ -34,7 +34,18 @@ export interface AutoArtifactDraftRecord {
   readonly text: string;
 }
 
+interface DraftSend {
+  readonly requestId: string;
+  readonly draft: string;
+  readonly attachments: readonly AttachmentRef[];
+  readonly folders: readonly FolderRef[];
+  readonly status: 'sending' | 'failed' | 'deferred';
+}
+
 export interface ConvLocal {
+  readonly sends?: readonly DraftSend[];
+  readonly detailDraft?: string;
+  readonly previousDetailDraft?: string;
   readonly draft: string;
   readonly attachments: readonly AttachmentRef[];
   readonly folders: readonly FolderRef[];
@@ -97,6 +108,35 @@ export function dedupeById<T extends { id: string }>(
   return [...map.values()];
 }
 
+function restoreDetail(prev: ConvLocal, value: string): ConvLocal {
+  // A reconnect or late detail fetch can replay the draft already edited or sent.
+  if (
+    !value ||
+    value === prev.detailDraft ||
+    value === prev.previousDetailDraft
+  )
+    return prev;
+  const replay = prev.sends?.some((send) => send.draft === value);
+  return {
+    ...prev,
+    detailDraft: value,
+    draft: prev.draft || (replay ? '' : value),
+  };
+}
+
+function recoverSend(prev: ConvLocal, send: DraftSend): ConvLocal {
+  return {
+    ...prev,
+    sends: prev.sends?.filter((item) => item !== send),
+    draft:
+      send.draft === prev.draft
+        ? prev.draft
+        : [send.draft, prev.draft].filter(Boolean).join('\n'),
+    attachments: dedupeById(send.attachments, prev.attachments),
+    folders: dedupeById(send.folders, prev.folders),
+  };
+}
+
 function createInitialConversationState(): ConversationStoreState {
   return {
     byKey: {},
@@ -120,7 +160,13 @@ export interface ConversationStore
   setDraft(key: ConversationKey, value: string): void;
   appendDraft(key: ConversationKey, text: string): void;
   restoreDraftIfEmpty(key: ConversationKey, value: string): void;
-  prependDraftOnFailure(key: ConversationKey, text: string): void;
+  beginSend(key: ConversationKey, requestId: string): void;
+  finishSend(key: ConversationKey, requestId: string, admitted: boolean): void;
+  resolveFailedDraft(
+    key: ConversationKey,
+    requestId: string,
+    merge: boolean,
+  ): void;
   restoreDetailDrafts(entries: Readonly<Record<string, string>>): void;
   setAttachments(
     key: ConversationKey,
@@ -228,21 +274,82 @@ export function createConversationStore(): ConversationStore {
 
     appendDraft(key, text) {
       if (!text) return;
-      updateConv(key, (prev) => ({ ...prev, draft: prev.draft + text }));
+      updateConv(key, (prev) => ({
+        ...prev,
+        draft: prev.draft + text,
+        detailDraft: (prev.detailDraft ?? '') + text,
+      }));
     },
 
     restoreDraftIfEmpty(key, value) {
       updateConv(key, (prev) =>
-        prev.draft ? prev : { ...prev, draft: value },
+        value.startsWith('/')
+          ? prev.draft
+            ? prev
+            : { ...prev, draft: value }
+          : restoreDetail(prev, value),
       );
     },
 
-    prependDraftOnFailure(key, text) {
-      if (!text) return;
+    beginSend(key, requestId) {
       updateConv(key, (prev) => ({
         ...prev,
-        draft: prev.draft ? `${text}\n${prev.draft}` : text,
+        previousDetailDraft: prev.detailDraft ?? prev.previousDetailDraft,
+        detailDraft: undefined,
+        sends: [
+          ...(prev.sends ?? []),
+          {
+            requestId,
+            draft: prev.draft,
+            attachments: prev.attachments,
+            folders: prev.folders,
+            status: 'sending',
+          },
+        ],
+        draft: '',
+        attachments: EMPTY_ATTACHMENTS,
+        folders: EMPTY_FOLDERS,
       }));
+    },
+
+    finishSend(key, requestId, admitted) {
+      updateConv(key, (prev) => {
+        const send = prev.sends?.find((item) => item.requestId === requestId);
+        if (send?.status !== 'sending') return prev;
+        const empty =
+          !prev.draft && !prev.attachments.length && !prev.folders.length;
+        if (admitted) {
+          const next = {
+            ...prev,
+            sends: prev.sends?.filter((item) => item !== send),
+          };
+          const deferred = next.sends?.find(
+            (item) => item.status === 'deferred',
+          );
+          return empty && deferred ? recoverSend(next, deferred) : next;
+        }
+        if (empty) return recoverSend(prev, send);
+        return {
+          ...prev,
+          sends: prev.sends?.map((item) =>
+            item === send ? { ...item, status: 'failed' } : item,
+          ),
+        };
+      });
+    },
+
+    resolveFailedDraft(key, requestId, merge) {
+      updateConv(key, (prev) => {
+        const send = prev.sends?.find((item) => item.requestId === requestId);
+        if (send?.status !== 'failed') return prev;
+        if (merge) return recoverSend(prev, send);
+        return {
+          ...prev,
+          sends: prev.sends?.map((item) =>
+            item === send ? { ...item, status: 'deferred' } : item,
+          ),
+        };
+      });
     },
 
     restoreDetailDrafts(entries) {
@@ -255,8 +362,9 @@ export function createConversationStore(): ConversationStore {
           if (!draftText) continue;
           const key = normalizeConversationKey(rawKey);
           const current = nextByKey[key] ?? DEFAULT_CONV_LOCAL;
-          if (!current.draft) {
-            nextByKey[key] = { ...current, draft: draftText };
+          const restored = restoreDetail(current, draftText);
+          if (restored !== current) {
+            nextByKey[key] = restored;
             changed = true;
           }
         }
@@ -346,9 +454,21 @@ export function createConversationStore(): ConversationStore {
         const nextByKey: Record<string, ConvLocal> = {};
         for (const [key, conv] of Object.entries(state.byKey)) {
           const filtered = conv.folders.filter((f) => f.id !== folderId);
-          if (filtered.length !== conv.folders.length) {
+          const revoked = conv.sends?.some((send) =>
+            send.folders.some((folder) => folder.id === folderId),
+          );
+          if (filtered.length !== conv.folders.length || revoked) {
             changed = true;
-            nextByKey[key] = { ...conv, folders: filtered };
+            nextByKey[key] = {
+              ...conv,
+              folders: filtered,
+              sends: conv.sends?.map((send) => ({
+                ...send,
+                folders: send.folders.filter(
+                  (folder) => folder.id !== folderId,
+                ),
+              })),
+            };
           } else {
             nextByKey[key] = conv;
           }

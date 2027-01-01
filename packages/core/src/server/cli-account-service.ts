@@ -1342,8 +1342,9 @@ export class CliAccountService {
    * Contains canonical MiniMax status (honestly showing `keyConfigured: false` & empty models when
    * unconfigured) plus all enabled runnable 4-protocol custom providers and connected Codex OAuth.
    */
-  getUnifiedProviderStatuses(): readonly ProviderStatus[] {
-    const catalog = this.getRunnableCliModelCatalog();
+  getUnifiedProviderStatuses(
+    catalog = this.getRunnableCliModelCatalog(),
+  ): readonly ProviderStatus[] {
     const out: ProviderStatus[] = [
       {
         id: 'minimax',

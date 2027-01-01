@@ -5,7 +5,6 @@ import type {
   Board as BoardData,
   ChatMessage,
   CliSlashCommand,
-  CompactionResult,
   DeliveryMode,
   FolderRef,
   InlineCard,
@@ -36,7 +35,11 @@ import {
   resolveTransition,
 } from '@/lib/motion';
 import type { ChatStickToBottomHandle } from '@/lib/use-chat-scroll';
-import type { ConversationKey, Route } from '@/stores';
+import {
+  type ConversationKey,
+  type Route,
+  useOptionalAppStores,
+} from '@/stores';
 
 export interface ChatScreenProps {
   readonly app?: MiniApp;
@@ -74,7 +77,7 @@ export interface ChatScreenProps {
   readonly slashCommandsReady: boolean;
   readonly lifecycleBusy: boolean;
   readonly firstLaunchUnconfigured?: boolean;
-  readonly onOpenAccountSettings?: (intent: FirstLaunchAccountIntent) => void;
+  readonly onOpenAccountSettings?: (intent?: FirstLaunchAccountIntent) => void;
   readonly onSelectSuggestion?: (prompt: string) => void;
   readonly onExitMiniApp: () => void;
   readonly onTogglePlugin: (pluginId: string) => void;
@@ -113,9 +116,6 @@ export interface ChatScreenProps {
   readonly onStopCurrent?: () => void;
   readonly onStopTask?: (taskId: string) => void;
   readonly onStopAll: () => void;
-  readonly onCompact?: (
-    customInstructions?: string,
-  ) => Promise<CompactionResult | undefined>;
   readonly onPrepareTurnOver?: () => Promise<TurnOverConfirmation | undefined>;
   readonly onConfirmTurnOver?: (
     confirmation: TurnOverConfirmation,
@@ -202,7 +202,6 @@ export function ChatScreen({
   onStopCurrent,
   onStopTask,
   onStopAll,
-  onCompact,
   onPrepareTurnOver,
   onConfirmTurnOver,
   onCancelTurnOver,
@@ -211,6 +210,12 @@ export function ChatScreen({
   onExecuteSlashCommand,
   onUnmatchedSlashCommand,
 }: ChatScreenProps) {
+  const stores = useOptionalAppStores();
+  const hasPluginChanges =
+    app &&
+    activePlugins.some(
+      (plugin) => !plugin.own && plugin.active !== plugin.selected,
+    );
   const hasPendingDecision =
     Boolean(pendingCard) || swarms.some((s) => s.pendingDecisions > 0);
   const headerStatus: AgentStatus =
@@ -228,7 +233,20 @@ export function ChatScreen({
         activeTaskCount={activeTaskCount}
         activePlugins={activePlugins}
         onExitMiniApp={onExitMiniApp}
-        onTogglePlugin={onTogglePlugin}
+        onTogglePlugin={(id) => {
+          if (pendingTurnOver) onCancelTurnOver();
+          onTogglePlugin(id);
+        }}
+        pluginChangesBusy={lifecycleBusy}
+        onApplyPlugins={
+          hasPluginChanges &&
+          stores &&
+          hasRealtime &&
+          onPrepareTurnOver &&
+          onConfirmTurnOver
+            ? () => stores.navigation.requestTurnOver(conversationKey)
+            : undefined
+        }
         onOpenMiniAppPreview={onOpenMiniAppPreview}
         onToggleTasks={onToggleTasks}
         onToggleMiniAppList={onToggleMiniAppList}
@@ -365,9 +383,12 @@ export function ChatScreen({
         onStopCurrent={hasRealtime ? onStopCurrent : undefined}
         onStopTask={hasRealtime ? onStopTask : undefined}
         onStopAll={onStopAll}
-        onCompact={hasRealtime ? onCompact : undefined}
+        onOpenHistory={onOpenHistory}
+        onOpenModelSettings={onOpenAccountSettings}
         activeSegmentId={activeSegmentId}
-        turnOverConfirmation={pendingTurnOver}
+        turnOverConfirmation={
+          !app || hasPluginChanges ? pendingTurnOver : undefined
+        }
         onPrepareTurnOver={hasRealtime ? onPrepareTurnOver : undefined}
         onConfirmTurnOver={hasRealtime ? onConfirmTurnOver : undefined}
         onCancelTurnOver={onCancelTurnOver}

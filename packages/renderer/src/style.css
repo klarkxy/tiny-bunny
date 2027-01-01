@@ -348,8 +348,9 @@
   }
 
   .tb-bunny-welcome {
-    width: clamp(92px, 20dvh, 164px);
-    aspect-ratio: 1;
+    width: clamp(96px, 20dvh, 168px);
+    aspect-ratio: 3 / 4;
+    flex: none;
     margin: 0 auto var(--s4);
     background: url("./assets/bunny-welcome.webp") center / contain no-repeat;
   }

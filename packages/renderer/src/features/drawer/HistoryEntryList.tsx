@@ -8,7 +8,12 @@ import type {
 import { EyeOff, FileText } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { formatHistoryExcerpt, type HistoryJumpHandler } from './history-types';
+import {
+  formatHistoryExcerpt,
+  type HistoryJumpHandler,
+  historyMatchSnippet,
+  historySearchTerms,
+} from './history-types';
 
 export type HistoryLocateUiState =
   | { readonly status: 'idle' }
@@ -157,7 +162,7 @@ export function ArchivedSegmentCard({
       <p className="account-hint mt-1">
         {appUnavailable
           ? '该记录来自历史分段，且对应小程序当前未启用或不可用；以下为只读归档上下文。'
-          : '该记录属于已翻篇的历史分段，当前主会话已进入新分段；以下为原始轮次的只读归档上下文。'}
+          : '这是当时的对话。你可以引用原文，继续讨论。'}
       </p>
       <div className="mt-1.5 flex flex-col gap-1.5">
         {context.before.map((prev) => (
@@ -208,6 +213,7 @@ export function ArchivedSegmentCard({
 }
 
 export interface HistoryEntryListProps {
+  readonly query: string;
   readonly historyPage: HistorySearchPage;
   readonly historyProjectMode: 'current' | 'all';
   readonly historyLoadingMore: boolean;
@@ -237,6 +243,7 @@ export interface HistoryEntryListProps {
 }
 
 export function HistoryEntryList({
+  query,
   historyPage,
   historyProjectMode,
   historyLoadingMore,
@@ -258,6 +265,7 @@ export function HistoryEntryList({
   onTellBunny,
   onLoadMore,
 }: HistoryEntryListProps) {
+  const terms = historySearchTerms(query);
   return (
     <div className="flex flex-col gap-1">
       {historyPage.items.map((entry) => {
@@ -265,6 +273,7 @@ export function HistoryEntryList({
           locateState.status !== 'idle' && locateState.entryId === entry.id;
         const contextPanelId = `history-context-${entry.id}`;
         const entryExcerpt = formatHistoryExcerpt(entry.text);
+        const snippet = historyMatchSnippet(entry.text, terms);
         const entryProjectLabel =
           resolveProjectLabel(entry.projectId) ??
           (historyProjectMode === 'all' ? '默认工作区' : undefined);
@@ -299,8 +308,20 @@ export function HistoryEntryList({
                       </Badge>
                     )}
                   </div>
-                  <p className="m-0 mt-1 text-sm text-foreground">
-                    {entry.text}
+                  <p className="m-0 mt-1 text-sm text-foreground wrap-anywhere">
+                    {snippet ? (
+                      <>
+                        {snippet.before}
+                        <mark className="bg-accent font-semibold text-foreground">
+                          {snippet.hit}
+                        </mark>
+                        {snippet.after}
+                      </>
+                    ) : terms.length ? (
+                      formatHistoryExcerpt(entry.text, 120)
+                    ) : (
+                      entry.text
+                    )}
                   </p>
                 </div>
               </Button>
@@ -308,14 +329,14 @@ export function HistoryEntryList({
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="mt-2 shrink-0 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                  className="mt-2 shrink-0 px-2 text-muted-foreground hover:bg-muted hover:text-foreground"
                   title="从纯净历史中隐藏"
                   aria-label={`从纯净历史中隐藏：${entryExcerpt}`}
                   data-testid={`history-hide-${entry.id}`}
                   onClick={() => onRequestHide(entry)}
                 >
                   <EyeOff className="size-3.5" aria-hidden="true" />
-                  <span>从纯净历史中隐藏</span>
+                  <span className="sr-only">从纯净历史中隐藏</span>
                 </Button>
               )}
             </div>
@@ -349,7 +370,9 @@ export function HistoryEntryList({
                       </p>
                     ))}
                     <p className="m-0 text-sm text-foreground">
-                      <b>{formatAuthor(locateState.context.entry)}</b>　
+                      <b className="mr-3">
+                        {formatAuthor(locateState.context.entry)}
+                      </b>
                       {locateState.context.entry.text}
                     </p>
                     {locateState.context.after.map((next) => (

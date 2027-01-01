@@ -25,6 +25,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import {
   Popover,
+  PopoverClose,
   PopoverContent,
   PopoverTrigger,
 } from '@/components/ui/popover';
@@ -65,6 +66,8 @@ export interface ChatHeaderProps {
   readonly activePlugins: readonly PluginSelection[];
   readonly onExitMiniApp: () => void;
   readonly onTogglePlugin: (pluginId: string) => void;
+  readonly onApplyPlugins?: () => void;
+  readonly pluginChangesBusy?: boolean;
   readonly onOpenMiniAppPreview: () => void;
   readonly onToggleTasks: () => void;
   readonly onToggleMiniAppList: () => void;
@@ -83,6 +86,8 @@ export function ChatHeader({
   activePlugins,
   onExitMiniApp,
   onTogglePlugin,
+  onApplyPlugins,
+  pluginChangesBusy = false,
   onOpenMiniAppPreview,
   onToggleTasks,
   onToggleMiniAppList,
@@ -130,7 +135,7 @@ export function ChatHeader({
                 <div className="flex flex-col gap-0.5">
                   <strong className="text-sm text-foreground">临时插件</strong>
                   <p className="m-0 text-xs text-muted-foreground">
-                    换段生效，可在输入框更多操作中点击「翻篇」开始新段。
+                    应用更改会开始新对话，之前的对话仍可在历史中查看。
                   </p>
                 </div>
                 <div className="flex flex-col gap-2">
@@ -155,13 +160,25 @@ export function ChatHeader({
                       <Switch
                         id={`plugin-switch-${p.id}`}
                         checked={p.selected}
-                        disabled={p.own}
+                        disabled={p.own || pluginChangesBusy}
                         aria-label={`切换插件 ${p.name}`}
                         onCheckedChange={() => onTogglePlugin(p.id)}
                       />
                     </div>
                   ))}
                 </div>
+                {onApplyPlugins && (
+                  <PopoverClose asChild>
+                    <Button
+                      size="sm"
+                      data-testid="apply-plugin-changes"
+                      disabled={pluginChangesBusy}
+                      onClick={onApplyPlugins}
+                    >
+                      应用插件更改
+                    </Button>
+                  </PopoverClose>
+                )}
               </div>
             </PopoverContent>
           </Popover>

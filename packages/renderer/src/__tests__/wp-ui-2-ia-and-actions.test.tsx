@@ -22,6 +22,7 @@ import { RetainedWorktreesSection } from '../features/settings/RetainedWorktrees
 import { SwarmDetailView } from '../features/swarm/SwarmDetailView';
 import { MotionRoot } from '../lib/motion';
 import { TasksScreen } from '../screens/TasksScreen';
+import * as appStores from '../stores';
 import { createNavigationStore, getActiveAppId } from '../stores';
 
 // Lightweight synthetic DOM compatible with Radix Portal / DropdownMenu / AlertDialog / Select.
@@ -645,6 +646,7 @@ describe('WP-UI-2: Information Architecture, Settings Navigation, WP-C10/C11, WP
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     const g = globalThis as Record<string, unknown>;
     for (const [k, v] of Object.entries(savedGlobals)) {
       if (k === 'navigator') {
@@ -765,7 +767,19 @@ describe('WP-UI-2: Information Architecture, Settings Navigation, WP-C10/C11, WP
         listSkills: vi.fn().mockResolvedValue([]),
       } as unknown as CliExtensionsBridge,
       cliChat: {
-        listCommands: vi.fn().mockResolvedValue([]),
+        listCommands: vi.fn().mockResolvedValue(
+          ['compact', 'new', 'new-bunny', 'usage'].map((name) => {
+            const source = name === 'new-bunny' ? 'bunny' : 'builtin';
+            return {
+              id: `${source}:${name}`,
+              name,
+              aliases: name === 'new' ? ['clear'] : [],
+              source,
+              availability: 'available',
+              description: name,
+            };
+          }),
+        ),
         getUsage,
       },
       realtime: {
@@ -794,6 +808,10 @@ describe('WP-UI-2: Information Architecture, Settings Navigation, WP-C10/C11, WP
 
     win.tinyBunny = bridge;
 
+    const stores = appStores.createAppStores();
+    const createStores = vi
+      .spyOn(appStores, 'createAppStores')
+      .mockReturnValueOnce(stores);
     const root = createRoot(container as unknown as Element);
     await act(async () => {
       root.render(<App />);
@@ -801,6 +819,36 @@ describe('WP-UI-2: Information Architecture, Settings Navigation, WP-C10/C11, WP
       await Promise.resolve();
       await Promise.resolve();
     });
+    createStores.mockRestore();
+
+    await act(async () => stores.conversation.setDraft('bunny', '/'));
+    const options = findAll(
+      container,
+      (el) => el.getAttribute('role') === 'option',
+    );
+    expect(options.map((el) => el.textContent).join(' ')).toContain('/usage');
+    expect(options.map((el) => el.textContent).join(' ')).not.toMatch(
+      /\/(compact|new|clear)/,
+    );
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    await act(async () => {
+      stores.conversation.setDraft('bunny', '');
+      stores.navigation.setOverlay('palette');
+    });
+    const palette = must(
+      findAll(container, (el) => el.getAttribute('role') === 'dialog')[0],
+      'palette',
+    );
+    expect(palette.textContent).toContain('/usage');
+    expect(palette.textContent).not.toMatch(/压缩|翻篇|\/(compact|new|clear)/);
+    await act(async () => stores.navigation.setOverlay(null));
 
     // 1. Topbar has ONLY 任务, 小程序, and ⋯ 更多 (no old 展开看板 / 蜂群协同 / 设置 top-level buttons).
     expect(
@@ -825,17 +873,57 @@ describe('WP-UI-2: Information Architecture, Settings Navigation, WP-C10/C11, WP
       findAll(container, (el) => el.getAttribute('aria-label') === '蜂群协同'),
     ).toHaveLength(0);
 
-    // Composer hides 压缩 / 翻篇 inside ⋯ 更多对话操作 menu.
-    expect(
-      findAll(
-        container,
-        (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '翻篇',
-      ),
-    ).toHaveLength(0);
     expect(
       findAll(
         container,
         (el) => el.getAttribute('data-testid') === 'composer-more-btn',
+      ),
+    ).toHaveLength(0);
+    const modelButton = must(
+      findAll(
+        container,
+        (el) => el.getAttribute('data-testid') === 'composer-model-btn',
+      )[0],
+      'composer model settings',
+    );
+    expect(modelButton.getAttribute('aria-label')).toBe('选择模型');
+    expect(modelButton.getAttribute('title')).toBe('选择模型');
+    await act(async () => {
+      modelButton.click();
+    });
+    expect(stores.navigation.getState().route).toMatchObject({
+      kind: 'settings',
+      section: 'account',
+    });
+    expect(
+      findAll(
+        container,
+        (el) => el.getAttribute('data-testid') === 'settings-section-account',
+      ),
+    ).toHaveLength(1);
+    await act(async () => stores.navigation.closePanel());
+
+    const historyButton = must(
+      findAll(
+        container,
+        (el) => el.getAttribute('data-testid') === 'composer-history-btn',
+      )[0],
+      'composer history',
+    );
+    expect(historyButton.getAttribute('aria-label')).toBe('找以前的对话');
+    await act(async () => {
+      historyButton.click();
+    });
+    expect(
+      findAll(
+        container,
+        (el) => el.getAttribute('data-testid') === 'drawer-history-view',
+      ),
+    ).toHaveLength(1);
+    expect(
+      findAll(
+        container,
+        (el) => el.getAttribute('data-testid') === 'history-hide-hist-seg1-u1',
       ),
     ).toHaveLength(1);
 
@@ -1437,7 +1525,16 @@ describe('WP-UI-2: Information Architecture, Settings Navigation, WP-C10/C11, WP
       segmentId: 'kanban-seg-1',
       status: { state: 'idle' as const, label: '我在' },
       messages: [],
-      plugins: [{ ...kanbanApp, own: true, active: true, selected: true }],
+      plugins: [
+        { ...kanbanApp, own: true, active: true, selected: true },
+        {
+          id: 'notes',
+          name: '笔记',
+          own: false,
+          active: false,
+          selected: false,
+        },
+      ],
     };
     const shell: ShellState = {
       mode: { kind: 'bunny' },
@@ -1461,6 +1558,7 @@ describe('WP-UI-2: Information Architecture, Settings Navigation, WP-C10/C11, WP
       searchHistory: vi.fn().mockResolvedValue([]),
       openMiniApp: vi.fn().mockResolvedValue(undefined),
       getMiniAppDetail: vi.fn().mockResolvedValue(kanbanDetail),
+      updateMiniAppPlugins: vi.fn().mockResolvedValue(undefined),
       realtime: {
         listQueue: vi.fn().mockResolvedValue({
           conversationId: 'miniapp:kanban',
@@ -1505,41 +1603,57 @@ describe('WP-UI-2: Information Architecture, Settings Navigation, WP-C10/C11, WP
       await Promise.resolve();
     });
 
-    // Trigger turn-over from Composer ⋯ more menu.
-    const composerMore = must(
+    const plugins = must(
       findAll(
         container,
-        (el) => el.getAttribute('data-testid') === 'composer-more-btn',
+        (el) => el.getAttribute('aria-label') === '临时插件',
       )[0],
-      'composerMore',
+      'plugins',
     );
-    await act(async () => {
-      composerMore.dispatchEvent({
-        type: 'pointerdown',
-        bubbles: true,
-        button: 0,
-        ctrlKey: false,
-      });
-      await Promise.resolve();
-    });
-    const turnOverItem = must(
+    await act(async () => plugins.click());
+    const applyButton = () =>
       findAll(
         container,
-        (el) => el.getAttribute('data-testid') === 'composer-action-turnover',
+        (el) => el.getAttribute('data-testid') === 'apply-plugin-changes',
+      )[0];
+    expect(applyButton()).toBeUndefined();
+    const toggle = must(
+      findAll(
+        container,
+        (el) => el.getAttribute('aria-label') === '切换插件 笔记',
       )[0],
-      'turnOverItem',
+      'plugin switch',
     );
-    await act(async () => {
-      turnOverItem.click();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    await act(async () => toggle.click());
+    expect(applyButton()?.textContent).toBe('应用插件更改');
+    await act(async () => toggle.click());
+    expect(applyButton()).toBeUndefined();
+    await act(async () => toggle.click());
+    expect(prepareTurnOver).not.toHaveBeenCalled();
+    await act(async () => must(applyButton(), 'apply changes').click());
     expect(prepareTurnOver).toHaveBeenCalledWith('miniapp:kanban');
+    expect(turnOver).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('应用插件更改会开始新对话');
+    expect(container.textContent).toContain('找以前的对话');
+    expect(container.textContent).not.toMatch(/翻篇|压缩/);
+    const cancel = must(
+      findAll(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent === '取消',
+      )[0],
+      'cancel plugin changes',
+    );
+    await act(async () => cancel.click());
+    expect(turnOver).not.toHaveBeenCalled();
+    await act(async () => plugins.click());
+    await act(async () => must(applyButton(), 'retry apply').click());
+    expect(prepareTurnOver).toHaveBeenCalledTimes(2);
 
     const confirmBtn = must(
       findAll(
         container,
-        (el) => el.tagName === 'BUTTON' && el.textContent.includes('确认翻篇'),
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes('确认开始新对话'),
       )[0],
       'confirmBtn',
     );
@@ -1548,6 +1662,8 @@ describe('WP-UI-2: Information Architecture, Settings Navigation, WP-C10/C11, WP
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(container.textContent).toContain('已应用插件更改并开始新对话');
+    expect(turnOver).toHaveBeenCalledTimes(1);
     expect(turnOver).toHaveBeenCalledWith('miniapp:kanban', {
       confirmationId: 'conf-kanban-1',
     });

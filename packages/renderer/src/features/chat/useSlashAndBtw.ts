@@ -2,7 +2,6 @@ import type {
   BoardTab,
   BunnyBridge,
   CliSlashCommand,
-  CompactionResult,
   ConversationId,
 } from '@tiny-bunny/shared-contract';
 import { useCallback, useEffect, useMemo, useRef } from 'react';
@@ -34,9 +33,6 @@ export interface UseSlashAndBtwArgs {
   readonly activeSegmentId: string;
   readonly navigationGuard: LatestRequestGuard;
   readonly getCurrentConversationMeta: () => CurrentConversationMeta;
-  readonly handleCompact: (
-    customInstructions?: string,
-  ) => Promise<CompactionResult | undefined>;
   readonly refreshSnapshotFromCore: () => void;
   readonly handleOpenUsage: () => void;
   readonly handleOpenBoard: (tab: BoardTab) => void;
@@ -52,7 +48,6 @@ export function useSlashAndBtw({
   activeSegmentId,
   navigationGuard,
   getCurrentConversationMeta,
-  handleCompact,
   refreshSnapshotFromCore,
   handleOpenUsage,
   handleOpenBoard,
@@ -171,7 +166,16 @@ export function useSlashAndBtw({
   const effectiveSlashCommands = useMemo(
     () =>
       slashCommandsReadyForConversation
-        ? mergeLocalSlashCommands(slashCommands, Boolean(liveBridge.cliChat))
+        ? mergeLocalSlashCommands(
+            slashCommands,
+            Boolean(liveBridge.cliChat),
+          ).filter(
+            (command) =>
+              command.source === 'skill' ||
+              !['compact', 'new', 'new-bunny', 'clear'].includes(
+                normalizeCommandName(command.name),
+              ),
+          )
         : [],
     [slashCommands, slashCommandsReadyForConversation, liveBridge.cliChat],
   );
@@ -300,14 +304,6 @@ export function useSlashAndBtw({
         stores.conversation.setDraft(targetKey, '');
       }
 
-      if (command.source === 'builtin' && name === 'compact') {
-        const compactResult = await handleCompact(args || undefined);
-        if (compactResult?.status === 'failed') {
-          restoreDraftIfEmpty();
-        }
-        return;
-      }
-
       if (isLocalBtwCommand(command)) {
         const question = args.trim();
         if (!question) {
@@ -415,9 +411,7 @@ export function useSlashAndBtw({
           }
           notify('命令参数不完整或格式无效，请补充后重试');
         } else if (result.reason === 'confirmation-required') {
-          notify(
-            '该操作需要二次确认，请使用输入栏更多操作中的「翻篇」或对应确认按钮操作',
-          );
+          notify('该操作需要确认，请使用对应的确认按钮');
         } else {
           restoreDraftIfEmpty();
           loadSlashCommands();
@@ -436,7 +430,6 @@ export function useSlashAndBtw({
       liveBridge,
       stores,
       getCurrentConversationMeta,
-      handleCompact,
       handlePrefillSlashFromPalette,
       handleOpenUsage,
       handleOpenBoard,
