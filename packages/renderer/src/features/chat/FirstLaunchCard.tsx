@@ -29,6 +29,7 @@ export function FirstLaunchCard({
       data-testid="first-launch-card"
       aria-label="首次启动引导"
     >
+      <div className="tb-bunny-welcome" aria-hidden="true" />
       <h2 className="tb-welcome-title">先给 Bunny 接上一个模型</h2>
       <p className="tb-welcome-text">
         接好之后就能直接把活交给它。账号和密钥只保存在这台电脑上。
@@ -137,6 +138,7 @@ export function EmptyChatWelcome({
       data-testid="empty-chat-welcome"
       aria-label="新对话引导"
     >
+      <div className="tb-bunny-welcome" aria-hidden="true" />
       <h2 className="tb-empty-hello-title">新的一页</h2>
       <p className="tb-empty-hello-sub">说说想做的事，或者把文件拖进来。</p>
       {onSelectSuggestion && (
