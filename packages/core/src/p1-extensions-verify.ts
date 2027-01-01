@@ -1957,6 +1957,102 @@ async function runP1ExtensionsVerify(
           (err: unknown) => err === preAbortReason,
         );
 
+        // In-flight abort on defaultRemoteSkillDnsLookup must reject immediately
+        // and clean up both the timeout timer and the abort event listener.
+        {
+          const inFlightDnsController = new AbortController();
+          const inFlightDnsReason = new Error('in-flight default DNS abort');
+          const signal = inFlightDnsController.signal;
+          const addedAbortListeners: unknown[] = [];
+          const removedAbortListeners: unknown[] = [];
+          const origAddEventListener = signal.addEventListener.bind(signal);
+          const origRemoveEventListener =
+            signal.removeEventListener.bind(signal);
+          signal.addEventListener = ((
+            ...args: Parameters<AbortSignal['addEventListener']>
+          ) => {
+            const [type, listener] = args;
+            if (type === 'abort' && listener) {
+              addedAbortListeners.push(listener);
+            }
+            return origAddEventListener(...args);
+          }) as typeof signal.addEventListener;
+          signal.removeEventListener = ((
+            ...args: Parameters<AbortSignal['removeEventListener']>
+          ) => {
+            const [type, listener] = args;
+            if (type === 'abort' && listener) {
+              removedAbortListeners.push(listener);
+            }
+            return origRemoveEventListener(...args);
+          }) as typeof signal.removeEventListener;
+
+          const createdTimers: ReturnType<typeof setTimeout>[] = [];
+          const clearedTimers: ReturnType<typeof setTimeout>[] = [];
+          const origSetTimeout = globalThis.setTimeout;
+          const origClearTimeout = globalThis.clearTimeout;
+          globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+            const handle = origSetTimeout(...args);
+            createdTimers.push(handle);
+            return handle;
+          }) as typeof setTimeout;
+          globalThis.clearTimeout = ((
+            handle?: ReturnType<typeof setTimeout>,
+          ) => {
+            if (handle !== undefined) {
+              clearedTimers.push(handle);
+            }
+            return origClearTimeout(handle);
+          }) as typeof clearTimeout;
+
+          try {
+            const inFlightStartMs = Date.now();
+            const inFlightLookupPromise = defaultRemoteSkillDnsLookup(
+              'in-flight-abort.invalid',
+              signal,
+            );
+            // Restore setTimeout immediately after synchronous timer registration
+            globalThis.setTimeout = origSetTimeout;
+
+            assert.equal(
+              createdTimers.length,
+              1,
+              'defaultRemoteSkillDnsLookup must register a timeout timer',
+            );
+            assert.equal(
+              addedAbortListeners.length,
+              1,
+              'defaultRemoteSkillDnsLookup must register an abort listener',
+            );
+
+            inFlightDnsController.abort(inFlightDnsReason);
+            await assert.rejects(
+              () => inFlightLookupPromise,
+              (err: unknown) => err === inFlightDnsReason,
+            );
+            assert.ok(
+              Date.now() - inFlightStartMs < 1_000,
+              'In-flight defaultRemoteSkillDnsLookup abort must reject immediately',
+            );
+            const registeredTimer = createdTimers[0];
+            assert.ok(
+              registeredTimer !== undefined &&
+                clearedTimers.includes(registeredTimer),
+              'defaultRemoteSkillDnsLookup must clear its timeout timer on in-flight abort',
+            );
+            assert.deepEqual(
+              removedAbortListeners,
+              addedAbortListeners,
+              'defaultRemoteSkillDnsLookup must remove its abort listener on in-flight abort',
+            );
+          } finally {
+            globalThis.setTimeout = origSetTimeout;
+            globalThis.clearTimeout = origClearTimeout;
+            signal.addEventListener = origAddEventListener;
+            signal.removeEventListener = origRemoveEventListener;
+          }
+        }
+
         // Pre-aborted validateRemoteSkillUrl must reject with abort reason, not HttpError
         await assert.rejects(
           () =>
