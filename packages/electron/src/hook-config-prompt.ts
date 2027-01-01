@@ -1,7 +1,17 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { CoreHookDefinitionInput } from '@tiny-bunny/core-contract';
 import type { CliHookEdit, CliHookScope } from '@tiny-bunny/shared-contract';
-import { BrowserWindow, session } from 'electron';
+import type { BrowserWindow } from 'electron';
+
+import {
+  buildPromptDocumentHtml,
+  buildPromptUrls,
+  escapeHtml,
+  hasControlChars,
+  openIsolatedPromptWindow,
+  SingleUseTtlStore,
+  safeInlineJson,
+} from './isolated-prompt-window.js';
 
 export interface HookEditMetaInitial {
   readonly mode: 'create' | 'update';
@@ -67,7 +77,6 @@ interface StoredHookEditEntry {
   readonly hookId?: string;
   readonly expectedRevision: string;
   readonly draft: ValidatedHookConfigDraft;
-  readonly expiresAtMs: number;
 }
 
 export interface ConsumedHookEditRecord {
@@ -104,34 +113,7 @@ const VALID_HOOK_EVENTS = new Set(STANDARD_HOOK_EVENTS.map((item) => item.id));
 
 const HOOK_PROMPT_SCHEME = 'tiny-bunny-hook';
 const HOOK_PROMPT_HOST = 'editor';
-const HOOK_ENTRY_URL = `${HOOK_PROMPT_SCHEME}://${HOOK_PROMPT_HOST}/entry`;
-const HOOK_SUBMIT_URL = `${HOOK_PROMPT_SCHEME}://${HOOK_PROMPT_HOST}/submit`;
-const HOOK_CANCEL_URL = `${HOOK_PROMPT_SCHEME}://${HOOK_PROMPT_HOST}/cancel`;
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function safeInlineJson(value: unknown): string {
-  return JSON.stringify(value)
-    .replace(/</g, '\\u003c')
-    .replace(/>/g, '\\u003e')
-    .replace(/\u2028/g, '\\u2028')
-    .replace(/\u2029/g, '\\u2029');
-}
-
-function hasControlChars(text: string): boolean {
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
+const HOOK_PROMPT_URLS = buildPromptUrls(HOOK_PROMPT_SCHEME, HOOK_PROMPT_HOST);
 
 function validateHookPayload(raw: unknown): ValidatedHookConfigDraft {
   if (!raw || typeof raw !== 'object') {
@@ -242,37 +224,12 @@ function buildHookEditorHtml(
     ),
   ].join('');
 
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src ${HOOK_PROMPT_SCHEME}://${HOOK_PROMPT_HOST};" />
-  <title>${escapeHtml(title)}</title>
-  <style>
-    :root {
-      color-scheme: light dark;
-      --paper: light-dark(#faf7f4, #161317);
-      --surface: light-dark(#ffffff, #1f1a20);
-      --alt: light-dark(#f3ece7, #282129);
-      --line: light-dark(#e6dce0, #3e333c);
-      --ink: light-dark(#2b2127, #f1e9ed);
-      --muted: light-dark(#74636e, #bdaab6);
-      --rose: light-dark(#a83862, #e58aaa);
-      --on: light-dark(#ffffff, #3f001c);
-      font: 13.5px/1.55 'Noto Sans SC', 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      background: var(--paper);
-      color: var(--ink);
-      padding: 18px 20px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-      user-select: none;
-    }
-    h1 { font-size: 16px; font-weight: 600; }
-    p.desc { font-size: 12px; color: var(--muted); }
+  return buildPromptDocumentHtml({
+    title,
+    nonce,
+    scheme: HOOK_PROMPT_SCHEME,
+    host: HOOK_PROMPT_HOST,
+    styles: `    p.desc { font-size: 12px; color: var(--muted); }
     form { display: flex; flex-direction: column; gap: 10px; }
     label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--ink); }
     label.field small { color: var(--muted); font-size: 11.5px; }
@@ -291,30 +248,8 @@ function buildHookEditorHtml(
       outline: none;
     }
     textarea { resize: vertical; min-height: 60px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
-    input:focus, select:focus, textarea:focus { border-color: var(--rose); }
-    .err { color: var(--rose); font-size: 12px; min-height: 18px; }
-    .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
-    button {
-      border: 1px solid var(--line);
-      background: var(--surface);
-      color: var(--ink);
-      border-radius: 9px;
-      padding: 7px 14px;
-      font-size: 13px;
-      cursor: pointer;
-    }
-    button:hover { background: var(--alt); }
-    button.primary {
-      background: var(--rose);
-      border-color: var(--rose);
-      color: var(--on);
-      font-weight: 600;
-    }
-    button.primary:disabled { opacity: 0.45; cursor: default; }
-  </style>
-</head>
-<body>
-  <h1>${escapeHtml(title)}</h1>
+    input:focus, select:focus, textarea:focus { border-color: var(--rose); }`,
+    bodyHtml: `  <h1>${escapeHtml(title)}</h1>
   <p class="desc">作用范围：${escapeHtml(scopeLabel)}。钩子命令仅在本机安全窗口采集并直交核心服务，绝不暴露给前端页面。</p>
   <form id="hook-form" autocomplete="off">
     <div class="row">
@@ -355,9 +290,8 @@ function buildHookEditorHtml(
       <button type="button" id="cancel-btn">取消</button>
       <button type="submit" class="primary" id="submit-btn">${isUpdate ? '确认更新' : '确认创建'}</button>
     </div>
-  </form>
-  <script nonce="${nonce}">
-    (() => {
+  </form>`,
+    script: `    (() => {
       const nonce = ${safeInlineJson(nonce)};
       const form = document.getElementById('hook-form');
       const nameInput = document.getElementById('name-input');
@@ -377,7 +311,7 @@ function buildHookEditorHtml(
         submitBtn.disabled = true;
         cancelBtn.disabled = true;
         try {
-          await fetch(${JSON.stringify(HOOK_CANCEL_URL)}, {
+          await fetch(${JSON.stringify(HOOK_PROMPT_URLS.cancelUrl)}, {
             method: 'POST',
             headers: { 'X-Prompt-Nonce': nonce },
           });
@@ -410,7 +344,7 @@ function buildHookEditorHtml(
             command: commandInput.value,
             commandWindows: commandWinInput.value,
           };
-          const res = await fetch(${JSON.stringify(HOOK_SUBMIT_URL)}, {
+          const res = await fetch(${JSON.stringify(HOOK_PROMPT_URLS.submitUrl)}, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json; charset=utf-8',
@@ -434,121 +368,29 @@ function buildHookEditorHtml(
       });
 
       nameInput.focus();
-    })();
-  </script>
-</body>
-</html>`;
+    })();`,
+  });
 }
 
 async function openIsolatedHookEditorWindow(
   parent: BrowserWindow | null,
   initial: HookEditMetaInitial,
 ): Promise<ValidatedHookConfigDraft | undefined> {
-  const nonce = randomBytes(24).toString('hex');
-  const partition = `temp:tiny-bunny-hook-${randomUUID()}`;
-  const editorSession = session.fromPartition(partition, { cache: false });
-  const html = buildHookEditorHtml(initial, nonce);
-
-  return new Promise<ValidatedHookConfigDraft | undefined>((resolve) => {
-    let settled = false;
-    let win: BrowserWindow | null = null;
-
-    const cleanupAndResolve = (value: ValidatedHookConfigDraft | undefined) => {
-      if (settled) return;
-      settled = true;
-      try {
-        editorSession.protocol.unhandle(HOOK_PROMPT_SCHEME);
-      } catch {
-        // Ignore if already unmounted.
-      }
-      void editorSession.clearStorageData().catch(() => undefined);
-      if (win && !win.isDestroyed()) {
-        try {
-          win.close();
-        } catch {
-          // Ignore close error.
-        }
-      }
-      win = null;
-      resolve(value);
-    };
-
-    editorSession.protocol.handle(HOOK_PROMPT_SCHEME, async (request) => {
-      const url = request.url;
-      if (request.method === 'GET' && url === HOOK_ENTRY_URL) {
-        return new Response(html, {
-          status: 200,
-          headers: {
-            'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'no-store',
-          },
-        });
-      }
-
-      if (request.headers.get('x-prompt-nonce') !== nonce) {
-        return new Response('Forbidden', { status: 403 });
-      }
-
-      if (request.method === 'POST' && url === HOOK_CANCEL_URL) {
-        queueMicrotask(() => cleanupAndResolve(undefined));
-        return new Response('cancelled', { status: 200 });
-      }
-
-      if (request.method === 'POST' && url === HOOK_SUBMIT_URL) {
-        try {
-          const parsed = (await request.json()) as unknown;
-          const validated = validateHookPayload(parsed);
-          queueMicrotask(() => cleanupAndResolve(validated));
-          return new Response('ok', { status: 200 });
-        } catch (err) {
-          return new Response(
-            err instanceof Error ? err.message : '钩子配置无效，请检查后重试。',
-            { status: 400 },
-          );
-        }
-      }
-
-      return new Response('Not Found', { status: 404 });
-    });
-
-    win = new BrowserWindow({
-      width: 520,
-      height: 540,
-      resizable: false,
-      minimizable: false,
-      maximizable: false,
-      fullscreenable: false,
-      modal: Boolean(parent && !parent.isDestroyed()),
-      parent: parent && !parent.isDestroyed() ? parent : undefined,
-      title: initial.mode === 'update' ? '编辑自动化钩子' : '新建自动化钩子',
-      autoHideMenuBar: true,
-      show: false,
-      webPreferences: {
-        session: editorSession,
-        contextIsolation: true,
-        sandbox: true,
-        nodeIntegration: false,
-        webSecurity: true,
-        allowRunningInsecureContent: false,
-        spellcheck: false,
-      },
-    });
-
-    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    win.webContents.on('will-navigate', (event, targetUrl) => {
-      if (targetUrl !== HOOK_ENTRY_URL) event.preventDefault();
-    });
-    win.webContents.on('will-redirect', (event, targetUrl) => {
-      if (targetUrl !== HOOK_ENTRY_URL) event.preventDefault();
-    });
-    win.once('ready-to-show', () => {
-      if (win && !win.isDestroyed()) {
-        win.show();
-        win.focus();
-      }
-    });
-    win.once('closed', () => cleanupAndResolve(undefined));
-    void win.loadURL(HOOK_ENTRY_URL).catch(() => cleanupAndResolve(undefined));
+  return openIsolatedPromptWindow<ValidatedHookConfigDraft | undefined>({
+    parent,
+    scheme: HOOK_PROMPT_SCHEME,
+    host: HOOK_PROMPT_HOST,
+    partitionPrefix: 'tiny-bunny-hook',
+    width: 520,
+    height: 540,
+    title: initial.mode === 'update' ? '编辑自动化钩子' : '新建自动化钩子',
+    cancelValue: undefined,
+    fallbackSubmitError: '钩子配置无效，请检查后重试。',
+    buildHtml: (nonce) => buildHookEditorHtml(initial, nonce),
+    onSubmit: (payload) => ({
+      ok: true,
+      value: validateHookPayload(payload),
+    }),
   });
 }
 
@@ -562,21 +404,23 @@ async function openIsolatedHookEditorWindow(
  */
 export class MainHookConfigManager {
   private readonly getParentWindow: () => BrowserWindow | null;
-  private readonly ttlMs: number;
   private readonly promptConfigImpl: (
     initial: HookEditMetaInitial,
   ) => Promise<ValidatedHookConfigDraft | undefined>;
   private readonly verifyProjectGrantGenerationImpl?: (
     folderId: string,
   ) => Promise<number | undefined>;
-  private readonly store = new Map<string, StoredHookEditEntry>();
+  private readonly store: SingleUseTtlStore<StoredHookEditEntry>;
   private readonly folderGrantGenerations = new Map<string, number>();
   private promptInFlight = false;
   private disposed = false;
 
   constructor(options: HookConfigManagerOptions) {
     this.getParentWindow = options.getParentWindow;
-    this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
+    this.store = new SingleUseTtlStore<StoredHookEditEntry>({
+      ttlMs: options.ttlMs ?? DEFAULT_TTL_MS,
+      maxEntries: MAX_STORED_ENTRIES,
+    });
     this.promptConfigImpl =
       options.promptConfig ??
       ((initial) =>
@@ -592,23 +436,10 @@ export class MainHookConfigManager {
   invalidateFolderGrant(folderId: string): number {
     const nextGen = this.getFolderGrantGeneration(folderId) + 1;
     this.folderGrantGenerations.set(folderId, nextGen);
-    for (const [id, entry] of this.store) {
-      if (entry.scope === 'project' && entry.folderId === folderId) {
-        this.store.delete(id);
-      }
-    }
+    this.store.deleteWhere(
+      (entry) => entry.scope === 'project' && entry.folderId === folderId,
+    );
     return nextGen;
-  }
-
-  private pruneExpired(now = Date.now()): void {
-    for (const [id, entry] of this.store) {
-      if (entry.expiresAtMs <= now) this.store.delete(id);
-    }
-    while (this.store.size > MAX_STORED_ENTRIES) {
-      const oldestKey = this.store.keys().next().value;
-      if (!oldestKey) break;
-      this.store.delete(oldestKey);
-    }
   }
 
   async beginEdit(
@@ -669,10 +500,8 @@ export class MainHookConfigManager {
       }
 
       if (this.disposed) return undefined;
-      this.pruneExpired();
       const editId = `hook-${randomUUID()}`;
-      const expiresAtMs = Date.now() + this.ttlMs;
-      this.store.set(editId, {
+      const expiresAtMs = this.store.set(editId, {
         senderId,
         scope: initial.scope,
         ...(initial.folderId ? { folderId: initial.folderId } : {}),
@@ -686,7 +515,6 @@ export class MainHookConfigManager {
         ...(initial.hookId ? { hookId: initial.hookId } : {}),
         expectedRevision: initial.expectedRevision,
         draft,
-        expiresAtMs,
       });
       return { editId, expiresAtMs };
     } finally {
@@ -711,10 +539,7 @@ export class MainHookConfigManager {
     if (!trimmed) {
       throw new Error('缺少有效的钩子编辑凭据，请重新打开编辑窗口确认。');
     }
-    this.pruneExpired();
-    const entry = this.store.get(trimmed);
-    // Single-use: always delete on lookup attempt to prevent replay/probing.
-    this.store.delete(trimmed);
+    const entry = this.store.consume(trimmed);
     if (!entry) {
       throw new Error('钩子编辑凭据已过期或已被使用，请重新打开编辑窗口确认。');
     }
