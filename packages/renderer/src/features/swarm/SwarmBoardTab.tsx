@@ -61,7 +61,11 @@ export function SwarmBoardTab({
         )}
       </div>
 
-      <ScrollArea className="max-h-[340px] rounded-[11px] border border-border bg-background p-2.5">
+      <ScrollArea
+        viewportRole="region"
+        viewportAriaLabel="蜂群留言板消息流"
+        className="max-h-[340px] rounded-[11px] border border-border bg-background p-2.5"
+      >
         <div data-slot="swarm-board-timeline" className="flex flex-col gap-2.5">
           {messages.length === 0 ? (
             <p className="text-xs text-muted-foreground">留言板暂无消息。</p>

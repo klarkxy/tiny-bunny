@@ -1,21 +1,34 @@
 import { ScrollArea as ScrollAreaPrimitive } from 'radix-ui';
-import type { ComponentProps } from 'react';
+import type { AriaRole, ComponentProps } from 'react';
 import { cn } from '@/lib/utils';
+
+export interface ScrollAreaProps
+  extends ComponentProps<typeof ScrollAreaPrimitive.Root> {
+  readonly viewportTabIndex?: number;
+  readonly viewportAriaLabel?: string;
+  readonly viewportRole?: AriaRole;
+}
 
 export function ScrollArea({
   className,
   children,
+  viewportTabIndex = 0,
+  viewportAriaLabel,
+  viewportRole,
   ...props
-}: ComponentProps<typeof ScrollAreaPrimitive.Root>) {
+}: ScrollAreaProps) {
   return (
     <ScrollAreaPrimitive.Root
       data-slot="scroll-area"
-      className={cn('relative overflow-hidden', className)}
+      className={cn('relative flex flex-col overflow-hidden', className)}
       {...props}
     >
       <ScrollAreaPrimitive.Viewport
         data-slot="scroll-area-viewport"
-        className="size-full rounded-[inherit] outline-none focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-1"
+        tabIndex={viewportTabIndex}
+        role={viewportRole}
+        aria-label={viewportAriaLabel}
+        className="size-full min-h-0 flex-1 rounded-[inherit] outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring focus-visible:outline-offset-1"
       >
         {children}
       </ScrollAreaPrimitive.Viewport>
@@ -46,7 +59,7 @@ export function ScrollBar({
     >
       <ScrollAreaPrimitive.ScrollAreaThumb
         data-slot="scroll-area-thumb"
-        className="relative flex-1 rounded-full bg-border"
+        className="relative flex-1 rounded-full bg-control-border"
       />
     </ScrollAreaPrimitive.ScrollAreaScrollbar>
   );

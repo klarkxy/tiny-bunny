@@ -33,6 +33,8 @@
   --color-destructive: var(--rose);
   --color-destructive-foreground: var(--on);
   --color-border: var(--line);
+  --color-control-border: var(--control-border);
+  --color-control-track: var(--control-track);
   --color-input: var(--line);
   --color-ring: var(--rose);
   --color-success: var(--green);
@@ -51,6 +53,8 @@
     --alt: #f3ece7;
     --bubble: #f5e5eb;
     --line: #e6dce0;
+    --control-border: #85737f;
+    --control-track: #85737f;
     --ink: #2b2127;
     --muted: #665661;
     --rose: #a83862;
@@ -88,6 +92,8 @@
     --alt: #f3ece7;
     --bubble: #f5e5eb;
     --line: #e6dce0;
+    --control-border: #85737f;
+    --control-track: #85737f;
     --ink: #2b2127;
     --muted: #665661;
     --rose: #a83862;
@@ -119,6 +125,8 @@
       --alt: light-dark(#f3ece7, #282129);
       --bubble: light-dark(#f5e5eb, #372433);
       --line: light-dark(#e6dce0, #3e333c);
+      --control-border: light-dark(#85737f, #8e7b89);
+      --control-track: light-dark(#85737f, #8e7b89);
       --ink: light-dark(#2b2127, #f1e9ed);
       --muted: light-dark(#665661, #bdaab6);
       --rose: light-dark(#a83862, #e58aaa);

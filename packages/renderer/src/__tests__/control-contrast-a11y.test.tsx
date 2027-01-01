@@ -1,0 +1,236 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { SwarmMessage, SwarmRecord } from '@tiny-bunny/shared-contract';
+import { act } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+import { Button, buttonVariants } from '../components/ui/button';
+import { ScrollArea, ScrollBar } from '../components/ui/scroll-area';
+import { Switch } from '../components/ui/switch';
+import { SwarmBoardTab } from '../features/swarm/SwarmBoardTab';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const STYLE_CSS = readFileSync(resolve(__dirname, '../style.css'), 'utf8');
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '');
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((ch) => ch + ch)
+          .join('')
+      : clean;
+  return [
+    Number.parseInt(full.slice(0, 2), 16),
+    Number.parseInt(full.slice(2, 4), 16),
+    Number.parseInt(full.slice(4, 6), 16),
+  ];
+}
+
+function relativeLuminance(hex: string): number {
+  const channels = hexToRgb(hex).map((value) => {
+    const srgb = value / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  });
+  return (
+    0.2126 * (channels[0] ?? 0) +
+    0.7152 * (channels[1] ?? 0) +
+    0.0722 * (channels[2] ?? 0)
+  );
+}
+
+function contrastRatio(a: string, b: string): number {
+  const l1 = relativeLuminance(a);
+  const l2 = relativeLuminance(b);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+describe('Control contrast tokens and accessible Switch / Button / ScrollArea primitives', () => {
+  it('defines --control-border and --control-track in @theme inline, light fallbacks, and light-dark() with >= 3:1 WCAG 2.2 SC 1.4.11 contrast', () => {
+    expect(STYLE_CSS).toContain(
+      '--color-control-border: var(--control-border);',
+    );
+    expect(STYLE_CSS).toContain('--color-control-track: var(--control-track);');
+    expect(
+      STYLE_CSS.match(/--control-border:\s*#85737f;/g)?.length ?? 0,
+    ).toBeGreaterThanOrEqual(2);
+    expect(
+      STYLE_CSS.match(/--control-track:\s*#85737f;/g)?.length ?? 0,
+    ).toBeGreaterThanOrEqual(2);
+    expect(STYLE_CSS).toContain(
+      '--control-border: light-dark(#85737f, #8e7b89);',
+    );
+    expect(STYLE_CSS).toContain(
+      '--control-track: light-dark(#85737f, #8e7b89);',
+    );
+
+    // Preserves 14px root font and decorative --line tokens
+    expect(STYLE_CSS).toContain('14px / 1.65');
+    expect(STYLE_CSS).toContain('--line: light-dark(#e6dce0, #3e333c);');
+
+    // Verify WCAG 2.2 SC 1.4.11 (>= 3:1) contrast in light mode
+    expect(contrastRatio('#85737f', '#ffffff')).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio('#85737f', '#faf7f4')).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio('#85737f', '#f3ece7')).toBeGreaterThanOrEqual(3);
+    // Thumb (#fff) vs checked (--rose #a83862) and unchecked (#85737f)
+    expect(contrastRatio('#ffffff', '#a83862')).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio('#ffffff', '#85737f')).toBeGreaterThanOrEqual(3);
+
+    // Verify WCAG 2.2 SC 1.4.11 (>= 3:1) contrast in dark mode
+    expect(contrastRatio('#8e7b89', '#1f1a20')).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio('#8e7b89', '#161317')).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio('#8e7b89', '#282129')).toBeGreaterThanOrEqual(3);
+    // Thumb (#1f1a20) vs checked (--rose #e58aaa) and unchecked (#8e7b89)
+    expect(contrastRatio('#1f1a20', '#e58aaa')).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio('#1f1a20', '#8e7b89')).toBeGreaterThanOrEqual(3);
+  });
+
+  it('renders Switch with >= 24px target minimums and high-contrast track/border tokens in SSR fallback mode', () => {
+    const html = renderToStaticMarkup(
+      <Switch checked={false} aria-label="测试开关" />,
+    );
+    expect(html).toContain('role="switch"');
+    expect(html).toContain('data-state="unchecked"');
+    expect(html).toContain('h-[24px]');
+    expect(html).toContain('min-h-[24px]');
+    expect(html).toContain('w-[42px]');
+    expect(html).toContain('min-w-[42px]');
+    expect(html).toContain('border-control-border');
+    expect(html).toContain('data-[state=unchecked]:bg-control-track');
+    expect(html).not.toContain('h-5');
+    expect(html).not.toContain('min-h-0');
+  });
+
+  it('renders Radix Switch branch with 24x42px target, high-contrast track, and 18px thumb', () => {
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    try {
+      (globalThis as Record<string, unknown>).window = {};
+      (globalThis as Record<string, unknown>).document = {
+        body: { closest: () => null },
+      };
+      let html = '';
+      act(() => {
+        html = renderToStaticMarkup(
+          <Switch checked={false} aria-label="Radix 开关" />,
+        );
+      });
+      expect(html).toContain('data-slot="switch"');
+      expect(html).toContain('h-[24px]');
+      expect(html).toContain('min-h-[24px]');
+      expect(html).toContain('w-[42px]');
+      expect(html).toContain('min-w-[42px]');
+      expect(html).toContain('border-control-border');
+      expect(html).toContain('data-[state=unchecked]:bg-control-track');
+      expect(html).not.toContain('hover:bg-secondary');
+      expect(html).toContain('data-slot="switch-thumb"');
+      expect(html).toContain('size-[18px]');
+      expect(html).toContain('data-[state=checked]:translate-x-[18px]');
+      expect(html).toContain('bg-card');
+    } finally {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  });
+
+  it('enforces 24px minimum target size on Button xs and icon-xs variants', () => {
+    const xsClasses = buttonVariants({ size: 'xs' });
+    const iconXsClasses = buttonVariants({ size: 'icon-xs' });
+    expect(xsClasses).toContain('min-h-[24px]');
+    expect(xsClasses).toContain('min-w-[24px]');
+    expect(iconXsClasses).toContain('min-h-[24px]');
+    expect(iconXsClasses).toContain('min-w-[24px]');
+
+    const html = renderToStaticMarkup(
+      <>
+        <Button size="xs">编辑</Button>
+        <Button size="icon-xs" aria-label="删除">
+          ×
+        </Button>
+      </>,
+    );
+    expect(html).toContain('min-h-[24px]');
+    expect(html).toContain('min-w-[24px]');
+  });
+
+  it('makes ScrollArea viewport keyboard-focusable by default, supports overrides, and uses bg-control-border on ScrollAreaThumb', () => {
+    const defaultHtml = renderToStaticMarkup(
+      <ScrollArea viewportRole="region" viewportAriaLabel="消息列表">
+        <div>消息内容</div>
+      </ScrollArea>,
+    );
+    expect(defaultHtml).toContain('data-slot="scroll-area-viewport"');
+    expect(defaultHtml).toContain('tabindex="0"');
+    expect(defaultHtml).toContain('role="region"');
+    expect(defaultHtml).toContain('aria-label="消息列表"');
+    expect(defaultHtml).toContain('focus-visible:outline-2');
+
+    const optOutHtml = renderToStaticMarkup(
+      <ScrollArea viewportTabIndex={-1}>
+        <button type="button">内部按钮</button>
+      </ScrollArea>,
+    );
+    expect(optOutHtml).toContain('tabindex="-1"');
+
+    // Verify ScrollBar thumb uses bg-control-border instead of bg-border
+    const scrollBarSource = readFileSync(
+      resolve(__dirname, '../components/ui/scroll-area.tsx'),
+      'utf8',
+    );
+    expect(scrollBarSource).toContain('bg-control-border');
+    expect(scrollBarSource).not.toContain('bg-border');
+    expect(ScrollBar).toBeTypeOf('function');
+  });
+
+  it('renders SwarmBoardTab ScrollArea viewport as a keyboard-focusable accessible region', () => {
+    const swarm: SwarmRecord = {
+      id: 'swarm-1',
+      title: '测试蜂群',
+      goal: '验证无障碍滚动区域',
+      status: 'active',
+      mode: 'team',
+      sourceConversationId: 'conv-1',
+      rootWorkspacePath: '/tmp/workspace',
+      coordinatorMemberId: 'member-coord',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+    };
+    const messages: SwarmMessage[] = [
+      {
+        id: 'msg-1',
+        swarmId: 'swarm-1',
+        seq: 1,
+        author: 'coordinator',
+        authorType: 'member',
+        kind: 'post',
+        mentions: [],
+        body: '第一条进度消息',
+        createdAt: '2026-01-01T00:01:00Z',
+      },
+    ];
+    const html = renderToStaticMarkup(
+      <SwarmBoardTab
+        activeSwarm={swarm}
+        members={[]}
+        messages={messages}
+        lastSeq={1}
+        draft=""
+        onDraftChange={() => {}}
+        postingMessage={false}
+        canRefresh={true}
+        canPost={true}
+        onRefresh={() => {}}
+        onInsertMention={() => {}}
+        onPost={() => {}}
+      />,
+    );
+    expect(html).toContain('data-slot="scroll-area-viewport"');
+    expect(html).toContain('tabindex="0"');
+    expect(html).toContain('role="region"');
+    expect(html).toContain('aria-label="蜂群留言板消息流"');
+  });
+});

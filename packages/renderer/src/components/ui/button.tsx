@@ -4,7 +4,7 @@ import { type ComponentPropsWithoutRef, forwardRef } from 'react';
 import { cn } from '@/lib/utils';
 
 export const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[9px] text-[13px] font-medium transition-[background-color,color,border-color,opacity,box-shadow] outline-none select-none disabled:pointer-events-none disabled:opacity-45 [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-3.5 [&_svg]:shrink-0 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2",
+  "inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[9px] text-[13px] font-medium transition-[background-color,color,border-color,opacity,box-shadow] outline-none select-none disabled:pointer-events-none disabled:opacity-45 [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-3.5 [&_svg]:shrink-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring focus-visible:outline-offset-2",
   {
     variants: {
       variant: {
@@ -24,10 +24,10 @@ export const buttonVariants = cva(
       size: {
         default: 'h-8 min-h-8 px-3 py-1.5',
         sm: 'h-7 min-h-7 rounded-[8px] px-2.5 text-xs',
-        xs: 'h-6 min-h-6 rounded-[7px] px-2 text-xs',
+        xs: 'h-[24px] min-h-[24px] min-w-[24px] rounded-[7px] px-2 text-xs',
         icon: 'size-8 min-h-8 p-0',
         'icon-sm': 'size-7 min-h-7 rounded-[8px] p-0',
-        'icon-xs': 'size-6 min-h-6 rounded-[6px] p-0',
+        'icon-xs': 'size-[24px] min-h-[24px] min-w-[24px] rounded-[6px] p-0',
       },
     },
     defaultVariants: {
