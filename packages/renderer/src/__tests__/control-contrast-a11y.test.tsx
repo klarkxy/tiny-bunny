@@ -221,6 +221,15 @@ describe('Control contrast tokens and accessible Switch / Button / ScrollArea pr
     );
     expect(html).toContain('min-h-[24px]');
     expect(html).toContain('min-w-[24px]');
+
+    // Verify icon-xs chip/badge remove buttons do not override size below 24px
+    const chatSource = readFileSync(resolve(__dirname, '../Chat.tsx'), 'utf8');
+    const workersSource = readFileSync(
+      resolve(__dirname, '../components/WorkersConfigPanel.tsx'),
+      'utf8',
+    );
+    expect(chatSource).not.toContain('size-5 min-h-5');
+    expect(workersSource).not.toContain('size-4 min-h-4');
   });
 
   it('makes ScrollArea viewport keyboard-focusable by default, supports overrides, and uses bg-control-border on ScrollAreaThumb', () => {

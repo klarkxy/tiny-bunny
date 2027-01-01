@@ -1255,7 +1255,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                                 disabled={
                                   !concurrencyReady || savingConcurrency
                                 }
-                                className="size-4 min-h-4 rounded-full p-0 text-muted-foreground hover:text-destructive"
+                                className="rounded-full text-muted-foreground hover:text-destructive"
                                 onClick={() => handleRemoveBucketCap(cat, key)}
                               >
                                 ×

@@ -880,7 +880,7 @@ export const Composer = memo(function Composer({
                   <Button
                     variant="ghost"
                     size="icon-xs"
-                    className="size-5 min-h-5 rounded-full"
+                    className="rounded-full"
                     aria-label={`移除附件 ${att.name}`}
                     onClick={() => onRemoveAttachment(att.id)}
                   >
@@ -901,7 +901,7 @@ export const Composer = memo(function Composer({
                   <Button
                     variant="ghost"
                     size="icon-xs"
-                    className="size-5 min-h-5 rounded-full"
+                    className="rounded-full"
                     aria-label={`移除文件夹 ${folder.name}`}
                     onClick={() => onRemoveFolder(folder.id)}
                   >
