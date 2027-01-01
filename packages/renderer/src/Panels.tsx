@@ -19,6 +19,7 @@ import {
   useViewFocusRestore,
 } from './AccessiblePrimitives';
 import type { CliChatDrawerTab } from './CliChatPanels';
+import { Button } from './components/ui/button';
 import { DeliverablesView } from './features/drawer/DeliverablesView';
 import { HistorySearchView } from './features/drawer/HistorySearchView';
 import {
@@ -250,8 +251,13 @@ export const Board = memo(function Board({
   }
 
   return (
-    <aside ref={boardAsideRef} tabIndex={-1} aria-label="看板">
-      <header>
+    <aside
+      ref={boardAsideRef}
+      tabIndex={-1}
+      className="tb-side"
+      aria-label="看板"
+    >
+      <header className="tb-side-head">
         <AccessibleTabs
           items={BOARD_TAB_ITEMS}
           value={tab}
@@ -265,15 +271,16 @@ export const Board = memo(function Board({
           idPrefix={BOARD_TABS_ID_PREFIX}
           panelId={BOARD_TABPANEL_ID}
         />
-        <button
-          type="button"
+        <Button
+          variant="ghost"
+          size="icon"
           className="ml-auto"
           title="收起"
           aria-label="收起看板"
           onClick={() => show()}
         >
-          <X />
-        </button>
+          <X className="size-4" aria-hidden="true" />
+        </Button>
       </header>
 
       <div
@@ -319,21 +326,24 @@ export const Board = memo(function Board({
 
         {tab !== 'miniapps' && (
           <div className="board-cli-shortcuts">
-            <button
-              type="button"
-              className="mini-btn"
+            <Button
+              variant="secondary"
+              size="sm"
               onClick={() => setHistoryOpen(true)}
             >
-              <History size={13} /> 历史 <ChevronRight size={12} />
-            </button>
+              <History className="size-3.5" aria-hidden="true" />
+              <span>历史</span>
+              <ChevronRight className="size-3.5" aria-hidden="true" />
+            </Button>
             {onOpenCliPanel && (
-              <button
-                type="button"
-                className="mini-btn"
+              <Button
+                variant="secondary"
+                size="sm"
                 onClick={() => onOpenCliPanel('usage')}
               >
-                <BarChart3 size={13} /> 用量统计
-              </button>
+                <BarChart3 className="size-3.5" aria-hidden="true" />
+                <span>用量统计</span>
+              </Button>
             )}
           </div>
         )}

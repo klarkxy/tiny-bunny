@@ -1126,7 +1126,7 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
     const backBtn = must(
       findElements(
         container,
-        (el) => el.tagName === 'BUTTON' && el.getAttribute('class') === 'back',
+        (el) => el.tagName === 'BUTTON' && el.className.includes('back'),
       )[0],
       'backBtn',
     );

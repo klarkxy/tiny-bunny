@@ -18,7 +18,7 @@ export function Command({
     <CommandPrimitive
       data-slot="command"
       className={cn(
-        'flex size-full flex-col overflow-hidden rounded-[14px] bg-popover text-popover-foreground',
+        'flex size-full flex-col overflow-hidden rounded-lg bg-popover text-popover-foreground',
         className,
       )}
       {...props}
@@ -73,7 +73,7 @@ export function CommandDialog({
           loop={loop}
           value={value}
           onValueChange={onValueChange}
-          className="rounded-none [&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-[11px] [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-muted-foreground"
+          className="rounded-none [&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-faint"
         >
           {children}
         </Command>
@@ -98,7 +98,7 @@ export function CommandInput({
       <CommandPrimitive.Input
         data-slot="command-input"
         className={cn(
-          'flex h-9 w-full rounded-none border-0 bg-transparent px-0 py-2 text-[13px] text-foreground shadow-none outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50',
+          'flex h-9 w-full rounded-none border-0 bg-transparent px-0 py-2 text-sm text-foreground shadow-none outline-none placeholder:text-faint disabled:cursor-not-allowed disabled:opacity-50',
           className,
         )}
         {...props}
@@ -173,7 +173,7 @@ export function CommandItem({
     <CommandPrimitive.Item
       data-slot="command-item"
       className={cn(
-        "relative flex cursor-pointer select-none items-center gap-2 rounded-[9px] px-2.5 py-2 text-[13px] text-foreground outline-none transition-colors data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-45 data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
+        "relative flex cursor-pointer select-none items-center gap-2 rounded-sm px-2.5 py-2 text-sm text-foreground outline-none transition-colors data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-45 data-[selected=true]:bg-secondary data-[selected=true]:text-foreground [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
         className,
       )}
       {...props}
@@ -189,7 +189,7 @@ export function CommandShortcut({
     <span
       data-slot="command-shortcut"
       className={cn(
-        'ml-auto rounded-[6px] border border-border bg-secondary px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground',
+        'ml-auto rounded-sm border border-border bg-secondary px-1.5 py-0.5 text-xs font-medium text-faint',
         className,
       )}
       {...props}

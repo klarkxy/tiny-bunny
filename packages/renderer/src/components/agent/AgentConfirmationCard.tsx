@@ -105,11 +105,11 @@ export function AgentConfirmationCard({
       </div>
 
       <div className="flex flex-col gap-1">
-        <h3 className="m-0 text-[15px] font-semibold text-foreground">
+        <h3 className="m-0 text-base font-semibold text-foreground">
           {card.action}
         </h3>
         {card.reason && (
-          <p className="text-xs leading-relaxed text-muted-foreground">
+          <p className="m-0 text-xs leading-relaxed text-muted-foreground">
             {card.reason}
           </p>
         )}
@@ -118,7 +118,7 @@ export function AgentConfirmationCard({
       {card.target && (
         <div
           data-slot="agent-confirmation-target"
-          className="max-h-28 overflow-y-auto rounded-[10px] border border-border bg-secondary/70 px-2.5 py-1.5 font-mono text-[11.5px] leading-relaxed break-all whitespace-pre-wrap text-foreground"
+          className="max-h-28 overflow-y-auto rounded-sm border border-border bg-secondary/70 px-2.5 py-1.5 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap text-foreground"
         >
           {card.target}
         </div>
@@ -127,7 +127,7 @@ export function AgentConfirmationCard({
       {card.items && card.items.length > 0 && (
         <ul
           data-slot="agent-confirmation-items"
-          className="m-0 flex max-h-36 flex-col gap-1 overflow-y-auto rounded-[10px] border border-border bg-background/70 px-2.5 py-2 text-xs text-foreground"
+          className="m-0 flex max-h-36 flex-col gap-1 overflow-y-auto rounded-sm border border-border bg-background/70 px-2.5 py-2 text-xs text-foreground"
         >
           {(() => {
             const seen = new Map<string, number>();
@@ -137,7 +137,7 @@ export function AgentConfirmationCard({
               return (
                 <li
                   key={count === 1 ? item : `${item}#${count}`}
-                  className="items-start font-mono text-[11.5px] leading-relaxed break-all whitespace-pre-wrap"
+                  className="items-start font-mono text-xs leading-relaxed break-all whitespace-pre-wrap"
                 >
                   {item}
                 </li>

@@ -12,6 +12,7 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import { X } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { Button } from '@/components/ui/button';
 import type { WorkersBridgeSlice } from '@/components/WorkersConfigPanel';
 import {
   useCliAccountBridge,
@@ -130,51 +131,53 @@ export function SettingsScreen({
   return (
     <aside
       hidden={!visible}
+      className="tb-side"
       aria-label="设置"
       data-testid="settings-screen"
       data-settings-section={activeSection}
     >
-      <header>
-        <strong>设置</strong>
-        <small>本地生效 · 无遥测</small>
-        <button
-          type="button"
+      <header className="tb-side-head">
+        <h3 className="m-0 text-lg font-semibold text-foreground">设置</h3>
+        <span className="text-xs text-faint">本地生效 · 无遥测</span>
+        <Button
+          variant="ghost"
+          size="icon"
           className="ml-auto"
           title="关闭设置"
           aria-label="关闭设置"
           data-testid="settings-close-btn"
           onClick={close}
         >
-          <X />
-        </button>
+          <X className="size-4" aria-hidden="true" />
+        </Button>
       </header>
 
       <div className="settings-shell">
         <nav className="settings-nav" aria-label="设置分节">
           {PRIMARY_NAV_ITEMS.map((item) => (
-            <button
+            <Button
               key={item.id}
-              type="button"
-              className="settings-nav-item"
+              variant="ghost"
+              className="settings-nav-item w-full justify-start text-left aria-[current=page]:bg-card aria-[current=page]:font-semibold aria-[current=page]:text-foreground"
               aria-current={activeSection === item.id ? 'page' : undefined}
               data-settings-nav={item.id}
               data-testid={`settings-nav-${item.id}`}
               onClick={() => handleSelectSection(item.id)}
             >
               {item.label}
-            </button>
+            </Button>
           ))}
           <hr className="settings-nav-divider" />
-          <button
-            type="button"
-            className="settings-nav-item"
+          <Button
+            variant="ghost"
+            className="settings-nav-item w-full justify-start text-left aria-[current=page]:bg-card aria-[current=page]:font-semibold aria-[current=page]:text-foreground"
             aria-current={activeSection === 'advanced' ? 'page' : undefined}
             data-settings-nav="advanced"
             data-testid="settings-nav-advanced"
             onClick={() => handleSelectSection('advanced')}
           >
             高级
-          </button>
+          </Button>
         </nav>
 
         <div className="pages settings settings-page">

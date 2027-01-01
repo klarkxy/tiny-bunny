@@ -25,9 +25,7 @@ export function Section({
     >
       <div className="flex items-center gap-2">
         <div className="min-w-0 flex-1">
-          <h4 className="m-0 text-[13px] font-semibold text-foreground">
-            {title}
-          </h4>
+          <h4 className="m-0 text-xs font-semibold text-faint">{title}</h4>
           {lead && (
             <p className="m-0 mt-0.5 text-xs text-muted-foreground">{lead}</p>
           )}
@@ -57,23 +55,20 @@ export function SettingRow({
   className,
 }: SettingRowProps) {
   return (
-    <div
-      className={cn(
-        'tb-setting-row flex items-center justify-between gap-3 py-2',
-        className,
+    <div className={cn('tb-setting', className)}>
+      {leading && (
+        <div className="shrink-0 text-muted-foreground">{leading}</div>
       )}
-    >
-      {leading && <div className="shrink-0">{leading}</div>}
       <div className="min-w-0 flex-1">
         {htmlFor ? (
           <label
             htmlFor={htmlFor}
-            className="block font-medium text-foreground"
+            className="block text-sm font-medium text-foreground"
           >
             {label}
           </label>
         ) : (
-          <div className="font-medium text-foreground">{label}</div>
+          <div className="text-sm font-medium text-foreground">{label}</div>
         )}
         {description && (
           <div className="mt-0.5 text-xs text-muted-foreground">

@@ -62,7 +62,7 @@ protocol.registerSchemesAsPrivileged([
 
 const LAYOUT_WIDTHS: Record<ShellLayoutMode, number> = {
   narrow: 460,
-  expanded: 860,
+  expanded: 960,
   desk: 1040,
 };
 const DEFAULT_HEIGHT = 780;

@@ -32,14 +32,12 @@ export function Field({
       )}
       {children}
       {hint && !error && (
-        <small className="block text-[11px] text-muted-foreground">
-          {hint}
-        </small>
+        <span className="block text-xs text-muted-foreground">{hint}</span>
       )}
       {error && (
-        <small role="alert" className="block text-[11px] text-destructive">
+        <span role="alert" className="block text-xs text-destructive">
           {error}
-        </small>
+        </span>
       )}
     </div>
   );

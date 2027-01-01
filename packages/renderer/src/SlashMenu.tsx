@@ -1,5 +1,6 @@
 import type { CliSlashCommand } from '@tiny-bunny/shared-contract';
 import { useEffect, useRef } from 'react';
+import { Button } from './components/ui/button';
 
 export interface ParsedSlashDraft {
   readonly mode: 'menu' | 'args';
@@ -140,14 +141,14 @@ export function SlashMenu({
               ? cmd.aliases.map((a) => `/${normalizeCommandName(a)}`).join('、')
               : '';
           return (
-            <button
+            <Button
               key={cmd.id}
-              type="button"
+              variant="ghost"
               role="option"
               aria-selected={active}
               data-active={active ? 'true' : undefined}
               data-unavailable={unavailable ? 'true' : undefined}
-              className="slash-item"
+              className="slash-item font-normal whitespace-normal"
               onMouseEnter={() => onActiveIndexChange(index)}
               onMouseDown={(e) => {
                 // Keep textarea focus intact while clicking an option.
@@ -169,7 +170,7 @@ export function SlashMenu({
                   ? `暂不可用：${cmd.unavailableReason}`
                   : cmd.description}
               </small>
-            </button>
+            </Button>
           );
         })
       )}

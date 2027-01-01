@@ -1,5 +1,6 @@
 import { ArrowLeft, X } from 'lucide-react';
 import type { ReactNode } from 'react';
+import { Button } from '@/components/ui/button';
 
 export interface SidePanelHeaderProps {
   readonly title: ReactNode;
@@ -25,31 +26,39 @@ export function SidePanelHeader({
   closeTestId = 'side-panel-close',
 }: SidePanelHeaderProps) {
   return (
-    <header>
+    <header className="tb-side-head">
       {onBack && (
-        <button
-          type="button"
+        <Button
+          variant="ghost"
+          size="icon"
           title={backLabel}
           aria-label={backLabel}
           onClick={onBack}
         >
-          <ArrowLeft />
-        </button>
+          <ArrowLeft className="size-4" aria-hidden="true" />
+        </Button>
       )}
       {leading}
-      <strong className="truncate">{title}</strong>
-      {subtitle && <small className="shrink-0">{subtitle}</small>}
+      <h3 className="m-0 truncate text-lg font-semibold text-foreground">
+        {title}
+      </h3>
+      {subtitle && (
+        <span className="shrink-0 text-xs text-muted-foreground">
+          {subtitle}
+        </span>
+      )}
       <div className="ml-auto flex items-center gap-1">
         {trailing}
-        <button
-          type="button"
+        <Button
+          variant="ghost"
+          size="icon"
           title={closeLabel}
           aria-label={closeLabel}
           data-testid={closeTestId}
           onClick={onClose}
         >
-          <X />
-        </button>
+          <X className="size-4" aria-hidden="true" />
+        </Button>
       </div>
     </header>
   );

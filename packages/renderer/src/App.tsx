@@ -604,7 +604,17 @@ function LiveApp() {
       <TooltipProvider delayDuration={300}>
         <main
           data-theme={activeTheme}
-          className={`${layoutMode === 'desk' ? 'desk' : layoutMode === 'expanded' ? 'expanded' : ''} ${preview ? 'peek' : ''}`}
+          className={[
+            layoutMode === 'desk'
+              ? 'desk'
+              : layoutMode === 'expanded'
+                ? 'expanded'
+                : '',
+            route.kind === 'settings' ? 'with-settings' : '',
+            preview ? 'peek' : '',
+          ]
+            .filter(Boolean)
+            .join(' ')}
         >
           <ChatScreen
             app={app}
@@ -655,6 +665,12 @@ function LiveApp() {
             onDismissNoticeAndReturn={handleDismissNoticeAndReturn}
             onEnterMiniApp={shellActions.enter}
             onOpenTaskFromFeed={shellActions.handleOpenTaskFromFeed}
+            onOpenArtifact={
+              liveBridge.openArtifact
+                ? shellActions.handleOpenArtifact
+                : undefined
+            }
+            onTellBunny={composerAndCards.handleTellBunny}
             onResolveCard={composerAndCards.handleResolveCard}
             onDismissBtw={slashAndBtw.handleDismissBtw}
             onDraftChange={composerAndCards.handleDraftChange}

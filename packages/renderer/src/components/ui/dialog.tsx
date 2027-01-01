@@ -94,7 +94,7 @@ export const DialogContent = forwardRef<
           scoped
             ? 'absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2'
             : 'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2',
-          'pointer-events-auto z-50 flex w-[min(420px,calc(100%-24px))] max-h-[calc(100%-24px)] flex-col overflow-hidden rounded-[16px] border border-border bg-card text-card-foreground shadow-[0_16px_46px_#30132226] outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95',
+          'pointer-events-auto z-50 flex w-[min(420px,calc(100%-24px))] max-h-[calc(100%-24px)] flex-col overflow-hidden rounded-lg border border-border bg-card text-card-foreground shadow-lg outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95',
           className,
         )}
         {...props}
@@ -103,7 +103,7 @@ export const DialogContent = forwardRef<
         {showCloseButton && (
           <DialogPrimitive.Close
             aria-label="关闭窗口"
-            className="absolute top-2.5 right-2.5 inline-flex size-7 min-h-7 items-center justify-center rounded-[8px] p-0 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-1"
+            className="absolute top-2.5 right-2.5 inline-flex size-7 min-h-7 cursor-pointer items-center justify-center rounded-sm p-0 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-1"
           >
             <X className="size-4" />
           </DialogPrimitive.Close>
@@ -140,7 +140,7 @@ export function DialogTitle({
   return (
     <DialogPrimitive.Title
       data-slot="dialog-title"
-      className={cn('text-[15px] font-semibold text-foreground', className)}
+      className={cn('text-lg font-semibold text-foreground', className)}
       {...props}
     />
   );

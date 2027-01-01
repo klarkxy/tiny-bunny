@@ -87,7 +87,7 @@ export const AlertDialogContent = forwardRef<
           scoped
             ? 'absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2'
             : 'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2',
-          'pointer-events-auto z-50 flex w-[min(360px,calc(100%-24px))] max-h-[calc(100%-24px)] flex-col gap-3 overflow-y-auto rounded-[16px] border border-border bg-card p-5 text-card-foreground shadow-[0_14px_42px_#30132224] outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95',
+          'pointer-events-auto z-50 flex w-[min(380px,calc(100%-24px))] max-h-[calc(100%-24px)] flex-col gap-3 overflow-y-auto rounded-lg border border-border bg-card p-5 text-card-foreground shadow-lg outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95',
           className,
         )}
         {...props}
@@ -129,7 +129,7 @@ export function AlertDialogTitle({
   return (
     <AlertDialogPrimitive.Title
       data-slot="alert-dialog-title"
-      className={cn('text-[15px] font-semibold text-foreground', className)}
+      className={cn('text-lg font-semibold text-foreground', className)}
       {...props}
     />
   );
@@ -142,10 +142,7 @@ export function AlertDialogDescription({
   return (
     <AlertDialogPrimitive.Description
       data-slot="alert-dialog-description"
-      className={cn(
-        'text-[12.5px] leading-relaxed text-muted-foreground',
-        className,
-      )}
+      className={cn('text-sm leading-relaxed text-muted-foreground', className)}
       {...props}
     />
   );
@@ -153,17 +150,28 @@ export function AlertDialogDescription({
 
 export function AlertDialogAction({
   className,
-  variant = 'default',
+  variant = 'primary',
   size = 'sm',
   ...props
 }: ComponentProps<typeof AlertDialogPrimitive.Action> & {
-  readonly variant?: 'default' | 'destructive' | 'soft';
+  readonly variant?:
+    | 'primary'
+    | 'default'
+    | 'destructive'
+    | 'destructive-solid'
+    | 'soft';
   readonly size?: 'default' | 'sm';
 }) {
   return (
     <AlertDialogPrimitive.Action
       data-slot="alert-dialog-action"
-      className={cn(buttonVariants({ variant, size }), className)}
+      className={cn(
+        buttonVariants({
+          variant: variant === 'destructive' ? 'destructive-solid' : variant,
+          size,
+        }),
+        className,
+      )}
       {...props}
     />
   );

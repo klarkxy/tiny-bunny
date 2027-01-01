@@ -1,9 +1,53 @@
 import type { Board as BoardData, MiniApp } from '@tiny-bunny/shared-contract';
-import { ChevronRight, FileText, History, Sheet } from 'lucide-react';
+import { ChevronRight, History, Search } from 'lucide-react';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { FilterChipGroup, type FilterChipItem } from '@/AccessiblePrimitives';
 import { SidePanelHeader } from '@/components/blocks';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible';
+import { resolveArtifactFileBadge } from '@/features/chat/DispatchNoteCard';
+import { cn } from '@/lib/utils';
 import { escapeCssAttrValue, resolveArtifactOpenAction } from './history-types';
+
+export type DrawerCategoryFilter = 'all' | 'doc' | 'file' | 'code';
+
+const DRAWER_CATEGORY_OPTIONS: readonly {
+  readonly id: DrawerCategoryFilter;
+  readonly label: string;
+}[] = [
+  { id: 'all', label: '全部' },
+  { id: 'doc', label: '文档' },
+  { id: 'file', label: '文件' },
+  { id: 'code', label: '代码改动' },
+];
+
+export function matchesDrawerCategory(
+  item: BoardData['library'][number],
+  category: DrawerCategoryFilter,
+): boolean {
+  if (category === 'all') return true;
+  const title = item.title.trim();
+  const combined = `${title} ${item.summary}`.trim();
+  const isCode =
+    /\.(diff|patch|ts|tsx|js|jsx|py|go|rs|css|html|json|yml|yaml|sh)$/iu.test(
+      title,
+    ) || /代码|改动|diff|patch/iu.test(combined);
+  if (category === 'code') return isCode;
+  if (category === 'doc') {
+    return (
+      !isCode &&
+      (item.kind === 'document' ||
+        item.kind === 'table' ||
+        /\.(md|markdown|txt|doc|docx)$/iu.test(title))
+    );
+  }
+  return item.kind === 'file' || item.kind === 'link' || item.kind === 'table';
+}
 
 export interface DeliverablesViewProps {
   readonly board: BoardData;
@@ -30,6 +74,9 @@ export const DeliverablesView = memo(function DeliverablesView({
   onClose,
 }: DeliverablesViewProps) {
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null);
+  const [category, setCategory] = useState<DrawerCategoryFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [evidencesOpen, setEvidencesOpen] = useState(false);
   const asideRef = useRef<HTMLElement | null>(null);
   const focusedLibraryIdRef = useRef<string | null>(null);
 
@@ -101,10 +148,19 @@ export const DeliverablesView = memo(function DeliverablesView({
     return undefined;
   }, [highlightedLibraryId, hasHighlightedArtifact]);
 
+  const categoryFilterItems: FilterChipItem[] = DRAWER_CATEGORY_OPTIONS.map(
+    (opt) => ({
+      id: opt.id,
+      label: opt.label,
+      pressed: category === opt.id,
+      onClick: () => setCategory(opt.id),
+    }),
+  );
+
   const spaceFilterItems: FilterChipItem[] = [
     {
       id: '__all__',
-      label: '全部',
+      label: '全部空间',
       pressed: selectedSpaceId === null,
       onClick: () => setSelectedSpaceId(null),
     },
@@ -116,178 +172,241 @@ export const DeliverablesView = memo(function DeliverablesView({
     })),
   ];
 
-  const visibleLibrary = selectedSpaceId
-    ? board.library.filter((item) => item.spaceId === selectedSpaceId)
-    : board.library;
+  const normalizedTerm = searchQuery.trim().toLowerCase();
+  const visibleLibrary = useMemo(() => {
+    return board.library.filter((item) => {
+      if (selectedSpaceId && item.spaceId !== selectedSpaceId) return false;
+      if (!matchesDrawerCategory(item, category)) return false;
+      if (!normalizedTerm) return true;
+      const haystack =
+        `${item.title} ${item.summary} ${item.spaceName ?? ''}`.toLowerCase();
+      return haystack.includes(normalizedTerm);
+    });
+  }, [board.library, selectedSpaceId, category, normalizedTerm]);
+
   const deliverables = visibleLibrary.filter(
     (item) => item.role !== 'evidence',
   );
   const evidences = visibleLibrary.filter((item) => item.role === 'evidence');
 
-  const renderItem = (item: BoardData['library'][number]) => {
+  const renderCard = (item: BoardData['library'][number]) => {
     const openAction = resolveArtifactOpenAction(item, miniappsById);
     const unavailable = openAction.kind === 'unavailable';
-    const body = (
-      <>
-        {item.kind === 'table' ? <Sheet /> : <FileText />}
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <strong className="truncate">{item.title}</strong>
-            {item.spaceName && (
-              <span className="provider-badge">{item.spaceName}</span>
-            )}
-            {item.fileStatus === 'missing' && (
-              <span className="provider-badge">文件已失效</span>
-            )}
-            {item.fileStatus === 'unavailable' && (
-              <span className="provider-badge">不可访问</span>
-            )}
-          </div>
-          <p>
-            {unavailable
-              ? item.unavailableReason || item.summary
-              : item.summary}
-          </p>
-        </div>
-      </>
-    );
     const isHighlighted = highlightedLibraryId === item.id;
     const highlightedAttr = isHighlighted ? 'true' : undefined;
+    const fileBadge = resolveArtifactFileBadge(item.title, item.kind);
+    const timestamp = item.createdAt.slice(0, 16).replace('T', ' ');
 
-    return openAction.kind === 'miniapp' ? (
-      <button
-        type="button"
-        className="row"
+    return (
+      <article
         key={item.id}
+        tabIndex={-1}
+        className="tb-drawer-item"
+        data-testid="drawer-deliverable-card"
         data-library-id={item.id}
         data-library-highlighted={highlightedAttr}
-        onClick={() => {
-          onClearHighlightedLibraryId?.();
-          if (onOpenArtifact) {
-            void onOpenArtifact(item.id, 'miniapp');
-          } else {
-            enter(openAction.app);
-          }
-        }}
       >
-        {body}
-        <ChevronRight className="ml-auto" />
-      </button>
-    ) : (
-      <details
-        key={item.id}
-        open={isHighlighted}
-        onToggle={(e) => {
-          if (isHighlighted && !e.currentTarget.open) {
-            onClearHighlightedLibraryId?.();
-          }
-        }}
-      >
-        <summary
-          className="row"
-          data-library-id={item.id}
-          data-library-highlighted={highlightedAttr}
-        >
-          {body}
-          <ChevronRight className="ml-auto" />
-        </summary>
-        <div style={{ padding: '6px 4px 12px' }}>
-          <p className="account-hint">
+        <div className="flex items-start justify-between gap-2">
+          <div className="tb-file-ico" aria-hidden="true">
+            {fileBadge}
+          </div>
+          <div className="flex flex-wrap justify-end gap-1">
+            {item.spaceName && (
+              <Badge variant="secondary">{item.spaceName}</Badge>
+            )}
+            {item.fileStatus === 'missing' && (
+              <Badge variant="destructive">文件已失效</Badge>
+            )}
+            {item.fileStatus === 'unavailable' && (
+              <Badge variant="warning">不可访问</Badge>
+            )}
+          </div>
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-sm font-medium text-foreground">
+            {item.title}
+          </div>
+          <p className="m-0 mt-1 line-clamp-2 text-xs text-muted-foreground">
             {unavailable
               ? item.unavailableReason || '文件已移动、删除或超出已授权目录。'
               : item.summary || '暂无详细摘要。'}
-            {' · '}
-            {item.createdAt.slice(0, 16).replace('T', ' ')}
           </p>
-          <div className="account-actions" style={{ marginTop: 6 }}>
-            {openAction.kind === 'link' && onOpenArtifact && (
-              <button
-                type="button"
-                className="mini-btn primary-soft"
-                aria-label={`打开链接「${item.title}」`}
-                onClick={() => void onOpenArtifact(item.id, 'link')}
-              >
-                打开链接
-              </button>
-            )}
-            {openAction.kind === 'system' && onOpenArtifact && (
-              <button
-                type="button"
-                className="mini-btn primary-soft"
-                aria-label={`打开文件「${item.title}」`}
-                onClick={() => void onOpenArtifact(item.id, 'system')}
-              >
-                打开文件
-              </button>
-            )}
-            {onTellBunny && (
-              <button
-                type="button"
-                className="mini-btn"
-                aria-label={`将「${item.title}」交给 Bunny`}
-                onClick={() =>
-                  onTellBunny(`请帮我处理抽屉里的成果「${item.title}」：`)
-                }
-              >
-                交给 Bunny
-              </button>
-            )}
-          </div>
+          <div className="mt-1 text-xs text-faint">{timestamp}</div>
         </div>
-      </details>
+
+        <div className="mt-auto flex flex-wrap items-center gap-1.5 pt-1">
+          {openAction.kind === 'miniapp' && (
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-label={`用 ${openAction.app.name} 打开「${item.title}」`}
+              onClick={() => {
+                onClearHighlightedLibraryId?.();
+                if (onOpenArtifact) {
+                  void onOpenArtifact(item.id, 'miniapp');
+                } else {
+                  enter(openAction.app);
+                }
+              }}
+            >
+              打开
+            </Button>
+          )}
+          {openAction.kind === 'link' && onOpenArtifact && (
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-label={`打开链接「${item.title}」`}
+              onClick={() => {
+                onClearHighlightedLibraryId?.();
+                void onOpenArtifact(item.id, 'link');
+              }}
+            >
+              打开链接
+            </Button>
+          )}
+          {openAction.kind === 'system' && onOpenArtifact && (
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-label={`打开文件「${item.title}」`}
+              onClick={() => {
+                onClearHighlightedLibraryId?.();
+                void onOpenArtifact(item.id, 'system');
+              }}
+            >
+              打开文件
+            </Button>
+          )}
+          {onTellBunny && (
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label={`将「${item.title}」交给 Bunny`}
+              onClick={() =>
+                onTellBunny(`请帮我处理抽屉里的成果「${item.title}」：`)
+              }
+            >
+              交给 Bunny
+            </Button>
+          )}
+        </div>
+      </article>
     );
   };
+
+  const hasActiveFilter =
+    Boolean(selectedSpaceId) || category !== 'all' || normalizedTerm.length > 0;
 
   return (
     <aside
       ref={asideRef}
       tabIndex={-1}
+      className="tb-side"
       aria-label="抽屉"
       data-testid="drawer-library-view"
     >
       <SidePanelHeader title="抽屉" onClose={onClose} closeLabel="关闭抽屉" />
-      <div className="pages">
-        {spaceFilters.length > 0 && (
-          <FilterChipGroup label="按空间筛选" items={spaceFilterItems} />
-        )}
+      <div className="pages flex flex-col gap-3">
+        <label className="tb-search">
+          <Search className="size-4 shrink-0" aria-hidden="true" />
+          <input
+            type="search"
+            aria-label="搜索交付物"
+            placeholder="找交付物"
+            data-testid="drawer-search-input"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+        </label>
+
+        <div className="flex flex-col gap-2">
+          <FilterChipGroup
+            label="按类型筛选"
+            className="tb-chips"
+            items={categoryFilterItems}
+          />
+          {spaceFilters.length > 0 && (
+            <FilterChipGroup
+              label="按空间筛选"
+              className="tb-chips"
+              items={spaceFilterItems}
+            />
+          )}
+        </div>
 
         {visibleLibrary.length === 0 ? (
-          <p className="account-hint">
-            {selectedSpaceId
-              ? '当前空间下还没有成果。'
-              : '抽屉里还没有成果。任务产出的文档、表格或可编辑作品会收纳在这里。'}
-          </p>
+          <div className="tb-card">
+            <p className="account-hint">
+              {hasActiveFilter
+                ? '没有匹配的成果，试试切换筛选条件或搜索关键词。'
+                : '抽屉里还没有成果。任务产出的文档、表格或可编辑作品会收纳在这里。'}
+            </p>
+          </div>
         ) : (
           <>
-            {deliverables.map(renderItem)}
+            {deliverables.length > 0 && (
+              <div
+                className="tb-drawer-grid"
+                data-testid="drawer-deliverables-grid"
+              >
+                {deliverables.map(renderCard)}
+              </div>
+            )}
+
             {evidences.length > 0 && (
-              <details style={{ marginTop: 8 }}>
-                <summary
-                  className="account-hint"
-                  style={{ cursor: 'pointer', padding: '4px 0' }}
-                >
-                  验证证据（{evidences.length}）
-                </summary>
-                {evidences.map(renderItem)}
-              </details>
+              <Collapsible open={evidencesOpen} onOpenChange={setEvidencesOpen}>
+                <CollapsibleTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="w-full justify-start px-1 text-faint"
+                  >
+                    <ChevronRight
+                      className={cn(
+                        'size-3.5 transition-transform',
+                        evidencesOpen && 'rotate-90',
+                      )}
+                      aria-hidden="true"
+                    />
+                    <span>验证证据（{evidences.length}）</span>
+                  </Button>
+                </CollapsibleTrigger>
+                <CollapsibleContent className="mt-2">
+                  <div className="tb-drawer-grid">
+                    {evidences.map(renderCard)}
+                  </div>
+                </CollapsibleContent>
+              </Collapsible>
             )}
           </>
         )}
 
         <div className="board-cli-shortcuts">
-          <button
-            type="button"
-            className="row w-full"
+          <Button
+            variant="ghost"
+            className="tb-list-row h-auto w-full justify-start"
             data-testid="drawer-open-history-btn"
             onClick={onOpenHistory}
           >
-            <History size={16} aria-hidden="true" />
+            <History
+              className="size-4 shrink-0 text-muted-foreground"
+              aria-hidden="true"
+            />
             <div className="min-w-0 flex-1 text-left">
-              <strong>找以前的对话</strong>
-              <p>在纯净历史里搜原话和最终答复</p>
+              <div className="text-sm font-medium text-foreground">
+                找以前的对话
+              </div>
+              <div className="text-xs text-muted-foreground">
+                在纯净历史里搜原话和最终答复
+              </div>
             </div>
-            <ChevronRight className="ml-auto" />
-          </button>
+            <ChevronRight
+              className="ml-auto size-4 shrink-0 text-faint"
+              aria-hidden="true"
+            />
+          </Button>
         </div>
       </div>
     </aside>
