@@ -5,7 +5,8 @@ import { promisify } from 'node:util';
 const execFileDefaultAsync = promisify(execFile);
 
 const WIN32_DRIVE_ROOT_RE = /^[A-Za-z]:[\\/]/u;
-const TASKKILL_TIMEOUT_MS = 10_000;
+const DEFAULT_TASKKILL_TIMEOUT_MS = 10_000;
+const MAX_TASKKILL_FALLBACK_BUFFER_MS = 300;
 
 export type ProcessTreeChild = Pick<
   ChildProcess,
@@ -20,6 +21,7 @@ export interface ProcessTreeExecOptions {
 export interface ProcessTreeSignalDeps {
   readonly platform?: NodeJS.Platform;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly taskkillTimeoutMs?: number;
   readonly execFileAsync?: (
     file: string,
     args: readonly string[],
@@ -29,6 +31,58 @@ export interface ProcessTreeSignalDeps {
     pid: number,
     signal?: NodeJS.Signals | number,
   ) => boolean;
+}
+
+/**
+ * Computes a `taskkill.exe` timeout strictly shorter than the caller's exit-wait window,
+ * reserving a small buffer for `child.kill('SIGKILL')` fallback and `'exit'` event delivery.
+ */
+export function computeTaskkillTimeoutMs(
+  killWaitMs: number,
+  overrideTimeoutMs?: number,
+): number {
+  const safeWaitMs = Math.max(1, Math.floor(killWaitMs));
+  const fallbackBufferMs = Math.min(
+    MAX_TASKKILL_FALLBACK_BUFFER_MS,
+    Math.floor(safeWaitMs / 3),
+  );
+  const maxTaskkillMs = Math.max(1, safeWaitMs - fallbackBufferMs);
+  if (
+    overrideTimeoutMs !== undefined &&
+    Number.isFinite(overrideTimeoutMs) &&
+    overrideTimeoutMs > 0
+  ) {
+    return Math.min(Math.floor(overrideTimeoutMs), maxTaskkillMs);
+  }
+  return maxTaskkillMs;
+}
+
+async function execFileWithTimeout(
+  execFileImpl: NonNullable<ProcessTreeSignalDeps['execFileAsync']>,
+  file: string,
+  args: readonly string[],
+  options: ProcessTreeExecOptions,
+): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const execPromise = Promise.resolve().then(() =>
+    execFileImpl(file, args, options),
+  );
+  // Prevent unhandled rejection if the timeout wins the race and execPromise rejects later.
+  execPromise.catch(() => {});
+  try {
+    return await Promise.race([
+      execPromise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new Error(`taskkill.exe timed out after ${options.timeout}ms`),
+          );
+        }, options.timeout);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function getEnvCaseInsensitive(
@@ -127,18 +181,25 @@ export async function terminateProcessTree(
   if (platform === 'win32') {
     if (typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
       const execFileImpl = deps?.execFileAsync ?? execFileDefaultAsync;
+      const taskkillTimeoutMs =
+        deps?.taskkillTimeoutMs !== undefined &&
+        Number.isFinite(deps.taskkillTimeoutMs) &&
+        deps.taskkillTimeoutMs > 0
+          ? Math.floor(deps.taskkillTimeoutMs)
+          : DEFAULT_TASKKILL_TIMEOUT_MS;
       try {
-        await execFileImpl(
+        await execFileWithTimeout(
+          execFileImpl,
           resolveWindowsTaskkillPath(deps?.env),
           ['/PID', String(pid), '/T', '/F'],
           {
             windowsHide: true,
-            timeout: TASKKILL_TIMEOUT_MS,
+            timeout: taskkillTimeoutMs,
           },
         );
         return;
       } catch {
-        // Fall back to direct child kill below if taskkill.exe fails.
+        // Fall back to direct child kill below if taskkill.exe fails or times out.
       }
     }
     if (isChildStillRunning(child)) {

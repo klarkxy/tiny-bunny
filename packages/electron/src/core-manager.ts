@@ -200,6 +200,7 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import { buildCoreChildEnv } from './env-guard.ts';
 import {
+  computeTaskkillTimeoutMs,
   type ProcessTreeSignalDeps,
   signalPosixProcessTree,
   terminateProcessTree,
@@ -349,9 +350,11 @@ function parseCoreHttpErrorBody(
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
 const DEFAULT_STARTUP_TIMEOUT_MS = 25_000;
+const SHUTDOWN_REQUEST_TIMEOUT_MS = 2_000;
 const SHUTDOWN_SIGTERM_DELAY_MS = 1_200;
 const SHUTDOWN_WAIT_MS = 5_000;
-const SHUTDOWN_FINAL_WAIT_MS = 1_500;
+const SHUTDOWN_FINAL_WAIT_MS = 2_000;
+const SHUTDOWN_TOTAL_BUDGET_MS = 7_500;
 const RETRYABLE_TRANSPORT_ERROR_CODES = new Set([
   'ECONNREFUSED',
   'ECONNRESET',
@@ -717,30 +720,51 @@ export async function terminateChildAndWait(
     const onExit = () => finish(true);
     child.once('exit', onExit);
 
-    if (platform === 'win32') {
-      // On Windows, `child.kill('SIGTERM')` maps to TerminateProcess on the single PID
-      // and would orphan descendants. Terminate the entire process tree directly.
+    const startForcedTermination = () => {
+      if (settled) return;
+      if (child.exitCode !== null || child.signalCode !== null) {
+        finish(true);
+        return;
+      }
       forcedTermination = true;
-      void terminateProcessTree(child, options?.processTreeDeps);
+      const alignedDeps: ProcessTreeSignalDeps = {
+        ...options?.processTreeDeps,
+        platform,
+        taskkillTimeoutMs: computeTaskkillTimeoutMs(
+          killMs,
+          options?.processTreeDeps?.taskkillTimeoutMs,
+        ),
+      };
+      const startedAt = performance.now();
       finalTimer = setTimeout(() => {
         finish(child.exitCode !== null || child.signalCode !== null);
       }, killMs);
       finalTimer.unref();
+
+      void terminateProcessTree(child, alignedDeps).finally(() => {
+        if (settled) return;
+        if (child.exitCode !== null || child.signalCode !== null) {
+          finish(true);
+          return;
+        }
+        if (performance.now() - startedAt >= killMs) {
+          finish(false);
+        }
+      });
+    };
+
+    if (platform === 'win32') {
+      // On Windows, `child.kill('SIGTERM')` maps to TerminateProcess on the single PID
+      // and would orphan descendants. Terminate the entire process tree directly.
+      startForcedTermination();
       return;
     }
 
     signalPosixProcessTree(child, 'SIGTERM', options?.processTreeDeps);
     killTimer = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) {
-        forcedTermination = true;
-        void terminateProcessTree(child, options?.processTreeDeps);
-      }
+      startForcedTermination();
     }, graceMs);
     killTimer.unref();
-    finalTimer = setTimeout(() => {
-      finish(child.exitCode !== null || child.signalCode !== null);
-    }, graceMs + killMs);
-    finalTimer.unref();
   });
 
   if (
@@ -3729,6 +3753,7 @@ export class CoreManager {
    */
   async stop(options?: {
     readonly platform?: NodeJS.Platform;
+    readonly totalBudgetMs?: number;
     readonly shutdownWaitMs?: number;
     readonly sigtermDelayMs?: number;
     readonly finalWaitMs?: number;
@@ -3753,6 +3778,7 @@ export class CoreManager {
       return;
     }
 
+    const stopStartedAt = performance.now();
     let shutdownRequestSucceeded = false;
     if (descriptor) {
       try {
@@ -3761,7 +3787,7 @@ export class CoreManager {
           'POST',
           '/v1/shutdown',
           {},
-          2_000,
+          SHUTDOWN_REQUEST_TIMEOUT_MS,
         );
         shutdownRequestSucceeded = true;
       } catch {
@@ -3781,9 +3807,26 @@ export class CoreManager {
       options?.processTreeDeps || options?.platform
         ? { ...options?.processTreeDeps, platform }
         : undefined;
-    const shutdownWaitMs = options?.shutdownWaitMs ?? SHUTDOWN_WAIT_MS;
+
+    // Account for time already spent awaiting POST /v1/shutdown using a monotonic clock
+    // so total stop() duration stays strictly under shutdownCoreWithTimeout's 8,000ms ceiling.
+    const totalBudgetMs = options?.totalBudgetMs ?? SHUTDOWN_TOTAL_BUDGET_MS;
+    const elapsedMs = Math.max(0, performance.now() - stopStartedAt);
+    const remainingBudgetMs = Math.max(0, totalBudgetMs - elapsedMs);
+    const requestedFinalWaitMs = options?.finalWaitMs ?? SHUTDOWN_FINAL_WAIT_MS;
+    const effectiveFinalWaitMs = Math.max(
+      1,
+      Math.min(requestedFinalWaitMs, remainingBudgetMs),
+    );
+    const requestedShutdownWaitMs = options?.shutdownWaitMs ?? SHUTDOWN_WAIT_MS;
+    const effectiveShutdownWaitMs = Math.max(
+      0,
+      Math.min(
+        requestedShutdownWaitMs,
+        remainingBudgetMs - effectiveFinalWaitMs,
+      ),
+    );
     const sigtermDelayMs = options?.sigtermDelayMs ?? SHUTDOWN_SIGTERM_DELAY_MS;
-    const finalWaitMs = options?.finalWaitMs ?? SHUTDOWN_FINAL_WAIT_MS;
 
     let forcedTermination = false;
 
@@ -3806,20 +3849,49 @@ export class CoreManager {
 
       child.once('exit', onExit);
 
-      if (!shutdownRequestSucceeded) {
-        // /v1/shutdown failed or no descriptor was available; terminate the process tree immediately.
+      const startForcedTermination = () => {
+        if (settled) return;
+        if (child.exitCode !== null || child.signalCode !== null) {
+          finish(true);
+          return;
+        }
         forcedTermination = true;
-        void terminateProcessTree(child, processTreeDeps);
+        const alignedDeps: ProcessTreeSignalDeps = {
+          ...processTreeDeps,
+          platform,
+          taskkillTimeoutMs: computeTaskkillTimeoutMs(
+            effectiveFinalWaitMs,
+            processTreeDeps?.taskkillTimeoutMs,
+          ),
+        };
+        const startedAt = performance.now();
         finalTimer = setTimeout(() => {
           finish(child.exitCode !== null || child.signalCode !== null);
-        }, finalWaitMs);
+        }, effectiveFinalWaitMs);
+
+        void terminateProcessTree(child, alignedDeps).finally(() => {
+          if (settled) return;
+          if (child.exitCode !== null || child.signalCode !== null) {
+            finish(true);
+            return;
+          }
+          if (performance.now() - startedAt >= effectiveFinalWaitMs) {
+            finish(false);
+          }
+        });
+      };
+
+      if (!shutdownRequestSucceeded || effectiveShutdownWaitMs <= 0) {
+        // /v1/shutdown failed, no descriptor was available, or the grace budget is exhausted;
+        // terminate the process tree immediately.
+        startForcedTermination();
         return;
       }
 
       // On POSIX, send SIGTERM to the process group after a brief grace window if Core
       // hasn't exited yet. On Windows, skip SIGTERM because Node.js maps it to
       // TerminateProcess, which would hard-kill Core before workers.close() and ipc.json cleanup.
-      if (platform !== 'win32') {
+      if (platform !== 'win32' && sigtermDelayMs < effectiveShutdownWaitMs) {
         graceTimer = setTimeout(() => {
           if (child.exitCode === null && child.signalCode === null) {
             signalPosixProcessTree(child, 'SIGTERM', processTreeDeps);
@@ -3828,15 +3900,8 @@ export class CoreManager {
       }
 
       killTimer = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
-          forcedTermination = true;
-          void terminateProcessTree(child, processTreeDeps);
-        }
-      }, shutdownWaitMs);
-
-      finalTimer = setTimeout(() => {
-        finish(child.exitCode !== null || child.signalCode !== null);
-      }, shutdownWaitMs + finalWaitMs);
+        startForcedTermination();
+      }, effectiveShutdownWaitMs);
     });
 
     if (

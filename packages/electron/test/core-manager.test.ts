@@ -21,6 +21,7 @@ import {
   terminateChildAndWait,
 } from '../src/core-manager.ts';
 import {
+  computeTaskkillTimeoutMs,
   resolveWindowsTaskkillPath,
   signalPosixProcessTree,
   terminateProcessTree,
@@ -1716,6 +1717,202 @@ describe('CoreManager Windows shutdown budget and process-tree fallback kill', (
     ]);
     assert.equal(taskkillCalls[0]?.windowsHide, true);
     assert.equal(existsSync(ipcPath), false);
+  });
+
+  it('CoreManager.stop() subtracts POST /v1/shutdown elapsed time from the total monotonic shutdown budget', async () => {
+    const dataDir = makeDataDir();
+    const fakeChild = new FakeChildProcess(82_820);
+    let taskkillInvokedAt: number | undefined;
+
+    const srv = await startMockCoreServer({
+      ownerToken: 'tok-win-budget',
+      onRequest: (req, res, url) => {
+        if (req.method === 'POST' && url.pathname === '/v1/shutdown') {
+          // Simulate a slow /v1/shutdown response consuming ~220ms of the budget.
+          setTimeout(() => {
+            res.writeHead(202, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true }));
+          }, 220);
+          return true;
+        }
+        return false;
+      },
+    });
+    cleanupServers.push(srv);
+
+    const descriptor = {
+      schemaVersion: 1 as const,
+      pid: fakeChild.pid,
+      origin: `http://127.0.0.1:${srv.port}`,
+      port: srv.port,
+      ownerToken: 'tok-win-budget',
+    };
+    writeFileSync(
+      path.join(dataDir, 'ipc.json'),
+      JSON.stringify(descriptor),
+      'utf8',
+    );
+
+    const cm = new CoreManager({ dataDir });
+    attachOwnedSidecarForTest(
+      cm,
+      fakeChild as unknown as ChildProcess,
+      descriptor,
+    );
+
+    const startedAt = performance.now();
+    await cm.stop({
+      platform: 'win32',
+      totalBudgetMs: 600,
+      shutdownWaitMs: 500,
+      finalWaitMs: 180,
+      processTreeDeps: {
+        platform: 'win32',
+        execFileAsync: async () => {
+          taskkillInvokedAt = performance.now() - startedAt;
+          fakeChild.simulateExit(1, null);
+        },
+      },
+    });
+    const totalElapsedMs = performance.now() - startedAt;
+
+    assert.ok(
+      taskkillInvokedAt !== undefined,
+      'taskkill.exe must be invoked when Core ignores shutdown',
+    );
+    // Without monotonic budget clamping, taskkill would fire at ~220 + 500 = 720ms.
+    // With clamping (600 - 220 - 180 = 200ms grace), it fires around ~420ms.
+    assert.ok(
+      taskkillInvokedAt < 580,
+      `expected monotonic budget to clamp grace window before 580ms, got ${Math.round(taskkillInvokedAt)}ms`,
+    );
+    assert.ok(
+      totalElapsedMs < 650,
+      `expected total stop() duration to stay within budget, got ${Math.round(totalElapsedMs)}ms`,
+    );
+    assert.equal(existsSync(path.join(dataDir, 'ipc.json')), false);
+  });
+
+  it('on win32, terminateChildAndWait aligns taskkill timeout below killMs so hung taskkill falls back to SIGKILL and cleans ipc.json', async () => {
+    const dataDir = makeDataDir();
+    const ipcPath = path.join(dataDir, 'ipc.json');
+    const fakeChild = new FakeChildProcess(83_830);
+    fakeChild.kill = (signal) => {
+      fakeChild.killCalls.push(signal);
+      if (signal === 'SIGKILL') {
+        fakeChild.simulateExit(1, 'SIGKILL');
+      }
+      return true;
+    };
+    writeFileSync(
+      ipcPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: fakeChild.pid,
+        origin: 'http://127.0.0.1:43212',
+        port: 43212,
+        ownerToken: 'tok-hang-abort',
+      }),
+      'utf8',
+    );
+
+    const observedTimeouts: number[] = [];
+    const killMs = 240;
+    const exited = await terminateChildAndWait(
+      fakeChild as unknown as ChildProcess,
+      500,
+      killMs,
+      {
+        ipcPath,
+        expectedPid: fakeChild.pid,
+        expectedOwnerToken: 'tok-hang-abort',
+        processTreeDeps: {
+          platform: 'win32',
+          execFileAsync: async (_file, _args, options) => {
+            observedTimeouts.push(options.timeout);
+            // Simulate a hung taskkill.exe that never resolves on its own.
+            await new Promise<void>(() => {});
+          },
+        },
+      },
+    );
+
+    assert.equal(exited, true);
+    assert.deepEqual(observedTimeouts, [computeTaskkillTimeoutMs(killMs)]);
+    assert.ok(
+      (observedTimeouts[0] ?? 0) < killMs,
+      'taskkill timeout must be strictly shorter than killMs wait window',
+    );
+    assert.deepEqual(fakeChild.killCalls, ['SIGKILL']);
+    assert.equal(existsSync(ipcPath), false);
+  });
+
+  it('on win32, CoreManager.stop() aligns taskkill timeout below finalWaitMs so hung taskkill falls back to SIGKILL without false timeout error', async () => {
+    const dataDir = makeDataDir();
+    const fakeChild = new FakeChildProcess(84_840);
+    fakeChild.kill = (signal) => {
+      fakeChild.killCalls.push(signal);
+      if (signal === 'SIGKILL') {
+        fakeChild.simulateExit(1, 'SIGKILL');
+      }
+      return true;
+    };
+
+    const srv = await startMockCoreServer({
+      ownerToken: 'tok-hang-stop',
+      onRequest: (req, res, url) => {
+        if (req.method === 'POST' && url.pathname === '/v1/shutdown') {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'shutdown failed' }));
+          return true;
+        }
+        return false;
+      },
+    });
+    cleanupServers.push(srv);
+
+    const descriptor = {
+      schemaVersion: 1 as const,
+      pid: fakeChild.pid,
+      origin: `http://127.0.0.1:${srv.port}`,
+      port: srv.port,
+      ownerToken: 'tok-hang-stop',
+    };
+    writeFileSync(
+      path.join(dataDir, 'ipc.json'),
+      JSON.stringify(descriptor),
+      'utf8',
+    );
+
+    const cm = new CoreManager({ dataDir });
+    attachOwnedSidecarForTest(
+      cm,
+      fakeChild as unknown as ChildProcess,
+      descriptor,
+    );
+
+    const observedTimeouts: number[] = [];
+    const finalWaitMs = 240;
+    await cm.stop({
+      platform: 'win32',
+      finalWaitMs,
+      processTreeDeps: {
+        platform: 'win32',
+        execFileAsync: async (_file, _args, options) => {
+          observedTimeouts.push(options.timeout);
+          // Simulate a hung taskkill.exe that never resolves on its own.
+          await new Promise<void>(() => {});
+        },
+      },
+    });
+
+    assert.deepEqual(observedTimeouts, [computeTaskkillTimeoutMs(finalWaitMs)]);
+    assert.ok(
+      (observedTimeouts[0] ?? 0) < finalWaitMs,
+      'taskkill timeout must be strictly shorter than finalWaitMs wait window',
+    );
+    assert.deepEqual(fakeChild.killCalls, ['SIGKILL']);
+    assert.equal(existsSync(path.join(dataDir, 'ipc.json')), false);
   });
 
   it('CoreManager.stop() never terminates an externally managed Core daemon (ownedSidecar = false)', async () => {
