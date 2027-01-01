@@ -254,13 +254,18 @@ async function runGit(
   readonly stderr: string;
 }> {
   try {
-    const { stdout } = await execFileAsync('git', [...args], {
-      cwd,
-      env: buildSanitizedGitEnv(),
-      encoding: 'utf8',
-      windowsHide: true,
-      maxBuffer,
-    });
+    // WP-A3: Disable untrusted repo fsmonitor hooks on every git invocation.
+    const { stdout } = await execFileAsync(
+      'git',
+      ['-c', 'core.fsmonitor=false', ...args],
+      {
+        cwd,
+        env: buildSanitizedGitEnv(),
+        encoding: 'utf8',
+        windowsHide: true,
+        maxBuffer,
+      },
+    );
     return { ok: true, status: 0, stdout: stdout.trim(), stderr: '' };
   } catch (error) {
     const err = error as {

@@ -32,6 +32,7 @@ import {
 import { createTinyBunnyRuntimeHost } from './runtime-host.js';
 import type { RunnableCliModelCatalog } from './server/cli-account-service.js';
 import { startCoreServer } from './server/http-server.js';
+import { HttpError } from './server/validation.js';
 import {
   assertBroadcastAllowed,
   assertNoIdentitySpoofFields,
@@ -5996,6 +5997,195 @@ async function testWpCSwarmStateMachineLimitsAndReflow(
   }
 }
 
+async function testWpA3SwarmModelAndEffortValidation(
+  rootDir: string,
+): Promise<void> {
+  const dir = path.join(rootDir, 'suite15-wp-a3');
+  const repoDir = path.join(dir, 'repo');
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(path.join(repoDir, 'README.md'), 'hello\n', 'utf8');
+
+  const { workerService } = createTestWorkerService(dir);
+  const driver = createMockWorkerDriver('builtin', async (req) => ({
+    runId: req.runId,
+    status: 'completed',
+    text: `ok:${req.target.kind === 'builtin' ? (req.target.effort ?? 'none') : 'ext'}`,
+  }));
+  const swarm = new SwarmService({
+    dataDir: dir,
+    workerService,
+    getDefaultWorkspaceDir: () => repoDir,
+    builtinDriverOverride: driver,
+    autoStartMonitor: false,
+  });
+  try {
+    // 1. startSwarm rejects leading-'-' model, whitespace/control model, leading-'-' reasoningEffort, and invalid effort enum
+    for (const badEffort of [
+      '--evil',
+      '-x',
+      'highest',
+      'ultra',
+      'bad effort!',
+    ]) {
+      await assert.rejects(
+        () =>
+          swarm.startSwarm({
+            mode: 'direct-worker',
+            goal: 'Reject bad effort',
+            reasoningEffort: badEffort,
+          }),
+        (err: unknown) =>
+          err instanceof HttpError &&
+          err.status === 400 &&
+          err.code === 'VALIDATION_ERROR',
+        `startSwarm must reject reasoningEffort=${JSON.stringify(badEffort)}`,
+      );
+    }
+    for (const badModel of [
+      '--evil',
+      '--evil/gpt-5',
+      'openai/--evil',
+      'openai/gpt 5',
+      'openai/gpt-5\nevil',
+    ]) {
+      await assert.rejects(
+        () =>
+          swarm.startSwarm({
+            mode: 'direct-worker',
+            goal: 'Reject bad model',
+            model: badModel,
+          }),
+        (err: unknown) =>
+          err instanceof HttpError &&
+          err.status === 400 &&
+          err.code === 'VALIDATION_ERROR',
+        `startSwarm must reject model=${JSON.stringify(badModel)}`,
+      );
+    }
+
+    // 2. Valid effort enum ('xhigh') works cleanly on startSwarm
+    const team = await swarm.startSwarm({
+      mode: 'team',
+      title: 'WP-A3 Effort Validation',
+      goal: 'Validate swarm API & tool effort and model checks',
+      reasoningEffort: 'xhigh',
+    });
+    await swarm.waitForIdle(3_000);
+
+    // 3. addMembers & switchMemberModel reject invalid effort & leading-'-' model
+    await assert.rejects(
+      () =>
+        swarm.addMembers(team.swarm.id, {
+          name: 'bad-eff-leaf',
+          brief: 'test',
+          reasoningEffort: '--evil',
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+    );
+    await assert.rejects(
+      () =>
+        swarm.addMembers(team.swarm.id, {
+          name: 'bad-mod-leaf',
+          brief: 'test',
+          model: 'openai/--evil',
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+    );
+
+    const added = await swarm.addMembers(team.swarm.id, {
+      name: 'leaf-a3',
+      brief: 'valid leaf',
+      reasoningEffort: 'minimal',
+      workspace: 'inherit',
+    });
+    await swarm.waitForIdle(3_000);
+    const leaf = added.members[0];
+    assert.ok(leaf);
+
+    await assert.rejects(
+      () =>
+        swarm.switchMemberModel(team.swarm.id, leaf.id, {
+          profileId: 'builtin:worker',
+          reasoningEffort: 'highest',
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+    );
+    await assert.rejects(
+      () =>
+        swarm.switchMemberModel(team.swarm.id, leaf.id, {
+          model: '--evil/model',
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+    );
+
+    // 4. executeSwarmTool (action=start, add, model) routes reasoning_effort & model through the EXACT same validator
+    await assert.rejects(
+      () =>
+        swarm.executeSwarmTool('bunny-main-sess', {
+          action: 'start',
+          mode: 'direct-worker',
+          goal: 'tool bad effort',
+          reasoning_effort: '--evil',
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+    );
+    await assert.rejects(
+      () =>
+        swarm.executeSwarmTool('bunny-main-sess', {
+          action: 'start',
+          mode: 'direct-worker',
+          goal: 'tool non-string effort',
+          reasoning_effort: 123,
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+    );
+    await assert.rejects(
+      () =>
+        swarm.executeSwarmTool('bunny-main-sess', {
+          action: 'add',
+          swarm_id: team.swarm.id,
+          name: 'tool-bad-leaf',
+          brief: 'test',
+          reasoning_effort: 'highest',
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+    );
+    await assert.rejects(
+      () =>
+        swarm.executeSwarmTool('bunny-main-sess', {
+          action: 'model',
+          swarm_id: team.swarm.id,
+          member: leaf.id,
+          profile: 'builtin:worker',
+          reasoning_effort: '-x',
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+    );
+    await assert.rejects(
+      () =>
+        swarm.executeSwarmTool('bunny-main-sess', {
+          action: 'model',
+          swarm_id: team.swarm.id,
+          member: leaf.id,
+          model: 'openai/--evil',
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+    );
+  } finally {
+    await swarm.shutdown();
+    await workerService.close();
+  }
+}
+
 async function main(): Promise<void> {
   // Strip inherited host data dirs, credentials, and Git repo selectors before running!
   for (const key of HOST_ISOLATION_ENV_KEYS) {
@@ -6072,6 +6262,10 @@ async function main(): Promise<void> {
     {
       name: '14. WP-C swarm state machine, limits, reflow, injection guard, tx atomicity, leaf reporting, fail-closed tools, 3-node cycle & retained worktrees',
       fn: () => testWpCSwarmStateMachineLimitsAndReflow(rootDir),
+    },
+    {
+      name: '15. WP-A3 Swarm API & tool reasoning_effort/model validation hardening',
+      fn: () => testWpA3SwarmModelAndEffortValidation(rootDir),
     },
   ];
 

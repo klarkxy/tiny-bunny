@@ -93,6 +93,11 @@ export interface WorkerServiceDeps {
     DefaultExternalAdaptersOptions,
     'processManager'
   >;
+  /**
+   * Optional default per-turn USD budget cap forwarded to `ClaudeBareAdapter` (`--max-budget-usd`).
+   * Defaults to `undefined` (unlimited unless configured here or via `externalAdapterOptions.claudeDefaultMaxBudgetUsd`).
+   */
+  readonly claudeDefaultMaxBudgetUsd?: number;
   readonly externalDriverOptions?: Omit<
     ExternalAgentWorkerDriverDeps,
     'getAdapter' | 'scheduler' | 'resolveProfile'
@@ -202,6 +207,9 @@ export class WorkerService {
     if (deps.registerDefaultExternalAdapters !== false) {
       const adapterExtraSecrets =
         deps.externalAdapterOptions?.extraSecrets ?? deps.getExtraSecrets;
+      const claudeDefaultMaxBudgetUsd =
+        deps.claudeDefaultMaxBudgetUsd ??
+        deps.externalAdapterOptions?.claudeDefaultMaxBudgetUsd;
       registerDefaultExternalAdapters(this, {
         processManager: this.processManager,
         getPoolMaxProcesses: () =>
@@ -210,6 +218,9 @@ export class WorkerService {
           this.scheduler.getConfig().externalPoolIdleTtlMs,
         dataDir: deps.dataDir,
         ...deps.externalAdapterOptions,
+        ...(claudeDefaultMaxBudgetUsd !== undefined
+          ? { claudeDefaultMaxBudgetUsd }
+          : {}),
         ...(adapterExtraSecrets ? { extraSecrets: adapterExtraSecrets } : {}),
       });
     }

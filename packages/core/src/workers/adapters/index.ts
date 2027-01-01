@@ -24,6 +24,7 @@ export {
   assertClaudeCompliance,
   assertSafeExtraArgsForBackend,
   assertValidExtraArgs,
+  assertValidModelSpecForBackend,
   BoundedLineSplitter,
   buildChildEnvHygienePatch,
   buildTimeoutAbortSignal,
@@ -66,6 +67,7 @@ export {
   resolveEffectiveProcessEnv,
   sanitizeRedactedStderrTail,
   truncateUtf8Bytes,
+  validateOptionalMaxBudgetUsd,
 } from './common.js';
 export {
   createDefaultExternalAdapters,

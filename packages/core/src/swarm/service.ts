@@ -47,6 +47,8 @@ import type { WorkerDriver } from '../workers/contracts.js';
 import {
   DEFAULT_SWARM_LIMITS,
   resolveSwarmLimits,
+  validateOptionalQualifiedModelSpec,
+  validateOptionalReasoningEffort,
   validateSwarmLimitsOverride,
 } from '../workers/defaults.js';
 import {
@@ -867,11 +869,10 @@ export class SwarmService {
       'profileId',
       128,
     );
-    const model = readOptionalTrimmedString(input.model, 'model', 256);
-    const reasoningEffort = readOptionalTrimmedString(
+    const model = validateOptionalQualifiedModelSpec(input.model, 'model');
+    const reasoningEffort = validateOptionalReasoningEffort(
       input.reasoningEffort,
       'reasoningEffort',
-      64,
     );
     if (input.variant !== undefined && typeof input.variant !== 'string') {
       throw new HttpError(
@@ -1217,11 +1218,10 @@ export class SwarmService {
       'profileId',
       128,
     );
-    const model = readOptionalTrimmedString(input.model, 'model', 256);
-    const reasoningEffort = readOptionalTrimmedString(
+    const model = validateOptionalQualifiedModelSpec(input.model, 'model');
+    const reasoningEffort = validateOptionalReasoningEffort(
       input.reasoningEffort,
       'reasoningEffort',
-      64,
     );
     if (input.variant !== undefined && typeof input.variant !== 'string') {
       throw new HttpError(
@@ -1754,11 +1754,10 @@ export class SwarmService {
       'profileId',
       128,
     );
-    const model = readOptionalTrimmedString(input.model, 'model', 256);
-    const reasoningEffort = readOptionalTrimmedString(
+    const model = validateOptionalQualifiedModelSpec(input.model, 'model');
+    const reasoningEffort = validateOptionalReasoningEffort(
       input.reasoningEffort,
       'reasoningEffort',
-      64,
     );
     if (input.variant !== undefined && typeof input.variant !== 'string') {
       throw new HttpError(
@@ -3176,11 +3175,11 @@ export class SwarmService {
             : typeof rawInput.profileId === 'string'
               ? { profileId: rawInput.profileId }
               : {}),
-          ...(typeof rawInput.model === 'string'
-            ? { model: rawInput.model }
+          ...(rawInput.model !== undefined
+            ? { model: rawInput.model as string }
             : {}),
-          ...(typeof rawInput.reasoning_effort === 'string'
-            ? { reasoningEffort: rawInput.reasoning_effort }
+          ...(rawInput.reasoning_effort !== undefined
+            ? { reasoningEffort: rawInput.reasoning_effort as string }
             : {}),
           ...(typeof rawInput.variant === 'string'
             ? { variant: rawInput.variant }
@@ -3249,11 +3248,11 @@ export class SwarmService {
               : typeof rawInput.profileId === 'string'
                 ? { profileId: rawInput.profileId }
                 : {}),
-            ...(typeof rawInput.model === 'string'
-              ? { model: rawInput.model }
+            ...(rawInput.model !== undefined
+              ? { model: rawInput.model as string }
               : {}),
-            ...(typeof rawInput.reasoning_effort === 'string'
-              ? { reasoningEffort: rawInput.reasoning_effort }
+            ...(rawInput.reasoning_effort !== undefined
+              ? { reasoningEffort: rawInput.reasoning_effort as string }
               : {}),
             ...(typeof rawInput.variant === 'string'
               ? { variant: rawInput.variant }
@@ -3359,11 +3358,11 @@ export class SwarmService {
             : typeof rawInput.profileId === 'string'
               ? { profileId: rawInput.profileId }
               : {}),
-          ...(typeof rawInput.model === 'string'
-            ? { model: rawInput.model }
+          ...(rawInput.model !== undefined
+            ? { model: rawInput.model as string }
             : {}),
-          ...(typeof rawInput.reasoning_effort === 'string'
-            ? { reasoningEffort: rawInput.reasoning_effort }
+          ...(rawInput.reasoning_effort !== undefined
+            ? { reasoningEffort: rawInput.reasoning_effort as string }
             : {}),
           ...(typeof rawInput.variant === 'string'
             ? { variant: rawInput.variant }

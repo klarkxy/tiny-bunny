@@ -173,9 +173,18 @@ export async function collectWorktreeDiffStatSafe(
   if (!worktreePath) return undefined;
   try {
     const env = buildCleanGitEnv();
+    // WP-A3: Disable untrusted repo fsmonitor/textconv/ext-diff hooks on worktree git calls.
     const { stdout: diffStatRaw } = await execFileAsync(
       'git',
-      ['diff', '--stat', 'HEAD'],
+      [
+        '-c',
+        'core.fsmonitor=false',
+        'diff',
+        '--no-textconv',
+        '--no-ext-diff',
+        '--stat',
+        'HEAD',
+      ],
       {
         cwd: worktreePath,
         env,
@@ -191,7 +200,7 @@ export async function collectWorktreeDiffStatSafe(
     }
     const { stdout: statusRaw } = await execFileAsync(
       'git',
-      ['status', '--porcelain'],
+      ['-c', 'core.fsmonitor=false', 'status', '--porcelain'],
       {
         cwd: worktreePath,
         env,

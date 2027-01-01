@@ -165,13 +165,18 @@ async function runGitSafe(
   maxBuffer = 2 * 1024 * 1024,
 ): Promise<{ readonly ok: boolean; readonly stdout: string }> {
   try {
-    const { stdout } = await execFileAsync('git', [...args], {
-      cwd,
-      env: buildSanitizedGitEnv(),
-      encoding: 'utf8',
-      windowsHide: true,
-      maxBuffer,
-    });
+    // WP-A3: Disable untrusted repo fsmonitor hooks on every git invocation.
+    const { stdout } = await execFileAsync(
+      'git',
+      ['-c', 'core.fsmonitor=false', ...args],
+      {
+        cwd,
+        env: buildSanitizedGitEnv(),
+        encoding: 'utf8',
+        windowsHide: true,
+        maxBuffer,
+      },
+    );
     return { ok: true, stdout };
   } catch {
     return { ok: false, stdout: '' };
@@ -492,12 +497,14 @@ async function collectGitBinaryPaths(
         'HEAD',
         '--numstat',
         '-z',
+        '--no-textconv',
         '--no-ext-diff',
       ])
     : await runGitSafe(workspaceDir, [
         'diff',
         '--numstat',
         '-z',
+        '--no-textconv',
         '--no-ext-diff',
       ]);
   const raw = primary.ok
@@ -508,6 +515,7 @@ async function collectGitBinaryPaths(
             'diff',
             '--numstat',
             '-z',
+            '--no-textconv',
             '--no-ext-diff',
           ])
         ).stdout
@@ -634,8 +642,8 @@ export async function synthesizeFallbackWorktreeDiff(
 
   const batchMaxBuffer = Math.max(16 * 1024 * 1024, maxTotalBytes * 8);
   const primaryDiffPrefix = hasHead
-    ? ['diff', 'HEAD', '--no-ext-diff', '--no-color']
-    : ['diff', '--no-ext-diff', '--no-color'];
+    ? ['diff', 'HEAD', '--no-textconv', '--no-ext-diff', '--no-color']
+    : ['diff', '--no-textconv', '--no-ext-diff', '--no-color'];
 
   const [trackedDiffMap, untrackedDiffPairs] = await Promise.all([
     collectBatchedTrackedDiffs(
@@ -671,7 +679,7 @@ export async function synthesizeFallbackWorktreeDiff(
     const cachedDiffMap = await collectBatchedTrackedDiffs(
       workspaceAbs,
       missingAddedPaths,
-      ['diff', '--cached', '--no-ext-diff', '--no-color'],
+      ['diff', '--cached', '--no-textconv', '--no-ext-diff', '--no-color'],
       batchMaxBuffer,
     );
     for (const [k, v] of cachedDiffMap.entries()) {

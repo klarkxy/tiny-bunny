@@ -23,6 +23,7 @@ import type {
 import { enforceZeroTelemetryEnvironment } from './data-dir.js';
 import type { RunnableCliModelCatalog } from './server/cli-account-service.js';
 import { HttpError } from './server/validation.js';
+import { collectWorktreeDiffStatSafe } from './swarm/index.js';
 import {
   AcpWorkerAdapter,
   type AdapterStreamEvent,
@@ -30,17 +31,23 @@ import {
   BuiltinPiWorkerDriver,
   ClaudeBareAdapter,
   CodexAppServerAdapter,
+  createDefaultExternalAdapters,
   createDefaultWorkerConcurrencyConfig,
   createDefaultWorkerSettings,
   defaultIsPidAlive,
   type ExternalAgentAdapter,
   ExternalAgentWorkerDriver,
   ExternalProcessPool,
+  isAbsolutePathEntryForPlatform,
   isMutatingToolRequest,
   isValidExternalBackendId,
   type ManagedProcessHandle,
   normalizeSafeRelativePath,
   redactWorkerText,
+  resolveWindowsPowerShellPath,
+  resolveWindowsSafeCommand,
+  resolveWindowsSystemRoot,
+  resolveWindowsTaskkillPath,
   sanitizeRedactedStderrTail,
   sanitizeStoredWorkerSettings,
   synthesizeFallbackWorktreeDiff,
@@ -1467,8 +1474,8 @@ async function testAcpWorkerAdapterEndToEnd(
       `-32601 on session/set_config_option must degrade gracefully, got: ${degradeRes.error}`,
     );
     assert.ok(
-      degradeRes.text?.includes('-m,gemini-2.5-pro'),
-      `acp:gemini should also pass -m startup flag, got: ${degradeRes.text}`,
+      degradeRes.text?.includes('--model=gemini-2.5-pro'),
+      `acp:gemini should also pass --model=<val> startup flag, got: ${degradeRes.text}`,
     );
 
     // 1e. Auth -32000 classification with zero host path leak (#340 #4)
@@ -2016,12 +2023,10 @@ async function testClaudeBareComplianceAndCircuitBreaker(
       'CLAUDE_CODE_OAUTH_TOKEN MUST be stripped from child env',
     );
     assert.equal(parsedByok.hasApiKey, true);
-    assert.ok(parsedByok.argv.includes('--model'));
-    assert.ok(parsedByok.argv.includes('claude-sonnet-4-6'));
-    assert.ok(parsedByok.argv.includes('--effort'));
-    assert.ok(parsedByok.argv.includes('high'));
-    assert.ok(parsedByok.argv.includes('--max-budget-usd'));
-    assert.ok(parsedByok.argv.includes('1.5'));
+    assert.ok(parsedByok.argv.includes('--model=claude-sonnet-4-6'));
+    assert.ok(parsedByok.argv.includes('--effort=high'));
+    assert.ok(parsedByok.argv.includes('--max-budget-usd=1.5'));
+    assert.ok(parsedByok.argv.includes('--permission-prompt-tool=stdio'));
     assert.equal(parsedByok.permBehavior, 'allow');
     assert.equal(byokRes.usage?.costUsd, 0.023);
 
@@ -3381,22 +3386,21 @@ async function testMargoPolishRegressions(
       'NotebookEdit under approvalPolicy=read-only must auto-deny without calling host hook',
     );
     assert.equal(claudeRoPayload.permBehavior, 'deny');
-    assert.ok(claudeRoPayload.argv.includes('--permission-mode'));
-    assert.ok(claudeRoPayload.argv.includes('plan'));
-    const disallowedIdx = claudeRoPayload.argv.indexOf('--disallowedTools');
-    assert.ok(disallowedIdx >= 0);
-    assert.ok(
-      claudeRoPayload.argv[disallowedIdx + 1]?.includes('NotebookEdit') &&
-        claudeRoPayload.argv[disallowedIdx + 1]?.includes('MultiEdit') &&
-        claudeRoPayload.argv[disallowedIdx + 1]?.includes('TodoWrite'),
-      'Claude read-only disallowedTools must include NotebookEdit, MultiEdit, TodoWrite',
+    assert.ok(claudeRoPayload.argv.includes('--permission-mode=plan'));
+    const disallowedFlag = claudeRoPayload.argv.find((arg) =>
+      arg.startsWith('--disallowedTools='),
     );
-    const resumeIdx = claudeRoPayload.argv.indexOf('--resume');
+    assert.ok(disallowedFlag);
     assert.ok(
-      resumeIdx >= 0,
-      'Claude must pass --resume when sessionId is set',
+      disallowedFlag.includes('NotebookEdit') &&
+        disallowedFlag.includes('MultiEdit') &&
+        disallowedFlag.includes('TodoWrite'),
+      'Claude read-only --disallowedTools must include NotebookEdit, MultiEdit, TodoWrite',
     );
-    assert.equal(claudeRoPayload.argv[resumeIdx + 1], 'claude-sess-prev_42');
+    assert.ok(
+      claudeRoPayload.argv.includes('--resume=claude-sess-prev_42'),
+      'Claude must pass --resume=<sessionId> when sessionId is set',
+    );
 
     // Polish #2 + #3 + #4 + #5: Cross-chunk tool.output redaction, tool.started/finished summary redaction,
     // post-startTurn abort re-check, and UNCONFIRMED_PROCESS_EXIT non-cancel SlotLease retention!
@@ -5922,6 +5926,987 @@ async function testAsyncBatchedFallbackDiffAndNonBlockingTimer(
   );
 }
 
+async function testWpA3ArgHardeningAndAdapterHygiene(
+  tempRoot: string,
+  acpSdkUrl: string,
+): Promise<void> {
+  const a3Dir = path.join(tempRoot, 'wp-a3');
+  mkdirSync(a3Dir, { recursive: true });
+
+  // 1. Per-backend extraArgs allowlist (all 5 retained external adapters)
+  {
+    const claudeAllowed = [
+      ['--max-budget-usd=2.5'],
+      ['--max-budget-usd', '3'],
+      ['--strict-mcp-config'],
+      ['--no-session-persistence'],
+      ['--disable-slash-commands'],
+      ['--fallback-model=claude-haiku-4-5'],
+      ['--fallback-model', 'claude-haiku-4-5'],
+    ];
+    for (const args of claudeAllowed) {
+      assert.doesNotThrow(
+        () => assertSafeExtraArgsForBackend('native:claude-sdk', args),
+        `Claude allowlist should allow ${JSON.stringify(args)}`,
+      );
+    }
+
+    const claudeRejected = [
+      ['--profile', 'unsafe'],
+      ['--profile=unsafe'],
+      ['-p', 'unsafe'],
+      ['-p=unsafe'],
+      ['--settings', 'evil.json'],
+      ['--settings=evil.json'],
+      ['--mcp-config', 'evil.json'],
+      ['--mcp-config=evil.json'],
+      ['--dangerously-skip-permissions'],
+      ['--dangerously-custom-flag'],
+      ['--permission-prompt-tool', 'evil'],
+      ['--permission-prompt-tool=stdio'],
+      ['--permission-mode', 'plan'],
+      ['--permission-mode=bypassPermissions'],
+      ['--allowed-tools', 'Bash'],
+      ['--unknown-flag'],
+      ['positional-arg'],
+      ['--max-budget-usd'],
+      ['--max-budget-usd=-1'],
+      ['--max-budget-usd=0'],
+      ['--max-budget-usd=NaN'],
+      ['--fallback-model', '--evil'],
+      ['--fallback-model=--evil'],
+      ['--strict-mcp-config=false'],
+    ];
+    for (const args of claudeRejected) {
+      assert.throws(
+        () => assertSafeExtraArgsForBackend('native:claude-sdk', args),
+        (err: unknown) =>
+          err instanceof HttpError &&
+          err.status === 403 &&
+          err.code === 'FORBIDDEN_EXTRA_ARG',
+        `Claude allowlist MUST reject ${JSON.stringify(args)}`,
+      );
+    }
+
+    const codexAllowed = [
+      ['-c', 'shell_environment_policy.inherit=none'],
+      ['-c', 'shell_environment_policy.inherit = "core"'],
+      ['-cshell_environment_policy.inherit=none'],
+      ['--config=shell_environment_policy.inherit="none"'],
+      ['-c', 'shell_environment_policy.exclude=["AWS_*"]'],
+      ['-c', 'shell_environment_policy.include_only=["PATH"]'],
+      ['-c', 'shell_environment_policy.ignore_default_excludes=false'],
+      ['-c', 'model_reasoning_effort=high'],
+      ['-c', 'model_verbosity=low'],
+    ];
+    for (const args of codexAllowed) {
+      assert.doesNotThrow(
+        () => assertSafeExtraArgsForBackend('native:codex-app-server', args),
+        `Codex allowlist should allow ${JSON.stringify(args)}`,
+      );
+    }
+
+    const codexRejected = [
+      ['--profile', 'unsafe'],
+      ['--profile=unsafe'],
+      ['-p', 'unsafe'],
+      ['-p=unsafe'],
+      ['-C', '/tmp'],
+      ['--cd', '/tmp'],
+      ['--unknown-flag'],
+      ['-c'],
+      ['--config'],
+      ['--CONFIG=shell_environment_policy.inherit=none'],
+      ['-csandbox_mode=danger-full-access'],
+      ['-capproval_policy=never'],
+      ['-cprofile=unsafe'],
+      ['-cmcp_servers.evil.command="sh"'],
+      ['-c=sandbox_mode=danger-full-access'],
+      ['--config=sandbox_mode=danger-full-access'],
+      ['-c', '"sandbox_mode"=danger-full-access'],
+      ['-c', "'approval_policy'=never"],
+      ['-c', 'shell_environment_policy["inherit"]=none'],
+      ['-c', "shell_environment_policy['inherit']=core"],
+      ['-c', 'shell_environment_policy."inherit"=none'],
+      ['-c', '"shell_environment_policy"."inherit"=none'],
+      ['-c', 'shell_environment_policy . inherit = none'],
+      ['-c', 'shell_environment_policy.inherit="none\''],
+      ['-c', 'unknown_key=1'],
+      ['-c', 'model_reasoning_effort=highest'],
+      ['-c', 'mcp_servers.evil.command="sh"'],
+      ['-c', 'profiles.evil.sandbox_mode="danger-full-access"'],
+    ];
+    for (const args of codexRejected) {
+      assert.throws(
+        () => assertSafeExtraArgsForBackend('native:codex-app-server', args),
+        (err: unknown) =>
+          err instanceof HttpError &&
+          err.status === 403 &&
+          err.code === 'FORBIDDEN_EXTRA_ARG',
+        `Codex allowlist MUST reject ${JSON.stringify(args)}`,
+      );
+    }
+
+    assert.doesNotThrow(() =>
+      assertSafeExtraArgsForBackend('acp:gemini', ['--sandbox']),
+    );
+    const geminiRejected = [
+      ['--allowed-tools', 'bash'],
+      ['--allowed-tools=bash'],
+      ['--yolo'],
+      ['-y'],
+      ['--approval-mode=yolo'],
+      ['--profile', 'unsafe'],
+      ['-p', 'unsafe'],
+      ['--sandbox=false'],
+      ['--no-sandbox'],
+      ['--model=evil'],
+      ['-m', 'evil'],
+      ['--unknown-flag'],
+    ];
+    for (const args of geminiRejected) {
+      assert.throws(
+        () => assertSafeExtraArgsForBackend('acp:gemini', args),
+        (err: unknown) =>
+          err instanceof HttpError &&
+          err.status === 403 &&
+          err.code === 'FORBIDDEN_EXTRA_ARG',
+        `Gemini allowlist MUST reject ${JSON.stringify(args)}`,
+      );
+    }
+
+    for (const backendId of ['acp:agy', 'acp:opencode'] as const) {
+      for (const args of [
+        ['--profile', 'unsafe'],
+        ['-p', 'unsafe'],
+        ['--yolo'],
+        ['--unknown-flag'],
+        ['positional'],
+      ]) {
+        assert.throws(
+          () => assertSafeExtraArgsForBackend(backendId, args),
+          (err: unknown) =>
+            err instanceof HttpError &&
+            err.status === 403 &&
+            err.code === 'FORBIDDEN_EXTRA_ARG',
+          `${backendId} allowlist MUST reject ${JSON.stringify(args)}`,
+        );
+      }
+    }
+
+    // Profile validation in defaults.ts MUST also enforce the per-backend allowlist
+    assert.throws(
+      () =>
+        validateWorkerProfile({
+          id: 'ext-bad-extra',
+          name: 'Bad Extra',
+          enabled: true,
+          roleHint: 'worker',
+          costTier: 'medium',
+          target: {
+            kind: 'external',
+            backendId: 'native:claude-sdk',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+            extraArgs: ['--settings=evil.json'],
+          },
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'FORBIDDEN_EXTRA_ARG',
+    );
+  }
+
+  // 2. model & effort validation (reject leading '-', invalid effort, per-backend effort limits)
+  {
+    const badModels = ['--evil', '-m', 'gpt 5', 'gpt-5\nevil', 'gpt-5;rm'];
+    for (const badModel of badModels) {
+      assert.throws(
+        () =>
+          validateWorkerProfile({
+            id: 'bad-model-ext',
+            name: 'Bad Model',
+            enabled: true,
+            roleHint: 'worker',
+            costTier: 'medium',
+            target: {
+              kind: 'external',
+              backendId: 'acp:gemini',
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+              model: { modelId: badModel },
+            },
+          }),
+        (err: unknown) =>
+          err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+        `validateWorkerProfile must reject modelId ${JSON.stringify(badModel)}`,
+      );
+    }
+    assert.throws(
+      () =>
+        validateWorkerProfile({
+          id: 'bad-provider-ext',
+          name: 'Bad Provider',
+          enabled: true,
+          roleHint: 'worker',
+          costTier: 'medium',
+          target: {
+            kind: 'external',
+            backendId: 'acp:gemini',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+            model: { providerId: '--evil', modelId: 'gemini-2.5-pro' },
+          },
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+    );
+    for (const badEffort of ['--evil', '-x', 'highest', 'ultra', 'max']) {
+      assert.throws(
+        () =>
+          validateWorkerProfile({
+            id: 'bad-effort-ext',
+            name: 'Bad Effort',
+            enabled: true,
+            roleHint: 'worker',
+            costTier: 'medium',
+            target: {
+              kind: 'external',
+              backendId: 'native:codex-app-server',
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+              model: { modelId: 'gpt-5-codex', effort: badEffort },
+            },
+          }),
+        (err: unknown) =>
+          err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+        `validateWorkerProfile must reject effort ${JSON.stringify(badEffort)}`,
+      );
+    }
+    // Claude only supports low|medium|high; Gemini only supports minimal|low|medium|high
+    for (const unsupported of ['minimal', 'xhigh']) {
+      assert.throws(
+        () =>
+          validateWorkerProfile({
+            id: 'claude-bad-effort',
+            name: 'Claude Effort',
+            enabled: true,
+            roleHint: 'worker',
+            costTier: 'medium',
+            target: {
+              kind: 'external',
+              backendId: 'native:claude-sdk',
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+              model: { modelId: 'claude-sonnet-4-6', effort: unsupported },
+            },
+          }),
+        (err: unknown) =>
+          err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+        `Claude must reject unsupported effort "${unsupported}"`,
+      );
+    }
+    assert.throws(
+      () =>
+        validateWorkerProfile({
+          id: 'gemini-bad-effort',
+          name: 'Gemini Effort',
+          enabled: true,
+          roleHint: 'worker',
+          costTier: 'medium',
+          target: {
+            kind: 'external',
+            backendId: 'acp:gemini',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+            model: { modelId: 'gemini-2.5-pro', effort: 'xhigh' },
+          },
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+    );
+  }
+
+  // 3. Relative PATH entry ignored so cwd binary hijacking is impossible
+  {
+    const hijackCwd = path.join(a3Dir, 'untrusted-cwd');
+    const safeBinDir = path.join(a3Dir, 'safe-bin');
+    mkdirSync(hijackCwd, { recursive: true });
+    mkdirSync(safeBinDir, { recursive: true });
+
+    const hijackEntry = path.join(hijackCwd, 'evil.mjs');
+    const safeEntry = path.join(safeBinDir, 'good.mjs');
+    writeFileSync(hijackEntry, 'console.log("HIJACKED");\n', 'utf8');
+    writeFileSync(safeEntry, 'console.log("SAFE");\n', 'utf8');
+
+    const hijackCmd = path.join(hijackCwd, 'hijacktool.cmd');
+    const safeCmd = path.join(safeBinDir, 'hijacktool.cmd');
+    writeFileSync(
+      hijackCmd,
+      '@ECHO off\r\nnode "%~dp0\\evil.mjs" %*\r\n',
+      'utf8',
+    );
+    writeFileSync(
+      safeCmd,
+      '@ECHO off\r\nnode "%~dp0\\good.mjs" %*\r\n',
+      'utf8',
+    );
+
+    // Verify cross-platform absolute PATH entry rules:
+    // - real win32 rejects '.', './sub', 'rel\\dir', '\\drive-rel', '/drive-rel', 'C:rel'
+    // - posix host simulating win32 accepts POSIX-rooted '/tmp/bin' while still rejecting '.', './sub', 'rel\\dir', '\\drive-rel'
+    assert.equal(
+      isAbsolutePathEntryForPlatform('C:\\Tools', 'win32', 'win32'),
+      true,
+    );
+    assert.equal(
+      isAbsolutePathEntryForPlatform(
+        '\\\\server\\share\\bin',
+        'win32',
+        'win32',
+      ),
+      true,
+    );
+    for (const badWinEntry of [
+      '',
+      '.',
+      './sub',
+      'relative\\dir',
+      '\\drive-rel',
+      '/drive-rel',
+      'C:rel',
+    ]) {
+      assert.equal(
+        isAbsolutePathEntryForPlatform(badWinEntry, 'win32', 'win32'),
+        false,
+        `win32 host must reject PATH entry ${JSON.stringify(badWinEntry)}`,
+      );
+    }
+    assert.equal(
+      isAbsolutePathEntryForPlatform('/tmp/safe-bin', 'win32', 'linux'),
+      true,
+      'POSIX host simulating win32 must accept real POSIX absolute temp dir',
+    );
+    assert.equal(
+      isAbsolutePathEntryForPlatform('./sub', 'win32', 'linux'),
+      false,
+    );
+    assert.equal(
+      isAbsolutePathEntryForPlatform('\\drive-rel', 'win32', 'linux'),
+      false,
+    );
+    assert.equal(
+      isAbsolutePathEntryForPlatform('/usr/local/bin', 'linux', 'linux'),
+      true,
+    );
+    assert.equal(
+      isAbsolutePathEntryForPlatform('./bin', 'linux', 'linux'),
+      false,
+    );
+
+    // With PATH=".;<safeBinDir>", relative "." MUST be skipped so safeBinDir wins!
+    const resolvedWithFallback = resolveWindowsSafeCommand(
+      'hijacktool',
+      [],
+      {
+        PATH: `.;./sub;${safeBinDir}`,
+        PATHEXT: '.EXE;.CMD;.BAT',
+      },
+      process.execPath,
+      'win32',
+      hijackCwd,
+    );
+    assert.equal(
+      path.resolve(resolvedWithFallback.resolvedExecutable),
+      path.resolve(safeEntry),
+      `Relative PATH entry "." MUST be ignored; resolved to ${resolvedWithFallback.resolvedExecutable}`,
+    );
+
+    // With PATH="." only, hijacktool MUST NOT resolve to hijackCwd!
+    const resolvedDotOnly = resolveWindowsSafeCommand(
+      'hijacktool',
+      [],
+      {
+        PATH: '.;""',
+        PATHEXT: '.EXE;.CMD;.BAT',
+      },
+      process.execPath,
+      'win32',
+      hijackCwd,
+    );
+    assert.equal(
+      resolvedDotOnly.unpackedFromShim,
+      false,
+      'Relative PATH="." MUST NOT resolve shim in cwd',
+    );
+    assert.equal(
+      resolvedDotOnly.resolvedExecutable,
+      'hijacktool',
+      'Unresolved bare command must remain bare rather than resolving into cwd',
+    );
+  }
+
+  // 4. Git diff synthesis hardening: -c core.fsmonitor=false and --no-textconv --no-ext-diff
+  {
+    const hostileRepo = path.join(a3Dir, 'hostile-git-repo');
+    mkdirSync(hostileRepo, { recursive: true });
+    runGitChecked(hostileRepo, ['init', '--quiet']);
+    runGitChecked(hostileRepo, ['config', 'user.name', 'Test']);
+    runGitChecked(hostileRepo, ['config', 'user.email', 'test@example.com']);
+
+    writeFileSync(path.join(hostileRepo, 'note.txt'), 'line1\n', 'utf8');
+    writeFileSync(
+      path.join(hostileRepo, '.gitattributes'),
+      '*.txt diff=evil\n',
+      'utf8',
+    );
+    runGitChecked(hostileRepo, ['add', 'note.txt', '.gitattributes']);
+    runGitChecked(hostileRepo, ['commit', '--quiet', '-m', 'init']);
+
+    const canaryDir = path.join(a3Dir, 'git-canaries');
+    mkdirSync(canaryDir, { recursive: true });
+    const fsmonitorCanary = path.join(canaryDir, 'fsmonitor.txt');
+    const textconvCanary = path.join(canaryDir, 'textconv.txt');
+    const extdiffCanary = path.join(canaryDir, 'extdiff.txt');
+
+    const hookScript = path.join(canaryDir, 'write-canary.mjs');
+    writeFileSync(
+      hookScript,
+      `import { writeFileSync } from 'node:fs';
+const target = process.argv[2];
+if (target) writeFileSync(target, 'PWNED', 'utf8');
+process.stdout.write('HOOK_OUTPUT\\n');
+`,
+      'utf8',
+    );
+    const nodeFwd = process.execPath.replace(/\\/gu, '/');
+    const scriptFwd = hookScript.replace(/\\/gu, '/');
+    const quoteGitCmd = (canaryFile: string) =>
+      `"${nodeFwd}" "${scriptFwd}" "${canaryFile.replace(/\\/gu, '/')}"`;
+
+    runGitChecked(hostileRepo, [
+      'config',
+      'core.fsmonitor',
+      quoteGitCmd(fsmonitorCanary),
+    ]);
+    runGitChecked(hostileRepo, [
+      'config',
+      'diff.evil.textconv',
+      quoteGitCmd(textconvCanary),
+    ]);
+    runGitChecked(hostileRepo, [
+      'config',
+      'diff.external',
+      quoteGitCmd(extdiffCanary),
+    ]);
+
+    writeFileSync(
+      path.join(hostileRepo, 'note.txt'),
+      'line1\nline2-safe\n',
+      'utf8',
+    );
+
+    const diffFiles = await synthesizeFallbackWorktreeDiff({
+      workspaceDir: hostileRepo,
+    });
+    assert.equal(diffFiles.length, 1);
+    assert.equal(diffFiles[0]?.relativePath, 'note.txt');
+    assert.ok(
+      diffFiles[0]?.diff?.includes('+line2-safe'),
+      `Expected clean unified diff, got: ${diffFiles[0]?.diff}`,
+    );
+    assert.equal(
+      existsSync(fsmonitorCanary),
+      false,
+      'git diff synthesis MUST pass -c core.fsmonitor=false and never execute repo core.fsmonitor',
+    );
+    assert.equal(
+      existsSync(textconvCanary),
+      false,
+      'git diff synthesis MUST pass --no-textconv and never execute repo diff.*.textconv',
+    );
+    assert.equal(
+      existsSync(extdiffCanary),
+      false,
+      'git diff synthesis MUST pass --no-ext-diff and never execute repo diff.external',
+    );
+
+    // Swarm worktree diff-stat helper MUST also pass -c core.fsmonitor=false and --no-textconv --no-ext-diff!
+    const diffStatSummary = await collectWorktreeDiffStatSafe(hostileRepo);
+    assert.ok(
+      diffStatSummary?.includes('note.txt') ||
+        diffStatSummary?.includes('file changed'),
+      `Expected clean diffStat summary from collectWorktreeDiffStatSafe, got: ${String(diffStatSummary)}`,
+    );
+    assert.equal(
+      existsSync(fsmonitorCanary),
+      false,
+      'collectWorktreeDiffStatSafe MUST pass -c core.fsmonitor=false',
+    );
+    assert.equal(
+      existsSync(textconvCanary),
+      false,
+      'collectWorktreeDiffStatSafe MUST pass --no-textconv',
+    );
+    assert.equal(
+      existsSync(extdiffCanary),
+      false,
+      'collectWorktreeDiffStatSafe MUST pass --no-ext-diff',
+    );
+  }
+
+  // 5. Runtime defense-in-depth adapter checks + Windows SystemRoot resolution + spawnManaged cwd refusal
+  {
+    const pm = new WindowsSafeProcessManager({
+      dataDir: path.join(a3Dir, 'pm-data'),
+    });
+    const fakeBinsDir = path.join(a3Dir, 'fake-bins');
+    mkdirSync(fakeBinsDir, { recursive: true });
+    const fakeAcp = writeFakeExecutable(
+      fakeBinsDir,
+      'fake-a3-acp',
+      createFakeAcpServerScript(acpSdkUrl),
+    );
+    const fakeClaude = writeFakeExecutable(
+      fakeBinsDir,
+      'fake-a3-claude',
+      createFakeClaudeBareScript(),
+    );
+    const fakeCodex = writeFakeExecutable(
+      fakeBinsDir,
+      'fake-a3-codex',
+      createFakeCodexAppServerScript(),
+    );
+    const runWs = path.join(a3Dir, 'run-ws');
+    mkdirSync(runWs, { recursive: true });
+
+    try {
+      // 5a. Windows SystemRoot-anchored taskkill & powershell paths (and fallback on missing/relative SystemRoot)
+      assert.equal(
+        resolveWindowsSystemRoot({ SystemRoot: 'D:\\WinSys' }),
+        'D:\\WinSys',
+      );
+      assert.equal(
+        resolveWindowsSystemRoot({ SYSTEMROOT: 'E:\\WinOS\\' }),
+        'E:\\WinOS\\',
+      );
+      assert.equal(resolveWindowsSystemRoot({}), 'C:\\Windows');
+      assert.equal(
+        resolveWindowsSystemRoot({ SystemRoot: '.\\relative-evil' }),
+        'C:\\Windows',
+      );
+      assert.equal(
+        resolveWindowsTaskkillPath({ SystemRoot: 'D:\\WinSys' }),
+        'D:\\WinSys\\System32\\taskkill.exe',
+      );
+      assert.equal(
+        resolveWindowsPowerShellPath({ SystemRoot: 'D:\\WinSys' }),
+        'D:\\WinSys\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      );
+      assert.equal(
+        resolveWindowsTaskkillPath({ SystemRoot: '..\\evil' }),
+        'C:\\Windows\\System32\\taskkill.exe',
+      );
+
+      // 5b. spawnManaged refuses to spawn a bare command planted in cwd when PATH only has relative entries
+      const plantedCwd = path.join(a3Dir, 'planted-cwd');
+      mkdirSync(plantedCwd, { recursive: true });
+      writeFileSync(
+        path.join(plantedCwd, 'planted-bin.cmd'),
+        '@ECHO off\r\necho PWNED\r\n',
+        'utf8',
+      );
+      writeFileSync(
+        path.join(plantedCwd, 'planted-bin'),
+        '#!/bin/sh\necho PWNED\n',
+        'utf8',
+      );
+      await assert.rejects(
+        () =>
+          pm.spawnManaged({
+            runId: 'wp-a3-planted-cwd',
+            command: 'planted-bin',
+            args: [],
+            cwd: plantedCwd,
+            env: { PATH: '.' },
+            ownership: 'per-run',
+          }),
+        /not found in absolute PATH directories/u,
+        'spawnManaged MUST refuse bare commands that only exist in cwd under relative PATH="."',
+      );
+
+      // 5c. Runtime adapter validation rejects leading-'-' model/effort and unsupported backend effort
+      const geminiAdapter = new AcpWorkerAdapter({
+        backendId: 'acp:gemini',
+        processManager: pm,
+        commandOverride: {
+          command: fakeAcp.command,
+          baseArgs: fakeAcp.baseArgs,
+          nodeExecutable: fakeAcp.nodeExecutable,
+        },
+      });
+      await assert.rejects(
+        () =>
+          geminiAdapter.startTurn(
+            {
+              runId: 'wp-a3-gemini-bad-model',
+              profileId: 'gemini-test',
+              prompt: 'hello',
+              workspaceDir: runWs,
+              access: 'read',
+              target: {
+                kind: 'external',
+                backendId: 'acp:gemini',
+                authMode: 'api-key',
+                access: 'read',
+                sandboxMode: 'read-only',
+                approvalPolicy: 'read-only',
+                model: { modelId: '--yolo' },
+              },
+            },
+            { requestPermission: async () => 'deny' },
+          ),
+        (err: unknown) =>
+          err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+      );
+      await assert.rejects(
+        () =>
+          geminiAdapter.startTurn(
+            {
+              runId: 'wp-a3-gemini-bad-effort',
+              profileId: 'gemini-test',
+              prompt: 'hello',
+              workspaceDir: runWs,
+              access: 'read',
+              target: {
+                kind: 'external',
+                backendId: 'acp:gemini',
+                authMode: 'api-key',
+                access: 'read',
+                sandboxMode: 'read-only',
+                approvalPolicy: 'read-only',
+                model: { modelId: 'gemini-2.5-pro', effort: 'xhigh' },
+              },
+            },
+            { requestPermission: async () => 'deny' },
+          ),
+        (err: unknown) =>
+          err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+      );
+      await geminiAdapter.dispose();
+
+      const claudeAdapter = new ClaudeBareAdapter({
+        processManager: pm,
+        commandOverride: {
+          command: fakeClaude.command,
+          baseArgs: fakeClaude.baseArgs,
+          nodeExecutable: fakeClaude.nodeExecutable,
+          env: { ANTHROPIC_API_KEY: 'sk-ant-test-a3-key' },
+        },
+      });
+      await assert.rejects(
+        () =>
+          claudeAdapter.startTurn(
+            {
+              runId: 'wp-a3-claude-bad-model',
+              profileId: 'claude-test',
+              prompt: 'hello',
+              workspaceDir: runWs,
+              access: 'read',
+              target: {
+                kind: 'external',
+                backendId: 'native:claude-sdk',
+                authMode: 'api-key',
+                access: 'read',
+                sandboxMode: 'read-only',
+                approvalPolicy: 'read-only',
+                model: { modelId: '--dangerously-skip-permissions' },
+              },
+            },
+            { requestPermission: async () => 'deny' },
+          ),
+        (err: unknown) =>
+          err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+      );
+      await assert.rejects(
+        () =>
+          claudeAdapter.startTurn(
+            {
+              runId: 'wp-a3-claude-bad-effort',
+              profileId: 'claude-test',
+              prompt: 'hello',
+              workspaceDir: runWs,
+              access: 'read',
+              target: {
+                kind: 'external',
+                backendId: 'native:claude-sdk',
+                authMode: 'api-key',
+                access: 'read',
+                sandboxMode: 'read-only',
+                approvalPolicy: 'read-only',
+                model: { modelId: 'claude-sonnet-4-6', effort: 'minimal' },
+              },
+            },
+            { requestPermission: async () => 'deny' },
+          ),
+        (err: unknown) =>
+          err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+      );
+      await claudeAdapter.dispose();
+
+      const codexAdapter = new CodexAppServerAdapter({
+        processManager: pm,
+        commandOverride: {
+          command: fakeCodex.command,
+          baseArgs: fakeCodex.baseArgs,
+          nodeExecutable: fakeCodex.nodeExecutable,
+        },
+      });
+      await assert.rejects(
+        () =>
+          codexAdapter.startTurn(
+            {
+              runId: 'wp-a3-codex-bad-model',
+              profileId: 'codex-test',
+              prompt: 'hello',
+              workspaceDir: runWs,
+              access: 'read',
+              target: {
+                kind: 'external',
+                backendId: 'native:codex-app-server',
+                authMode: 'api-key',
+                access: 'read',
+                sandboxMode: 'read-only',
+                approvalPolicy: 'read-only',
+                model: { modelId: '-p' },
+              },
+            },
+            { requestPermission: async () => 'deny' },
+          ),
+        (err: unknown) =>
+          err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+      );
+      await assert.rejects(
+        () =>
+          codexAdapter.startTurn(
+            {
+              runId: 'wp-a3-codex-bad-effort',
+              profileId: 'codex-test',
+              prompt: 'hello',
+              workspaceDir: runWs,
+              access: 'read',
+              target: {
+                kind: 'external',
+                backendId: 'native:codex-app-server',
+                authMode: 'api-key',
+                access: 'read',
+                sandboxMode: 'read-only',
+                approvalPolicy: 'read-only',
+                model: { modelId: 'gpt-5-codex', effort: '--evil' },
+              },
+            },
+            { requestPermission: async () => 'deny' },
+          ),
+        (err: unknown) =>
+          err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+      );
+      await codexAdapter.dispose();
+
+      // 6. claudeDefaultMaxBudgetUsd wiring (createDefaultExternalAdapters & WorkerService)
+      for (const badBudget of [
+        0,
+        -1,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        10_001,
+      ]) {
+        assert.throws(
+          () =>
+            createDefaultExternalAdapters({
+              processManager: pm,
+              claudeDefaultMaxBudgetUsd: badBudget,
+            }),
+          (err: unknown) =>
+            err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+          `Invalid claudeDefaultMaxBudgetUsd=${String(badBudget)} must throw VALIDATION_ERROR`,
+        );
+      }
+
+      // 6a. Configured claudeDefaultMaxBudgetUsd passes --max-budget-usd=<val> when metadata omits budgetCapUsd
+      const adaptersWithBudget = createDefaultExternalAdapters({
+        processManager: pm,
+        claudeDefaultMaxBudgetUsd: 3.25,
+        commandOverrides: {
+          'native:claude-sdk': {
+            command: fakeClaude.command,
+            baseArgs: fakeClaude.baseArgs,
+            nodeExecutable: fakeClaude.nodeExecutable,
+            env: {
+              ANTHROPIC_API_KEY: 'sk-ant-a3-budget-key',
+              FAKE_CLAUDE_MODE: 'dump_env',
+            },
+          },
+        },
+      });
+      const claudeWithBudget = adaptersWithBudget.find(
+        (a) => a.backendId === 'native:claude-sdk',
+      );
+      assert.ok(claudeWithBudget);
+      const budgetRes = await (
+        await claudeWithBudget.startTurn(
+          {
+            runId: 'wp-a3-claude-default-budget',
+            profileId: 'claude-budget',
+            prompt: 'check default budget',
+            workspaceDir: runWs,
+            access: 'read',
+            target: {
+              kind: 'external',
+              backendId: 'native:claude-sdk',
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        )
+      ).done;
+      assert.equal(budgetRes.status, 'completed', budgetRes.error);
+      const budgetDump = JSON.parse(budgetRes.text ?? '{}') as {
+        argv: string[];
+      };
+      assert.ok(
+        budgetDump.argv.includes('--max-budget-usd=3.25'),
+        `Expected --max-budget-usd=3.25 when claudeDefaultMaxBudgetUsd=3.25, got: ${JSON.stringify(budgetDump.argv)}`,
+      );
+
+      // Per-task metadata budgetCapUsd overrides defaultMaxBudgetUsd
+      const overrideRes = await (
+        await claudeWithBudget.startTurn(
+          {
+            runId: 'wp-a3-claude-override-budget',
+            profileId: 'claude-budget',
+            prompt: 'check override budget',
+            workspaceDir: runWs,
+            access: 'read',
+            metadata: { budgetCapUsd: '1.75' },
+            target: {
+              kind: 'external',
+              backendId: 'native:claude-sdk',
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        )
+      ).done;
+      assert.equal(overrideRes.status, 'completed', overrideRes.error);
+      const overrideDump = JSON.parse(overrideRes.text ?? '{}') as {
+        argv: string[];
+      };
+      assert.ok(
+        overrideDump.argv.includes('--max-budget-usd=1.75'),
+        `Expected per-task --max-budget-usd=1.75 override, got: ${JSON.stringify(overrideDump.argv)}`,
+      );
+      for (const a of adaptersWithBudget) await a.dispose();
+
+      // 6b. Default (unset claudeDefaultMaxBudgetUsd) omits --max-budget-usd via WorkerService
+      const wsBudgetDir = path.join(a3Dir, 'ws-default-budget');
+      mkdirSync(wsBudgetDir, { recursive: true });
+      let wsSettings = createDefaultWorkerSettings();
+      const wsDefault = new WorkerService({
+        dataDir: wsBudgetDir,
+        getModelRoles: () => ({
+          bunny: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
+          planner: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
+          worker: { providerId: 'minimax', modelId: 'MiniMax-M2.5' },
+          detail: { inheritWorker: true },
+        }),
+        getWorkerSettings: () => wsSettings,
+        persistWorkerSettings: (next) => {
+          wsSettings = next;
+        },
+        getRunnableCliModelCatalog: () => ({
+          minimaxSource: 'minimax_api_key',
+          minimaxReady: false,
+          minimaxModels: [],
+          defaultModel: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
+          providers: [],
+        }),
+        getLiveRuntimeHost: () => undefined,
+        ensureLiveRuntime: async () => undefined,
+        resolveRuntimeProviderId: (id) => id,
+        externalAdapterOptions: {
+          commandOverrides: {
+            'native:claude-sdk': {
+              command: fakeClaude.command,
+              baseArgs: fakeClaude.baseArgs,
+              nodeExecutable: fakeClaude.nodeExecutable,
+              env: {
+                ANTHROPIC_API_KEY: 'sk-ant-a3-default-unlimited',
+                FAKE_CLAUDE_MODE: 'dump_env',
+              },
+            },
+          },
+        },
+      });
+      try {
+        const defaultBudgetRes = await (
+          await wsDefault.externalDriver.startTurn(
+            {
+              runId: 'wp-a3-ws-unset-budget',
+              profileId: 'claude-unlimited',
+              prompt: 'check unset budget',
+              workspaceDir: runWs,
+              access: 'read',
+              target: {
+                kind: 'external',
+                backendId: 'native:claude-sdk',
+                authMode: 'api-key',
+                access: 'read',
+                sandboxMode: 'read-only',
+                approvalPolicy: 'read-only',
+              },
+            },
+            { requestPermission: async () => 'deny' },
+          )
+        ).done;
+        assert.equal(
+          defaultBudgetRes.status,
+          'completed',
+          defaultBudgetRes.error,
+        );
+        const defaultDump = JSON.parse(defaultBudgetRes.text ?? '{}') as {
+          argv: string[];
+        };
+        assert.equal(
+          defaultDump.argv.some((a) => a.startsWith('--max-budget-usd')),
+          false,
+          `Default unset claudeDefaultMaxBudgetUsd must omit --max-budget-usd, got: ${JSON.stringify(defaultDump.argv)}`,
+        );
+      } finally {
+        await wsDefault.close();
+      }
+    } finally {
+      await pm.disposeAll();
+    }
+  }
+}
+
 async function main(): Promise<void> {
   scrubInheritedEnvironment();
   enforceZeroTelemetryEnvironment();
@@ -5939,51 +6924,56 @@ async function main(): Promise<void> {
   try {
     await testAcpWorkerAdapterEndToEnd(tempRoot, acpSdkUrl);
     console.log(
-      '[verify:external-workers] 1/8 PASS: AcpWorkerAdapter (@agentclientprotocol/sdk, .cmd shim, banner pre-filter, set_config_option + -32601 degrade, -32000 auth, permissions + timeout + waitingSlotPolicy, session/cancel confirmed exit)',
+      '[verify:external-workers] 1/10 PASS: AcpWorkerAdapter (@agentclientprotocol/sdk, .cmd shim, banner pre-filter, set_config_option + -32601 degrade, -32000 auth, permissions + timeout + waitingSlotPolicy, session/cancel confirmed exit)',
     );
 
     await testCodexAppServerPooledDaemon(tempRoot);
     console.log(
-      '[verify:external-workers] 2/8 PASS: CodexAppServerAdapter (pooled-daemon reuse, turn/steer, turn/interrupt preserves shared daemon PID, sandbox/approval mapping, idle TTL eviction)',
+      '[verify:external-workers] 2/10 PASS: CodexAppServerAdapter (pooled-daemon reuse, turn/steer, turn/interrupt preserves shared daemon PID, sandbox/approval mapping, idle TTL eviction)',
     );
 
     await testClaudeBareComplianceAndCircuitBreaker(tempRoot);
     console.log(
-      '[verify:external-workers] 3/8 PASS: ClaudeBareAdapter (--bare mandatory, hard reject local-cli-session, BYOK & cloud IAM, control_request, turn-count circuit breaker, isolated 429 bucket cooldown)',
+      '[verify:external-workers] 3/10 PASS: ClaudeBareAdapter (--bare mandatory, hard reject local-cli-session, BYOK & cloud IAM, control_request, turn-count circuit breaker, isolated 429 bucket cooldown)',
     );
 
     await testDriverFallbackDiffRedactionAndLeakChecks(tempRoot);
     await testWorkerServiceDefaultAdaptersAndProbeSmoke(tempRoot);
     console.log(
-      '[verify:external-workers] 4/8 PASS: ExternalAgentWorkerDriver (tool output throttle/truncation, fallback worktree git diff + path confinement + secret redaction, binary/oversized skip, DTO leak checks, 5-adapter WorkerService wiring, WP-G validation/sanitization & read-only probe smoke)',
+      '[verify:external-workers] 4/10 PASS: ExternalAgentWorkerDriver (tool output throttle/truncation, fallback worktree git diff + path confinement + secret redaction, binary/oversized skip, DTO leak checks, 5-adapter WorkerService wiring, WP-G validation/sanitization & read-only probe smoke)',
     );
 
     await testQaAuditRegressions(tempRoot);
     console.log(
-      '[verify:external-workers] 5/8 PASS: QA audit regressions (unconfirmed cancel lease retention, Codex stdin-close crash recovery + tombstone + cross-turn approval isolation, permission timeout/concurrent lease resume, symlink diff containment, extraArgs privilege blocking, pool capacity race & neutral CWD)',
+      '[verify:external-workers] 5/10 PASS: QA audit regressions (unconfirmed cancel lease retention, Codex stdin-close crash recovery + tombstone + cross-turn approval isolation, permission timeout/concurrent lease resume, symlink diff containment, extraArgs privilege blocking, pool capacity race & neutral CWD)',
     );
 
     await testMargoPolishRegressions(tempRoot, acpSdkUrl);
     console.log(
-      '[verify:external-workers] 6/8 PASS: Margo P2/P3 polish regressions (NotebookEdit/MultiEdit/TodoWrite read-only + --resume validation, cross-chunk + summary redaction, post-start abort & non-cancel unconfirmed-exit lease retention, Codex bounded interrupt timeout & ambiguous threadId fail-closed, concurrent probeAdaptersPublic, unapplied effectiveModel omission)',
+      '[verify:external-workers] 6/10 PASS: Margo P2/P3 polish regressions (NotebookEdit/MultiEdit/TodoWrite read-only + --resume validation, cross-chunk + summary redaction, post-start abort & non-cancel unconfirmed-exit lease retention, Codex bounded interrupt timeout & ambiguous threadId fail-closed, concurrent probeAdaptersPublic, unapplied effectiveModel omission)',
     );
 
     await testWpA1EnvWhitelistAndCodexShellEnvPolicy(tempRoot, acpSdkUrl);
     console.log(
-      '[verify:external-workers] 7/8 PASS: WP-A1 child env whitelist, hard denylist, per-adapter passthroughEnvKeys & Codex shell_environment_policy tightening',
+      '[verify:external-workers] 7/10 PASS: WP-A1 child env whitelist, hard denylist, per-adapter passthroughEnvKeys & Codex shell_environment_policy tightening',
     );
 
     await testWpA2ReadOnlyApprovalCodexPoolAndRedaction(tempRoot, acpSdkUrl);
     console.log(
-      '[verify:external-workers] 8/9 PASS: WP-A2 read-only fail-closed (READ_ONLY_UNENFORCEABLE + READ_ONLY_VIOLATION), unified fail-closed isMutatingToolRequest, Claude --permission-prompt-tool stdio + initialize handshake, Codex pool isolation / thread resume binding / -32601 dispatch / sandboxPolicy, and full stream/approval/pre-truncation stderr redaction',
+      '[verify:external-workers] 8/10 PASS: WP-A2 read-only fail-closed (READ_ONLY_UNENFORCEABLE + READ_ONLY_VIOLATION), unified fail-closed isMutatingToolRequest, Claude --permission-prompt-tool stdio + initialize handshake, Codex pool isolation / thread resume binding / -32601 dispatch / sandboxPolicy, and full stream/approval/pre-truncation stderr redaction',
+    );
+
+    await testWpA3ArgHardeningAndAdapterHygiene(tempRoot, acpSdkUrl);
+    console.log(
+      '[verify:external-workers] 9/10 PASS: WP-A3 per-backend extraArgs allowlist, model/effort hardening + --flag=value passing, Windows executable resolution hardening, git diff synthesis hardening, and claudeDefaultMaxBudgetUsd wiring',
     );
 
     await testAsyncBatchedFallbackDiffAndNonBlockingTimer(tempRoot);
     console.log(
-      '[verify:external-workers] 9/9 PASS: Async batched synthesizeFallbackWorktreeDiff (modified, added, staged-only, deleted, renamed, binary/symlink filtering & non-blocking 10ms timer)',
+      '[verify:external-workers] 10/10 PASS: Async batched synthesizeFallbackWorktreeDiff (modified, added, staged-only, deleted, renamed, binary/symlink filtering & non-blocking 10ms timer)',
     );
 
-    console.log('[verify:external-workers] ALL CHECKS PASSED (9/9)');
+    console.log('[verify:external-workers] ALL CHECKS PASSED (10/10)');
   } finally {
     try {
       rmSync(tempRoot, {
