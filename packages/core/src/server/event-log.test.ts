@@ -17,6 +17,8 @@ class MockSseResponse extends EventEmitter {
   chunks: string[] = [];
   writableEnded = false;
   destroyed = false;
+  writeError: Error | undefined;
+  writeAttempts = 0;
 
   writeHead(statusCode: number, headers: Record<string, string>): this {
     this.statusCode = statusCode;
@@ -29,6 +31,10 @@ class MockSseResponse extends EventEmitter {
   }
 
   write(chunk: string): boolean {
+    this.writeAttempts += 1;
+    if (this.writeError) {
+      throw this.writeError;
+    }
     if (this.writableEnded || this.destroyed) {
       throw new Error('Cannot write to closed mock response');
     }
@@ -191,5 +197,27 @@ describe('ConversationQueueEventHub', () => {
     assert.equal(resB.writableEnded, true);
     assert.equal(hub.streamCount, 0);
     assert.equal(hub.currentCursor(convA), 'qev-0');
+  });
+
+  it('evicts empty streams when a heartbeat write throws', (t) => {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+
+    const hub = new ConversationQueueEventHub();
+    const convId = 'miniapp:heartbeat-error' as ConversationId;
+    const res = new MockSseResponse();
+
+    hub.attachSseClient(convId, res.asServerResponse());
+    assert.equal(hub.streamCount, 1);
+    const initialWrites = res.writeAttempts;
+
+    res.writeError = new Error('Simulated heartbeat write failure');
+    t.mock.timers.tick(15_000);
+
+    assert.equal(res.writeAttempts, initialWrites + 1);
+    assert.equal(hub.streamCount, 0);
+
+    // Ensure the heartbeat interval was cleared and no further writes occur.
+    t.mock.timers.tick(30_000);
+    assert.equal(res.writeAttempts, initialWrites + 1);
   });
 });
