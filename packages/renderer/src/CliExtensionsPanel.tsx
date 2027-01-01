@@ -43,6 +43,11 @@ import {
 import { ConfirmAlertDialog } from './components/ConfirmAlertDialog';
 import { Badge } from './components/ui/badge';
 import { Button } from './components/ui/button';
+import {
+  COPY_GLOSSARY,
+  formatUserFacingError,
+  isOfflineRuntimeUnavailableError,
+} from './lib/copy';
 import { MotionSwitchPill } from './lib/motion';
 
 export type ExtensionsTab = 'mcp' | 'plugins' | 'skills';
@@ -153,6 +158,7 @@ export function CliExtensionsPanel({
 
   // --- MCP state ---
   const [mcpServers, setMcpServers] = useState<readonly CliMcpServer[]>([]);
+  const [offlineRuntime, setOfflineRuntime] = useState(false);
   const [mcpLoading, setMcpLoading] = useState(false);
   const [mcpBusyId, setMcpBusyId] = useState<string | null>(null);
   const [confirmDeleteMcpId, setConfirmDeleteMcpId] = useState<string | null>(
@@ -402,6 +408,7 @@ export function CliExtensionsPanel({
           );
         }
 
+        setOfflineRuntime(false);
         if (
           override &&
           readSeq === sessionMcpReadSeqRef.current &&
@@ -439,20 +446,28 @@ export function CliExtensionsPanel({
           activeConversationIdRef.current === convId
         ) {
           setSessionDraftLoadFailed(true);
-          setBanner({
-            ok: false,
-            text:
-              overrideResult.error instanceof Error
-                ? overrideResult.error.message
-                : '读取当前对话外部工具范围失败，请点击刷新重试',
-          });
+          if (isOfflineRuntimeUnavailableError(overrideResult.error)) {
+            setOfflineRuntime(true);
+          } else {
+            setBanner({
+              ok: false,
+              text: formatUserFacingError(
+                overrideResult.error,
+                '读取当前对话外部工具范围失败，请点击刷新重试',
+              ),
+            });
+          }
         }
       } catch (err) {
         if (seq !== mcpSeqRef.current) return;
-        setBanner({
-          ok: false,
-          text: err instanceof Error ? err.message : '读取外部工具列表失败',
-        });
+        if (isOfflineRuntimeUnavailableError(err)) {
+          setOfflineRuntime(true);
+        } else {
+          setBanner({
+            ok: false,
+            text: formatUserFacingError(err, '读取外部工具列表失败'),
+          });
+        }
       } finally {
         if (seq === mcpSeqRef.current) setMcpLoading(false);
       }
@@ -494,10 +509,12 @@ export function CliExtensionsPanel({
         }
       } catch (err) {
         if (seq !== pluginsDiscoverySeqRef.current) return;
-        setBanner({
-          ok: false,
-          text: err instanceof Error ? err.message : '读取插件来源失败',
-        });
+        if (!isOfflineRuntimeUnavailableError(err)) {
+          setBanner({
+            ok: false,
+            text: formatUserFacingError(err, '读取插件来源失败'),
+          });
+        }
       } finally {
         if (seq === pluginsDiscoverySeqRef.current) setDiscoveryLoading(false);
       }
@@ -549,6 +566,7 @@ export function CliExtensionsPanel({
         }
         setInstalledPlugins(installed);
         setInstalledStatusReady(true);
+        setOfflineRuntime(false);
         onInstalledPluginIdsChangeRef.current?.(
           installed.map((p) => p.id),
           true,
@@ -557,10 +575,14 @@ export function CliExtensionsPanel({
       } catch (err) {
         if (seq !== pluginsSeqRef.current) return;
         setInstalledStatusReady(false);
-        setBanner({
-          ok: false,
-          text: err instanceof Error ? err.message : '读取插件列表失败',
-        });
+        if (isOfflineRuntimeUnavailableError(err)) {
+          setOfflineRuntime(true);
+        } else {
+          setBanner({
+            ok: false,
+            text: formatUserFacingError(err, '读取插件列表失败'),
+          });
+        }
       } finally {
         if (seq === pluginsSeqRef.current) setPluginsLoading(false);
         await discoveryPromise;
@@ -583,12 +605,17 @@ export function CliExtensionsPanel({
       )
         return;
       setSkills(list);
+      setOfflineRuntime(false);
     } catch (err) {
       if (seq !== skillsSeqRef.current) return;
-      setBanner({
-        ok: false,
-        text: err instanceof Error ? err.message : '读取技能列表失败',
-      });
+      if (isOfflineRuntimeUnavailableError(err)) {
+        setOfflineRuntime(true);
+      } else {
+        setBanner({
+          ok: false,
+          text: formatUserFacingError(err, '读取技能列表失败'),
+        });
+      }
     } finally {
       if (seq === skillsSeqRef.current) setSkillsLoading(false);
     }
@@ -607,8 +634,7 @@ export function CliExtensionsPanel({
         if (seq !== hubSeqRef.current) return;
         setHubCatalog({
           state: 'unavailable',
-          reason:
-            err instanceof Error ? err.message : '技能库暂不可达，请稍后重试',
+          reason: formatUserFacingError(err, '技能库暂不可达，请稍后重试'),
         });
       } finally {
         if (seq === hubSeqRef.current) setHubLoading(false);
@@ -776,7 +802,7 @@ export function CliExtensionsPanel({
       onExtensionsUpdated?.();
       report(true, `已添加外部工具「${created.name}」`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '添加外部工具失败');
+      report(false, formatUserFacingError(err, '添加外部工具失败'));
     } finally {
       setMcpBusyId(null);
     }
@@ -796,7 +822,7 @@ export function CliExtensionsPanel({
       onExtensionsUpdated?.();
       report(true, `已更新外部工具「${updated.name}」`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '更新外部工具失败');
+      report(false, formatUserFacingError(err, '更新外部工具失败'));
     } finally {
       setMcpBusyId(null);
     }
@@ -822,10 +848,7 @@ export function CliExtensionsPanel({
         enabled ? `已启用「${updated.name}」` : `已停用「${updated.name}」`,
       );
     } catch (err) {
-      report(
-        false,
-        err instanceof Error ? err.message : '切换外部工具状态失败',
-      );
+      report(false, formatUserFacingError(err, '切换外部工具状态失败'));
     } finally {
       setMcpBusyId(null);
     }
@@ -850,7 +873,7 @@ export function CliExtensionsPanel({
       onExtensionsUpdated?.();
       report(true, `已删除外部工具「${server.name}」`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '删除外部工具失败');
+      report(false, formatUserFacingError(err, '删除外部工具失败'));
     } finally {
       setMcpBusyId(null);
     }
@@ -871,7 +894,7 @@ export function CliExtensionsPanel({
         report(false, `「${server.name}」${result.reason}`);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '检查连接失败';
+      const msg = formatUserFacingError(err, '检查连接失败');
       setProbeById((prev) => ({
         ...prev,
         [server.id]: { state: 'failed', reason: msg },
@@ -911,7 +934,7 @@ export function CliExtensionsPanel({
         );
       }
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '发起授权失败');
+      report(false, formatUserFacingError(err, '发起授权失败'));
     } finally {
       setMcpBusyId(null);
     }
@@ -935,7 +958,7 @@ export function CliExtensionsPanel({
       await loadMcp();
       report(true, `已取消「${server.name}」授权`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '取消授权失败');
+      report(false, formatUserFacingError(err, '取消授权失败'));
     } finally {
       setMcpBusyId(null);
     }
@@ -958,7 +981,7 @@ export function CliExtensionsPanel({
       await loadMcp();
       report(true, `已清除「${server.name}」授权凭据`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '清除授权失败');
+      report(false, formatUserFacingError(err, '清除授权失败'));
     } finally {
       setMcpBusyId(null);
     }
@@ -1024,10 +1047,7 @@ export function CliExtensionsPanel({
           : `当前对话已限定使用 ${updated.serverIds.length} 个所选外部工具`,
       );
     } catch (err) {
-      report(
-        false,
-        err instanceof Error ? err.message : '保存当前对话外部工具范围失败',
-      );
+      report(false, formatUserFacingError(err, '保存当前对话外部工具范围失败'));
     } finally {
       if (saveSeq === sessionMcpSaveSeqRef.current) {
         sessionMcpSavingRef.current = false;
@@ -1092,7 +1112,7 @@ export function CliExtensionsPanel({
       onSkillsChanged?.();
       report(true, `已安装插件「${installed.name}」`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '安装插件失败');
+      report(false, formatUserFacingError(err, '安装插件失败'));
     } finally {
       pluginMutationInFlightRef.current = Math.max(
         0,
@@ -1145,7 +1165,7 @@ export function CliExtensionsPanel({
       }
       report(true, `已导入并安装本地插件「${installed.name}」`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '导入本地插件失败');
+      report(false, formatUserFacingError(err, '导入本地插件失败'));
     } finally {
       if (mutated) {
         pluginMutationInFlightRef.current = Math.max(
@@ -1188,7 +1208,7 @@ export function CliExtensionsPanel({
           : `已停用插件「${updated.name}」`,
       );
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '切换插件状态失败');
+      report(false, formatUserFacingError(err, '切换插件状态失败'));
     } finally {
       pluginMutationInFlightRef.current = Math.max(
         0,
@@ -1228,7 +1248,7 @@ export function CliExtensionsPanel({
       onSkillsChanged?.();
       report(true, `已卸载插件「${plugin.name}」`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '卸载插件失败');
+      report(false, formatUserFacingError(err, '卸载插件失败'));
     } finally {
       pluginMutationInFlightRef.current = Math.max(
         0,
@@ -1264,7 +1284,7 @@ export function CliExtensionsPanel({
           : `已停用技能「${updated.name}」`,
       );
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '切换技能状态失败');
+      report(false, formatUserFacingError(err, '切换技能状态失败'));
     } finally {
       setSkillBusyId(null);
     }
@@ -1278,7 +1298,7 @@ export function CliExtensionsPanel({
       const preview = await cliExtensions.previewSkill({ catalogId });
       setSkillPreview(preview);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '获取技能预览失败');
+      report(false, formatUserFacingError(err, '获取技能预览失败'));
     } finally {
       setSkillInstalling(false);
     }
@@ -1297,7 +1317,7 @@ export function CliExtensionsPanel({
       const preview = await cliExtensions.previewSkill({ url: trimmed });
       setSkillPreview(preview);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '预览远端技能失败');
+      report(false, formatUserFacingError(err, '预览远端技能失败'));
     } finally {
       setSkillInstalling(false);
     }
@@ -1319,10 +1339,7 @@ export function CliExtensionsPanel({
       report(true, `已安装技能「${installed.name}」，可直接在输入栏用 / 调用`);
     } catch (err) {
       setSkillPreview(null);
-      report(
-        false,
-        err instanceof Error ? err.message : '安装技能失败，请重新预览确认',
-      );
+      report(false, formatUserFacingError(err, '安装技能失败，请重新预览确认'));
     } finally {
       setSkillInstalling(false);
     }
@@ -1389,7 +1406,9 @@ export function CliExtensionsPanel({
               {tab === 'mcp' && (
                 <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
               )}
-              <span className="motion-switch-label">外部工具·MCP</span>
+              <span className="motion-switch-label">
+                {COPY_GLOSSARY.externalToolsTabLabel}
+              </span>
             </Button>
           </div>
         </div>
@@ -1411,7 +1430,9 @@ export function CliExtensionsPanel({
                 {tab === 'mcp' && (
                   <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
                 )}
-                <span className="motion-switch-label">外部工具（MCP）</span>
+                <span className="motion-switch-label">
+                  {COPY_GLOSSARY.externalToolsTabLabel}
+                </span>
               </Button>
               {mode === 'all' && (
                 <Button
@@ -1444,6 +1465,17 @@ export function CliExtensionsPanel({
             </div>
           </div>
         )}
+
+      {offlineRuntime && (
+        <div
+          className="account-banner"
+          role="status"
+          data-tone="info"
+          data-testid="extensions-offline-hint"
+        >
+          <span>{COPY_GLOSSARY.offlineRuntimeCalmHint}</span>
+        </div>
+      )}
 
       {banner && (
         <div
@@ -1492,7 +1524,7 @@ export function CliExtensionsPanel({
               </Button>
             </div>
             <p className="account-hint">
-              支持连接本机工具程序与远程工具服务；仅个人配置支持编辑或删除，敏感参数在独立安全窗口中录入。
+              {COPY_GLOSSARY.externalToolsHelperText}
             </p>
 
             {mcpServers.length === 0 ? (
@@ -2349,7 +2381,7 @@ export function CliExtensionsPanel({
               title="确认删除外部工具？"
               description={
                 mcpTarget
-                  ? `将移除 MCP 外部工具「${mcpTarget.name}」的配置与授权状态。`
+                  ? `将移除外部工具「${mcpTarget.name}」的配置与授权状态。`
                   : ''
               }
               confirmLabel="确认删除"

@@ -109,9 +109,7 @@ export function SettingsAdvancedSection({
   return (
     <section data-testid="settings-section-advanced">
       <h4 className="tb-page-title">高级</h4>
-      <p className="tb-page-lead">
-        权限与沙箱、工作器与并发配额（含保留工作树清理）及工作区技能管理。
-      </p>
+      <p className="tb-page-lead">一般不需要改。改之前先确认你知道它的作用。</p>
 
       {(cliSecurity || hasWorkersBridge || cliExtensions) && (
         <div className="tb-seg mb-4" role="tablist" aria-label="高级设置分组">
@@ -144,7 +142,7 @@ export function SettingsAdvancedSection({
               {effectiveTab === 'workers' && (
                 <MotionSwitchPill layoutId={`${advancedTabsPillId}-pill`} />
               )}
-              <span className="motion-switch-label">工作器与并发</span>
+              <span className="motion-switch-label">同时运行与助手</span>
             </Button>
           )}
           {cliExtensions && (

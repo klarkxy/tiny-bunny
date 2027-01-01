@@ -29,6 +29,7 @@ import {
   PopoverTrigger,
 } from '@/components/ui/popover';
 import { Switch } from '@/components/ui/switch';
+import { formatShortcut } from '@/lib/platform';
 import type { Route } from '@/stores';
 
 export type BunnyMood = 'idle' | 'busy' | 'waiting';
@@ -212,10 +213,7 @@ export function ChatHeader({
 
   const tasksActive = route.kind === 'tasks';
   const miniAppActive = route.kind === 'miniapp';
-  const shortcutLabel =
-    typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform)
-      ? '⌘K'
-      : 'Ctrl+K';
+  const shortcutLabel = formatShortcut('K');
 
   return (
     <header className="tb-topbar" data-mood={mood}>

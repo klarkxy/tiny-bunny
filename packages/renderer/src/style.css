@@ -1438,6 +1438,192 @@
     color: var(--danger);
   }
 
+  .account-banner[data-tone="info"] {
+    border-color: var(--line);
+    color: var(--muted);
+  }
+
+  /* ========================================================================
+     WP-UI-4: First-Launch Welcome Card, Calm Empty State & Technical Details
+     ======================================================================== */
+  .tb-welcome {
+    margin: auto 0;
+    border-radius: var(--r-lg);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    padding: var(--s5);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .tb-welcome-title {
+    margin: 0 0 var(--s1);
+    font-size: var(--t-xl);
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .tb-welcome-text {
+    margin: 0 0 var(--s4);
+    font-size: var(--t-sm);
+    color: var(--muted);
+    line-height: 1.55;
+  }
+
+  .tb-welcome-choices {
+    display: grid;
+    gap: var(--s2);
+  }
+
+  .tb-welcome-choice {
+    width: 100%;
+    height: auto;
+    min-height: 54px;
+    justify-content: flex-start;
+    align-items: center;
+    gap: var(--s3);
+    padding: var(--s3);
+    border-radius: var(--r-md);
+    border: 1px solid var(--line);
+    background: var(--paper);
+    text-align: left;
+    white-space: normal;
+  }
+
+  .tb-welcome-choice:hover {
+    border-color: var(--line-strong);
+    background: var(--alt);
+  }
+
+  .tb-welcome-choice-main {
+    border-color: color-mix(in srgb, var(--rose) 45%, var(--line));
+    background: var(--rose-soft);
+  }
+
+  .tb-welcome-choice-main:hover {
+    border-color: color-mix(in srgb, var(--rose) 65%, var(--line));
+    background: color-mix(in srgb, var(--rose-soft) 88%, var(--surface));
+  }
+
+  .tb-welcome-choice-icon {
+    color: var(--rose);
+  }
+
+  .tb-welcome-choice-body {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .tb-welcome-choice-title {
+    display: block;
+    font-weight: 600;
+    font-size: var(--t-md);
+    color: var(--ink);
+  }
+
+  .tb-welcome-choice-sub {
+    display: block;
+    font-size: var(--t-xs);
+    font-weight: 400;
+    color: var(--muted);
+  }
+
+  .tb-empty-hello {
+    margin: auto 0;
+    padding: var(--s6) var(--s2);
+    text-align: center;
+    color: var(--muted);
+  }
+
+  .tb-empty-hello-title {
+    margin: 0 0 var(--s1);
+    font-size: var(--t-xl);
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .tb-empty-hello-sub {
+    margin: 0;
+    font-size: var(--t-sm);
+    color: var(--muted);
+  }
+
+  .tb-empty-suggests {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--s2);
+    justify-content: center;
+    margin-top: var(--s4);
+  }
+
+  .tb-empty-suggest-chip {
+    border-radius: 999px;
+    font-weight: 400;
+    color: var(--muted);
+  }
+
+  .tb-empty-suggest-chip:hover {
+    color: var(--ink);
+  }
+
+  .tb-more {
+    margin-top: var(--s1);
+  }
+
+  .tb-more-trigger {
+    padding: 0 var(--s1);
+    height: 24px;
+    min-height: 24px;
+    font-size: var(--t-xs);
+    color: var(--faint);
+    font-weight: 400;
+  }
+
+  .tb-more-trigger:hover {
+    color: var(--muted);
+  }
+
+  .tb-more-body {
+    margin-top: var(--s2);
+    padding: var(--s2) var(--s3);
+    border-radius: var(--r-sm);
+    background: var(--paper);
+    border: 1px solid var(--line);
+  }
+
+  .tb-kv {
+    margin: 0;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: var(--s1) var(--s3);
+    font-size: var(--t-xs);
+    color: var(--muted);
+  }
+
+  .tb-kv dt {
+    margin: 0;
+    color: var(--faint);
+    white-space: nowrap;
+  }
+
+  .tb-kv dd {
+    margin: 0;
+    min-width: 0;
+  }
+
+  .tb-kv code {
+    font:
+      12px / 1.5 ui-monospace,
+      SFMono-Regular,
+      Menlo,
+      Consolas,
+      monospace;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
   .account-banner span {
     flex: 1;
     min-width: 0;

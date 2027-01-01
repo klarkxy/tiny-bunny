@@ -12,6 +12,7 @@ import { useCallback, useEffect } from 'react';
 import type { RequestResolution } from '@/Chat';
 import type { BunnyShellHost } from '@/context/BridgeContext';
 import type { LatestRequestGuard } from '@/hooks/useLatestRequest';
+import { formatUserFacingError, SERVICE_NAME } from '@/lib/copy';
 import type { AppStores, ConversationKey } from '@/stores';
 import { nextRequestId } from './chat-formatters';
 import type { CurrentConversationMeta } from './useTurnOverAndCompact';
@@ -66,7 +67,7 @@ export function useComposerAndCards({
         if (sendFolders.length > 0) {
           stores.conversation.addFolders(targetKey, sendFolders);
         }
-        notify(err instanceof Error ? err.message : '发送失败，Core 暂不可用');
+        notify(formatUserFacingError(err, `发送失败，${SERVICE_NAME}暂不可用`));
       };
 
       const realtime = liveBridge.realtime;
@@ -170,9 +171,7 @@ export function useComposerAndCards({
             return true;
           }
         }
-        notify(
-          err instanceof Error ? err.message : '保存失败，请直接重试或修改',
-        );
+        notify(formatUserFacingError(err, '保存失败，请直接重试或修改'));
         return false;
       }
     },
@@ -206,11 +205,7 @@ export function useComposerAndCards({
             stores.conversation.applyQueueSnapshot(targetKey, fresh),
           )
           .catch(() => undefined);
-        notify(
-          err instanceof Error
-            ? err.message
-            : '排队顺序刚发生变化，已刷新请重试',
-        );
+        notify(formatUserFacingError(err, '排队顺序刚发生变化，已刷新请重试'));
       }
     },
     [liveBridge, stores, getCurrentConversationMeta, ensureLatestQueue, notify],
@@ -241,11 +236,7 @@ export function useComposerAndCards({
             stores.conversation.applyQueueSnapshot(targetKey, fresh),
           )
           .catch(() => undefined);
-        notify(
-          err instanceof Error
-            ? err.message
-            : '排队列表刚发生变化，已刷新请重试',
-        );
+        notify(formatUserFacingError(err, '排队列表刚发生变化，已刷新请重试'));
       }
     },
     [liveBridge, stores, getCurrentConversationMeta, ensureLatestQueue, notify],
@@ -256,9 +247,7 @@ export function useComposerAndCards({
     void liveBridge.realtime
       .stopCurrent(getCurrentConversationMeta().conversationId)
       .then(() => notify('已停止当前回复'))
-      .catch((err) =>
-        notify(err instanceof Error ? err.message : '停止当前回复失败'),
-      );
+      .catch((err) => notify(formatUserFacingError(err, '停止当前回复失败')));
   }, [liveBridge, getCurrentConversationMeta, notify]);
 
   const handleStopTask = useCallback(
@@ -267,9 +256,7 @@ export function useComposerAndCards({
       void liveBridge.realtime
         .stopTask(taskId)
         .then(() => notify('已停止该后台任务'))
-        .catch((err) =>
-          notify(err instanceof Error ? err.message : '停止后台任务失败'),
-        );
+        .catch((err) => notify(formatUserFacingError(err, '停止后台任务失败')));
     },
     [liveBridge, notify],
   );
@@ -278,9 +265,7 @@ export function useComposerAndCards({
     const stopAction = liveBridge.realtime?.stopAll ?? liveBridge.stopAll;
     void stopAction()
       .then(() => notify('已停止全部运行中的回复和后台任务'))
-      .catch((err) =>
-        notify(err instanceof Error ? err.message : '全部停止失败'),
-      );
+      .catch((err) => notify(formatUserFacingError(err, '全部停止失败')));
   }, [liveBridge, notify]);
 
   const handlePickAttachments = useCallback(() => {
@@ -294,9 +279,7 @@ export function useComposerAndCards({
         stores.conversation.addAttachments(targetKey, picked);
         notify(`已添加附件：${picked.map((item) => item.name).join('、')}`);
       })
-      .catch((err) =>
-        notify(err instanceof Error ? err.message : '选择附件失败'),
-      );
+      .catch((err) => notify(formatUserFacingError(err, '选择附件失败')));
   }, [liveBridge, stores, getCurrentConversationMeta, notify]);
 
   const handleRemoveAttachment = useCallback(
@@ -349,7 +332,7 @@ export function useComposerAndCards({
             .then((items) => ({ items }))
             .catch((err) => ({
               items: [] as readonly FolderRef[],
-              error: err instanceof Error ? err.message : '解析文件夹失败',
+              error: formatUserFacingError(err, '解析文件夹失败'),
             }))
         : Promise.resolve({ items: [] as readonly FolderRef[] });
 
@@ -362,7 +345,7 @@ export function useComposerAndCards({
             .then((items) => ({ items }))
             .catch((err) => ({
               items: [] as readonly AttachmentRef[],
-              error: err instanceof Error ? err.message : '添加附件失败',
+              error: formatUserFacingError(err, '添加附件失败'),
             }))
         : Promise.resolve({ items: [] as readonly AttachmentRef[] });
 
@@ -394,7 +377,7 @@ export function useComposerAndCards({
                 authorizedFolders.push(folder);
               } catch (err) {
                 folderErrors.push(
-                  `文件夹「${folder.name}」授权失败：${err instanceof Error ? err.message : '请稍后重试'}`,
+                  `文件夹「${folder.name}」授权失败：${formatUserFacingError(err, '请稍后重试')}`,
                 );
               }
             }
@@ -457,9 +440,7 @@ export function useComposerAndCards({
         .then(() => {
           stores.shell.updateMiniAppPlugins(targetAppId, nextList);
         })
-        .catch((err) =>
-          notify(err instanceof Error ? err.message : '更新插件选择失败'),
-        );
+        .catch((err) => notify(formatUserFacingError(err, '更新插件选择失败')));
     },
     [app, activePlugins, liveBridge, stores, notify],
   );
@@ -520,7 +501,7 @@ export function useComposerAndCards({
           ) {
             stores.conversation.setAllowAlwaysForCard(targetCardId, false);
           }
-          notify(err instanceof Error ? err.message : '提交回复失败');
+          notify(formatUserFacingError(err, '提交回复失败'));
         })
         .finally(() => {
           stores.conversation.setSubmittingCardId((prev) =>

@@ -4,6 +4,7 @@ import type {
   Settings as SettingsData,
 } from '@tiny-bunny/shared-contract';
 import { createLatestRequestGuard } from '../hooks/useLatestRequest';
+import { formatUserFacingError } from '../lib/copy';
 import type { ConversationStore } from './conversation-store';
 import { createExternalStore, type ExternalStore } from './create-store';
 import type { ShellStore } from './shell-store';
@@ -78,6 +79,8 @@ export function createAccountStore(): AccountStore {
       ) {
         shellStore.updateSettings(updated);
         store.setState((prev) => ({ ...prev, lastSyncedAt: Date.now() }));
+      } else if (inFlightWrites > 0) {
+        needsReconcile = true;
       }
       refreshSegmentProjectIds(bridge, shellStore);
       return updated;
@@ -114,7 +117,7 @@ export function createAccountStore(): AccountStore {
       return true;
     } catch (err) {
       needsReconcile = true;
-      onNotify?.(err instanceof Error ? err.message : '保存设置失败');
+      onNotify?.(formatUserFacingError(err, '保存设置失败'));
       return false;
     } finally {
       inFlightWrites = Math.max(0, inFlightWrites - 1);

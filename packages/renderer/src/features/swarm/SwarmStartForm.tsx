@@ -86,7 +86,7 @@ export function SwarmStartForm({
             aria-pressed={mode === 'team'}
             onClick={() => onModeChange('team')}
           >
-            协同团队 (team)
+            协同团队
           </Button>
           <Button
             size="sm"
@@ -95,7 +95,7 @@ export function SwarmStartForm({
             aria-pressed={mode === 'direct-worker'}
             onClick={() => onModeChange('direct-worker')}
           >
-            直连工作器 (direct-worker)
+            单个助手
           </Button>
         </div>
       </div>
@@ -126,7 +126,7 @@ export function SwarmStartForm({
         </label>
 
         <div className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
-          <span>工作器配置档</span>
+          <span>助手配置</span>
           <Select
             value={selectProfileValue}
             disabled={enabledProfiles.length === 0}
@@ -138,15 +138,15 @@ export function SwarmStartForm({
           >
             <SelectTrigger
               size="sm"
-              aria-label="选择工作器配置档"
+              aria-label="选择助手配置"
               className="w-full"
             >
-              <SelectValue placeholder="暂无已启用配置档" />
+              <SelectValue placeholder="暂无已启用助手配置" />
             </SelectTrigger>
             <SelectContent>
               {enabledProfiles.length === 0 ? (
                 <SelectItem value={EMPTY_PROFILE_SENTINEL} disabled>
-                  暂无已启用配置档
+                  暂无已启用助手配置
                 </SelectItem>
               ) : (
                 enabledProfiles.map((profile) => (
@@ -162,14 +162,16 @@ export function SwarmStartForm({
 
       {enabledProfiles.length === 0 && (
         <div className="flex items-center justify-between gap-2 rounded-sm border border-warning/40 bg-warning-soft px-2.5 py-1.5 text-xs text-foreground">
-          <span>请先在「设置 › 高级」中启用至少一个工作器配置档。</span>
+          <span>
+            请先在「设置 › 高级 › 同时运行与助手」中启用至少一个助手配置。
+          </span>
           {onOpenWorkersSettings && (
             <Button
               size="sm"
               variant="secondary"
               onClick={onOpenWorkersSettings}
             >
-              去配置工作器
+              去配置助手
             </Button>
           )}
         </div>
@@ -190,8 +192,8 @@ export function SwarmStartForm({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="read-write">读写 (read-write)</SelectItem>
-              <SelectItem value="read">只读 (read)</SelectItem>
+              <SelectItem value="read-write">读写</SelectItem>
+              <SelectItem value="read">只读</SelectItem>
             </SelectContent>
           </Select>
         </div>
@@ -210,8 +212,8 @@ export function SwarmStartForm({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="share">独立 Worktree (share)</SelectItem>
-              <SelectItem value="inherit">共享当前工作区 (inherit)</SelectItem>
+              <SelectItem value="share">独立分支目录</SelectItem>
+              <SelectItem value="inherit">共享当前目录</SelectItem>
             </SelectContent>
           </Select>
         </div>

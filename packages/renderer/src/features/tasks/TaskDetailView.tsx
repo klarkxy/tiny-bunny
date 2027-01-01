@@ -24,10 +24,15 @@ import {
 } from '@/AccessiblePrimitives';
 import { AnimatedNumber } from '@/components/AnimatedNumber';
 import { AgentToolCard } from '@/components/agent/AgentToolCard';
+import {
+  type TechnicalDetailItem,
+  TechnicalDetails,
+} from '@/components/blocks';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { useCliBridgesBridge } from '@/context/BridgeContext';
 import { resolveArtifactOpenAction } from '@/features/drawer/history-types';
+import { formatUserFacingError, SERVICE_NAME } from '@/lib/copy';
 import { TaskArtifactsCard } from './TaskArtifactsCard';
 import {
   canStopTask,
@@ -131,9 +136,7 @@ export const TaskDetailView = memo(function TaskDetailView({
       } catch (err) {
         if (seq !== msgSeqRef.current) return;
         setMessagesSessionId(sessionId);
-        setMessagesError(
-          err instanceof Error ? err.message : '读取任务会话记录失败',
-        );
+        setMessagesError(formatUserFacingError(err, '读取任务会话记录失败'));
       } finally {
         if (seq === msgSeqRef.current) setMessagesLoading(false);
       }
@@ -154,7 +157,7 @@ export const TaskDetailView = memo(function TaskDetailView({
         setDiffLoaded(true);
       } catch (err) {
         if (seq !== diffSeqRef.current) return;
-        setDiffError(err instanceof Error ? err.message : '读取文件变更失败');
+        setDiffError(formatUserFacingError(err, '读取文件变更失败'));
       } finally {
         if (seq === diffSeqRef.current) setDiffLoading(false);
       }
@@ -310,7 +313,7 @@ export const TaskDetailView = memo(function TaskDetailView({
     diffLoaded && sessionDiff && sessionDiff.files.length > 0,
   );
   const diffStatusMessage = !cliBridges
-    ? '当前核心服务未启用文件变更查询能力。'
+    ? `当前${SERVICE_NAME}未启用文件变更查询能力。`
     : diffLoading
       ? '正在读取文件变更…'
       : diffError
@@ -674,6 +677,22 @@ export const TaskDetailView = memo(function TaskDetailView({
             </div>
           </div>
         )}
+
+        <TechnicalDetails
+          testId={`task-details-${selectedTask.id}`}
+          items={(() => {
+            const items: TechnicalDetailItem[] = [
+              { label: '任务编号', value: selectedTask.id },
+            ];
+            if (selectedTask.sessionId) {
+              items.push({ label: '会话编号', value: selectedTask.sessionId });
+            }
+            if (selectedTask.spaceName) {
+              items.push({ label: '所属空间', value: selectedTask.spaceName });
+            }
+            return items;
+          })()}
+        />
       </div>
     </aside>
   );

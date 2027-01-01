@@ -15,6 +15,7 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentConfirmationResolution } from '@/components/agent/AgentConfirmationCard';
+import { formatUserFacingError } from '@/lib/copy';
 import { useOptionalAppStores } from '@/stores';
 import {
   mergeDecisionsById,
@@ -185,7 +186,7 @@ export function useSwarmController({
         await onRefreshSwarmList();
       } catch (err) {
         if (!mountedRef.current || seq !== listSwarmsSeqRef.current) return;
-        setPanelError(err instanceof Error ? err.message : '加载蜂群列表失败');
+        setPanelError(formatUserFacingError(err, '加载蜂群列表失败'));
       } finally {
         if (mountedRef.current && seq === listSwarmsSeqRef.current) {
           setLoadingList(false);
@@ -240,9 +241,7 @@ export function useSwarmController({
         ) {
           return;
         }
-        setPanelError(
-          err instanceof Error ? err.message : '刷新蜂群留言板失败',
-        );
+        setPanelError(formatUserFacingError(err, '刷新蜂群留言板失败'));
       }
     },
     [bridge],
@@ -275,9 +274,7 @@ export function useSwarmController({
         ) {
           return;
         }
-        setPanelError(
-          err instanceof Error ? err.message : '刷新蜂群审批列表失败',
-        );
+        setPanelError(formatUserFacingError(err, '刷新蜂群审批列表失败'));
       }
     },
     [bridge],
@@ -323,7 +320,7 @@ export function useSwarmController({
         ) {
           return;
         }
-        setPanelError(err instanceof Error ? err.message : '加载蜂群详情失败');
+        setPanelError(formatUserFacingError(err, '加载蜂群详情失败'));
       } finally {
         activeDetailFetchesRef.current = Math.max(
           0,
@@ -496,7 +493,7 @@ export function useSwarmController({
     }
     if (!startProfileId) {
       setPanelError(
-        '当前没有可用的已启用工作器配置档，请先在「设置 › 高级」中启用。',
+        '当前没有可用的已启用助手配置，请先在「设置 › 高级 › 同时运行与助手」中启用。',
       );
       return;
     }
@@ -541,7 +538,7 @@ export function useSwarmController({
       void refreshSwarmList();
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = err instanceof Error ? err.message : '发起蜂群失败';
+      const msg = formatUserFacingError(err, '发起蜂群失败');
       setPanelError(msg);
       onNotify?.(msg);
     } finally {
@@ -566,7 +563,7 @@ export function useSwarmController({
       setMessages((prev) => mergeMessagesBySeq(prev, [posted]));
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = err instanceof Error ? err.message : '发送留言失败';
+      const msg = formatUserFacingError(err, '发送留言失败');
       setPanelError(msg);
       onNotify?.(msg);
     } finally {
@@ -610,7 +607,7 @@ export function useSwarmController({
       void refreshSwarmList();
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = err instanceof Error ? err.message : '提交蜂群审批失败';
+      const msg = formatUserFacingError(err, '提交蜂群审批失败');
       setPanelError(msg);
       onNotify?.(msg);
     } finally {
@@ -635,7 +632,7 @@ export function useSwarmController({
       void refreshSwarmList();
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = err instanceof Error ? err.message : '停止蜂群失败';
+      const msg = formatUserFacingError(err, '停止蜂群失败');
       setPanelError(msg);
       onNotify?.(msg);
     } finally {
@@ -656,7 +653,7 @@ export function useSwarmController({
       void refreshSwarmList();
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = err instanceof Error ? err.message : '结束蜂群失败';
+      const msg = formatUserFacingError(err, '结束蜂群失败');
       setPanelError(msg);
       onNotify?.(msg);
     } finally {
@@ -693,7 +690,7 @@ export function useSwarmController({
       void refreshSwarmList();
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = err instanceof Error ? err.message : '停止成员失败';
+      const msg = formatUserFacingError(err, '停止成员失败');
       setPanelError(msg);
       onNotify?.(msg);
     } finally {
@@ -718,7 +715,7 @@ export function useSwarmController({
       void refreshSwarmList();
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = err instanceof Error ? err.message : '终止成员失败';
+      const msg = formatUserFacingError(err, '终止成员失败');
       setPanelError(msg);
       onNotify?.(msg);
     } finally {

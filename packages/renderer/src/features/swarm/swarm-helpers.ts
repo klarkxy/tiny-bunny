@@ -13,6 +13,11 @@ import type {
   WorkerProfile,
 } from '@tiny-bunny/shared-contract';
 import type { BadgeProps } from '@/components/ui/badge';
+import {
+  formatBuiltinProfileLabel,
+  formatExternalBackendLabel,
+  SWARM_BACKEND_KIND_LABELS,
+} from '@/lib/copy';
 
 export type SwarmPanelTab = 'members' | 'board' | 'decisions';
 
@@ -49,12 +54,8 @@ export const MEMBER_STATE_META: Record<
   killed: { label: '已终止', variant: 'destructive' },
 };
 
-export const BACKEND_KIND_LABELS: Record<SwarmBackendKind, string> = {
-  builtin: '内置',
-  'external-acp': '外部 ACP',
-  'external-native': '外部原生',
-  'external-cli': '外部 CLI',
-};
+export const BACKEND_KIND_LABELS: Record<SwarmBackendKind, string> =
+  SWARM_BACKEND_KIND_LABELS;
 
 export const MESSAGE_KIND_LABELS: Record<SwarmMessageKind, string> = {
   brief: '任务简报',
@@ -86,13 +87,15 @@ export function formatShortTime(iso: string): string {
 }
 
 export function formatProfileOptionLabel(profile: WorkerProfile): string {
+  const displayName = formatBuiltinProfileLabel(profile.id, profile.name);
   if (profile.target.kind === 'builtin') {
-    return `${profile.name} (${profile.target.providerId}/${profile.target.modelId})`;
+    return `${displayName}（${profile.target.modelId}）`;
   }
+  const backendLabel = formatExternalBackendLabel(profile.target.backendId);
   const modelPart = profile.target.model?.modelId
-    ? `:${profile.target.model.modelId}`
+    ? ` · ${profile.target.model.modelId}`
     : '';
-  return `${profile.name} (${profile.target.backendId}${modelPart})`;
+  return `${displayName}（${backendLabel}${modelPart}）`;
 }
 
 export function mergeMessagesBySeq(
@@ -125,20 +128,15 @@ export function mergeDecisionsById(
 export function toSwarmPermissionCard(
   record: SwarmDecisionRecord,
 ): PermissionCard {
-  const reasonParts: string[] = [];
-  if (record.reason) reasonParts.push(record.reason);
-  reasonParts.push(
-    `来源蜂群：${record.swarmMeta.swarmId} · 成员：@${record.swarmMeta.memberName} (${record.swarmMeta.memberId}) · 工具：${record.toolName}`,
-  );
   return {
     id: record.id,
     kind: 'permission',
     at: record.createdAt,
     source: { kind: 'bunny' },
-    requester: `@${record.memberName} · ${record.toolName}`,
+    requester: `@${record.memberName}`,
     target: record.target,
     action: record.action,
-    reason: reasonParts.join(' — '),
+    reason: record.reason || `来自 @${record.swarmMeta.memberName} 的操作请求`,
     ...(record.items && record.items.length > 0 ? { items: record.items } : {}),
     swarmMeta: record.swarmMeta,
     state: 'pending',

@@ -9,6 +9,7 @@ import type {
   TurnOverResult,
 } from '@tiny-bunny/shared-contract';
 import { type MutableRefObject, useCallback } from 'react';
+import { formatUserFacingError, SERVICE_NAME } from '@/lib/copy';
 import type {
   AppStores,
   ConversationKey,
@@ -56,7 +57,7 @@ export function useTurnOverAndCompact({
       const trimmed = customInstructions?.trim() || undefined;
       const realtime = liveBridge.realtime;
       if (!realtime) {
-        notify('当前核心服务暂不支持手动压缩上下文');
+        notify(`当前${SERVICE_NAME}暂不支持手动压缩上下文`);
         return { status: 'failed', code: 'runtime-unavailable' };
       }
       if (stores.conversation.getConversation(targetKey).lifecycleBusy) {
@@ -72,9 +73,7 @@ export function useTurnOverAndCompact({
         notify(formatCompactionResult(result));
         return result;
       } catch (err) {
-        notify(
-          err instanceof Error ? err.message : '压缩上下文失败，原对话已保留',
-        );
+        notify(formatUserFacingError(err, '压缩上下文失败，原对话已保留'));
         return { status: 'failed', code: 'compaction-failed' };
       } finally {
         stores.conversation.setLifecycleBusy(targetKey, false);
@@ -91,7 +90,7 @@ export function useTurnOverAndCompact({
     stores.conversation.setTurnOverError(targetKey, undefined);
     const realtime = liveBridge.realtime;
     if (!realtime) {
-      const message = '当前核心服务暂不支持两步确认翻篇。';
+      const message = `当前${SERVICE_NAME}暂不支持两步确认翻篇。`;
       stores.conversation.setTurnOverError(targetKey, message);
       notify(message);
       return undefined;
@@ -106,8 +105,10 @@ export function useTurnOverAndCompact({
       return confirmation;
     } catch (err) {
       stores.conversation.setTurnOverConfirmation(targetKey, undefined);
-      const message =
-        err instanceof Error ? err.message : '准备翻篇失败，原有对话已保留。';
+      const message = formatUserFacingError(
+        err,
+        '准备翻篇失败，原有对话已保留。',
+      );
       stores.conversation.setTurnOverError(targetKey, message);
       notify('准备翻篇失败，已保留当前内容');
       return undefined;
@@ -162,7 +163,7 @@ export function useTurnOverAndCompact({
 
       const realtime = liveBridge.realtime;
       if (!realtime) {
-        const message = '当前核心服务暂不支持两步确认翻篇。';
+        const message = `当前${SERVICE_NAME}暂不支持两步确认翻篇。`;
         stores.conversation.setTurnOverError(targetKey, message);
         notify(message);
         return undefined;
@@ -239,8 +240,7 @@ export function useTurnOverAndCompact({
             notify('已核实：翻篇未完成，当前内容仍在');
           }
         } catch {
-          const message =
-            '与核心服务连接中断，暂无法确认翻篇结果，请恢复连接后核对当前页面。';
+          const message = `与${SERVICE_NAME}连接中断，暂无法确认翻篇结果，请恢复连接后核对当前页面。`;
           stores.conversation.setTurnOverError(targetKey, message);
           notify('连接中断，暂无法确认翻篇结果');
         }

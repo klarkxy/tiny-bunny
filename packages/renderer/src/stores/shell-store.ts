@@ -9,6 +9,7 @@ import type {
   SwarmCoreEvent,
   WorkerOccupancySnapshot,
 } from '@tiny-bunny/shared-contract';
+import { SERVICE_NAME } from '../lib/copy';
 import {
   applyCoreEvents,
   type CoreEventBatcher,
@@ -91,6 +92,7 @@ export interface ShellSnapshotTransition {
 export interface ShellStoreState {
   readonly shell: ShellState;
   readonly cursor: string;
+  readonly snapshotLoaded: boolean;
   readonly coreDisconnected: boolean;
   readonly resyncing: boolean;
   readonly lastResyncEvent: CoreResyncRequiredEvent | null;
@@ -103,6 +105,7 @@ function createInitialShellStoreState(): ShellStoreState {
   return {
     shell: emptyLiveShell,
     cursor: '',
+    snapshotLoaded: false,
     coreDisconnected: false,
     resyncing: false,
     lastResyncEvent: null,
@@ -268,6 +271,7 @@ export function createShellStore(): ShellStore {
         ...prev,
         shell: snapshot.state,
         cursor: snapshot.cursor,
+        snapshotLoaded: true,
         coreDisconnected: false,
         resyncing: false,
         tasksVersion: prev.tasksVersion + 1,
@@ -389,7 +393,7 @@ export function createShellStore(): ShellStore {
             ...prev.shell,
             bunny: {
               ...prev.shell.bunny,
-              status: { state: 'failed', label: '等待 Core 连接…' },
+              status: { state: 'failed', label: `等待${SERVICE_NAME}连接…` },
             },
           },
         };
