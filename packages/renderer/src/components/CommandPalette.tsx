@@ -198,7 +198,7 @@ export function CommandPalette({
                   <Terminal aria-hidden="true" />
                   <div className="flex min-w-0 flex-1 flex-col">
                     <span className="truncate font-medium">{displayName}</span>
-                    <span className="truncate text-[11px] text-muted-foreground">
+                    <span className="truncate text-xs text-muted-foreground">
                       {unavailable && cmd.unavailableReason
                         ? `暂不可用：${cmd.unavailableReason}`
                         : cmd.description}
@@ -424,7 +424,7 @@ export function CommandPalette({
                   <div className="flex min-w-0 flex-1 flex-col">
                     <span className="truncate font-medium">{item.name}</span>
                     {item.purpose && (
-                      <span className="truncate text-[11px] text-muted-foreground">
+                      <span className="truncate text-xs text-muted-foreground">
                         {item.purpose}
                       </span>
                     )}

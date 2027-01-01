@@ -22,6 +22,7 @@ import { m } from 'motion/react';
 import { Composer, Feed, Request, type RequestResolution } from '@/Chat';
 import { BtwCard, type BtwCardState } from '@/components/BtwCard';
 import { SwarmStrip } from '@/components/SwarmStrip';
+import { Button } from '@/components/ui/button';
 import { ChatHeader } from '@/features/chat/ChatHeader';
 import type { SwarmPanelTab } from '@/features/swarm/swarm-helpers';
 import {
@@ -87,6 +88,11 @@ export interface ChatScreenProps {
   readonly onDismissNoticeAndReturn: (noticeId: string) => void;
   readonly onEnterMiniApp: (app?: MiniApp) => void;
   readonly onOpenTaskFromFeed: (task: Task) => void;
+  readonly onOpenArtifact?: (
+    artifactId: string,
+    mode?: 'miniapp' | 'system' | 'link',
+  ) => Promise<void> | void;
+  readonly onTellBunny?: (text: string) => void;
   readonly onResolveCard: (value: string, payload?: RequestResolution) => void;
   readonly onDismissBtw: () => void;
   readonly onDraftChange: (next: string) => void;
@@ -171,6 +177,8 @@ export function ChatScreen({
   onDismissNoticeAndReturn,
   onEnterMiniApp,
   onOpenTaskFromFeed,
+  onOpenArtifact,
+  onTellBunny,
   onResolveCard,
   onDismissBtw,
   onDraftChange,
@@ -195,11 +203,15 @@ export function ChatScreen({
   onExecuteSlashCommand,
   onUnmatchedSlashCommand,
 }: ChatScreenProps) {
+  const hasPendingDecision =
+    Boolean(pendingCard) || swarms.some((s) => s.pendingDecisions > 0);
+
   return (
     <section className="chat">
       <ChatHeader
         app={app}
         status={status}
+        hasPendingDecision={hasPendingDecision}
         route={route}
         activeTaskCount={activeTaskCount}
         activePlugins={activePlugins}
@@ -217,27 +229,30 @@ export function ChatScreen({
       {coreDisconnected && (
         <div className="notice" role="alert">
           <span>核心服务暂未连接，正在自动重连…</span>
-          <button
-            type="button"
-            className="mini-btn ml-auto"
+          <Button
+            variant="secondary"
+            size="sm"
+            className="ml-auto"
             onClick={onManualResync}
           >
-            <RefreshCw size={12} /> 立即重连
-          </button>
+            <RefreshCw className="size-3" aria-hidden="true" />
+            <span>立即重连</span>
+          </Button>
         </div>
       )}
 
       <SwarmStrip swarms={swarms} onOpenSwarm={onOpenSwarm} />
 
       {app && notice && (
-        <button
-          type="button"
-          className="notice"
+        <Button
+          variant="ghost"
+          className="notice h-auto w-full justify-start rounded-none border-0"
           onClick={() => onDismissNoticeAndReturn(notice.id)}
         >
-          <Rabbit /> {notice.text}
+          <Rabbit className="size-4" aria-hidden="true" />
+          <span>{notice.text}</span>
           <span className="ml-auto">返回 Bunny</span>
-        </button>
+        </Button>
       )}
 
       <div className="feed-wrap">
@@ -256,6 +271,9 @@ export function ChatScreen({
               cards={cards}
               highlightedMessageId={focusedMessageId}
               onSelectTask={!app ? onOpenTaskFromFeed : undefined}
+              onOpenArtifact={onOpenArtifact}
+              onOpenDrawer={!app ? onOpenDrawer : undefined}
+              onTellBunny={onTellBunny}
             />
             <MotionPresence initial={false}>
               {pendingCard && (

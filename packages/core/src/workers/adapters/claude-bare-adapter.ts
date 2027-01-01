@@ -22,6 +22,7 @@ import {
 import {
   assertClaudeCompliance,
   assertSafeExtraArgsForBackend,
+  assertValidModelSpecForBackend,
   BoundedLineSplitter,
   buildChildEnvHygienePatch,
   buildTimeoutAbortSignal,
@@ -38,6 +39,7 @@ import {
   resolveEffectiveAccess,
   resolveEffectiveProcessEnv,
   sanitizeRedactedStderrTail,
+  validateOptionalMaxBudgetUsd,
 } from './common.js';
 
 export const DEFAULT_CLAUDE_MAX_TURNS = 25;
@@ -181,7 +183,10 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
       1,
       Math.trunc(options.defaultMaxTurns ?? DEFAULT_CLAUDE_MAX_TURNS),
     );
-    this.defaultMaxBudgetUsd = options.defaultMaxBudgetUsd;
+    this.defaultMaxBudgetUsd = validateOptionalMaxBudgetUsd(
+      options.defaultMaxBudgetUsd,
+      'defaultMaxBudgetUsd',
+    );
     this.cancelGraceMs = options.cancelGraceMs ?? 3_000;
     this.initializeTimeoutMs =
       options.initializeTimeoutMs ?? DEFAULT_ACP_INIT_TIMEOUT_MS;
@@ -251,6 +256,10 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
       this.backendId,
       request.target.extraArgs,
     );
+    const validatedModel = assertValidModelSpecForBackend(
+      this.backendId,
+      request.target.model,
+    );
 
     const maxTurns =
       parsePositiveInt(request.metadata?.maxTurns) ?? this.defaultMaxTurns;
@@ -266,36 +275,31 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
       ...baseArgs,
       '-p',
       '--bare',
-      '--input-format',
-      'stream-json',
-      '--output-format',
-      'stream-json',
-      '--permission-prompt-tool',
-      'stdio',
+      '--input-format=stream-json',
+      '--output-format=stream-json',
+      '--permission-prompt-tool=stdio',
       '--verbose',
     ];
 
     if (resumeSessionId) {
-      spawnArgs.push('--resume', resumeSessionId);
+      spawnArgs.push(`--resume=${resumeSessionId}`);
     }
-    if (request.target.model?.modelId) {
-      spawnArgs.push('--model', request.target.model.modelId);
+    if (validatedModel?.modelId) {
+      spawnArgs.push(`--model=${validatedModel.modelId}`);
     }
-    if (request.target.model?.effort) {
-      spawnArgs.push('--effort', request.target.model.effort);
+    if (validatedModel?.effort) {
+      spawnArgs.push(`--effort=${validatedModel.effort}`);
     }
     if (maxBudgetUsd !== undefined) {
-      spawnArgs.push('--max-budget-usd', String(maxBudgetUsd));
+      spawnArgs.push(`--max-budget-usd=${maxBudgetUsd}`);
     }
     if (
       effectiveAccess === 'read' ||
       request.target.approvalPolicy === 'read-only'
     ) {
       spawnArgs.push(
-        '--permission-mode',
-        'plan',
-        '--disallowedTools',
-        'Edit,Write,NotebookEdit,MultiEdit,TodoWrite,Bash',
+        '--permission-mode=plan',
+        '--disallowedTools=Edit,Write,NotebookEdit,MultiEdit,TodoWrite,Bash',
       );
     }
     for (const extra of validatedExtraArgs) {
@@ -316,7 +320,7 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
     let cancelRequested = false;
     let circuitBreakerError: string | undefined;
     let sessionId: string | undefined = request.sessionId?.trim() || undefined;
-    let modelId: string | undefined = request.target.model?.modelId;
+    let modelId: string | undefined = validatedModel?.modelId;
     let streamedText = '';
     let finalResultText: string | undefined;
     let resultError: string | undefined;
@@ -487,7 +491,7 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
         extraSecrets: this.extraSecrets?.(),
       };
       const detected = detectRateLimitInfo(text, redactOpts);
-      const providerId = request.target.model?.providerId ?? 'anthropic';
+      const providerId = validatedModel?.providerId ?? 'anthropic';
       safeEmitStream(hooks, {
         type: 'rate_limited',
         ...(retryAfterMs !== undefined
@@ -930,10 +934,10 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
 
         const effectiveModel: WorkerEffectiveModel | undefined = modelId
           ? {
-              providerId: request.target.model?.providerId ?? 'anthropic',
+              providerId: validatedModel?.providerId ?? 'anthropic',
               modelId,
-              ...(request.target.model?.effort
-                ? { effort: request.target.model.effort }
+              ...(validatedModel?.effort
+                ? { effort: validatedModel.effort }
                 : {}),
             }
           : undefined;

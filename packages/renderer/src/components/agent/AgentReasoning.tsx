@@ -120,7 +120,7 @@ export function AgentReasoning({
         data-slot="agent-reasoning"
         data-streaming={isStreaming ? 'true' : 'false'}
         className={cn(
-          'mb-2 inline-flex items-center gap-1.5 rounded-[10px] border border-border/80 bg-secondary/60 px-2.5 py-1 text-xs text-muted-foreground',
+          'mb-2 inline-flex items-center gap-1.5 rounded-sm border border-border/80 bg-secondary/60 px-2.5 py-1 text-xs text-muted-foreground',
           className,
         )}
       >
@@ -144,13 +144,13 @@ export function AgentReasoning({
       data-slot="agent-reasoning"
       data-streaming={isStreaming ? 'true' : 'false'}
       className={cn(
-        'mb-2 rounded-[12px] border border-border/80 bg-secondary/55 text-xs',
+        'mb-2 rounded-md border border-border/80 bg-secondary/55 text-xs',
         className,
       )}
     >
       <CollapsibleTrigger
         type="button"
-        className="flex h-8 min-h-8 w-full items-center justify-start gap-1.5 rounded-[12px] bg-transparent px-3 py-1.5 text-left text-xs font-medium text-muted-foreground hover:bg-secondary hover:text-foreground"
+        className="flex h-8 min-h-8 w-full cursor-pointer items-center justify-start gap-1.5 rounded-md bg-transparent px-3 py-1.5 text-left text-xs font-medium text-muted-foreground hover:bg-secondary hover:text-foreground"
       >
         <Sparkles
           className="size-3.5 shrink-0 text-primary"
@@ -170,7 +170,7 @@ export function AgentReasoning({
         />
       </CollapsibleTrigger>
       <CollapsibleContent className="px-3 pb-2.5">
-        <div className="border-l-2 border-primary/40 pl-2.5 text-[12.5px] leading-relaxed whitespace-pre-wrap text-muted-foreground">
+        <div className="border-l-2 border-primary/40 pl-2.5 text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground">
           {content}
         </div>
       </CollapsibleContent>

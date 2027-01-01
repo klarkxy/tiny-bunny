@@ -49,10 +49,10 @@
     "verify:m4-core": "node scripts/run-electron-node.mjs dist/core/m4-verify.js",
     "verify:m4-shell": "node scripts/build-electron-verify.mjs --only verify-m4-shell && electron dist/electron-verify/verify-m4-shell.js",
     "verify:m4-shell:prebuilt": "electron dist/electron-verify/verify-m4-shell.js",
-    "lint": "biome lint --error-on-warnings .",
+    "lint": "biome lint --error-on-warnings . && node scripts/check-renderer-ui-hygiene.mjs",
     "format": "biome format --write .",
     "format:check": "biome format .",
-    "check": "biome check --error-on-warnings .",
+    "check": "biome check --error-on-warnings . && node scripts/check-renderer-ui-hygiene.mjs",
     "prepare": "lefthook install",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/electron/tsconfig.json && tsc --noEmit -p packages/renderer/tsconfig.json && tsc --noEmit -p packages/shared-contract/tsconfig.json"
   },

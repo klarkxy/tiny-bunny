@@ -9,6 +9,14 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import type { RunnableCliModelCatalog } from '../server/cli-account-service.js';
 import {
+  EXTERNAL_BACKEND_SUPPORTED_EFFORTS,
+  isEffortSupportedByExternalBackend,
+  isValidModelId,
+  isValidProviderId,
+  normalizeReasoningEffort,
+  VALID_WORKER_REASONING_EFFORTS,
+} from './contracts.js';
+import {
   BUILTIN_DEFAULT_PROFILE_IDS,
   checkProfileDenylist,
   createDefaultWorkerRoutingPolicy,
@@ -117,15 +125,34 @@ function summarizeAvailableProfiles(
   }));
 }
 
+function hasWhitespaceOrControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return /\s/u.test(value);
+}
+
 function parseQualifiedModel(
   raw: string,
 ): { readonly providerId: string; readonly modelId: string } | undefined {
   const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith('-') ||
+    hasWhitespaceOrControlChar(trimmed)
+  ) {
+    return undefined;
+  }
   const slash = trimmed.indexOf('/');
   if (slash <= 0 || slash >= trimmed.length - 1) return undefined;
-  const providerId = normalizeWorkerProviderId(trimmed.slice(0, slash));
+  const rawProvider = trimmed.slice(0, slash).trim();
   const modelId = trimmed.slice(slash + 1).trim();
-  if (!providerId || !modelId || /[\r\n\0]/u.test(modelId)) return undefined;
+  if (!isValidProviderId(rawProvider) || !isValidModelId(modelId)) {
+    return undefined;
+  }
+  const providerId = normalizeWorkerProviderId(rawProvider);
+  if (!providerId) return undefined;
   return { providerId, modelId };
 }
 
@@ -182,9 +209,19 @@ function applyTargetConstraints(
     nextTarget = { ...nextTarget, access: effectiveAccess };
   }
 
-  const cleanEffort = options.effort?.trim();
+  const cleanEffortRaw = options.effort?.trim();
+  const normalizedEffort = cleanEffortRaw
+    ? normalizeReasoningEffort(cleanEffortRaw)
+    : undefined;
+  if (cleanEffortRaw && !normalizedEffort) {
+    return {
+      ok: false,
+      code: 'UNSUPPORTED_OVERRIDE',
+      reason: `Invalid reasoningEffort "${cleanEffortRaw}": expected one of ${VALID_WORKER_REASONING_EFFORTS.join(', ')}.`,
+    };
+  }
   const hasEffortOrVariant =
-    Boolean(cleanEffort) || options.variant !== undefined;
+    Boolean(normalizedEffort) || options.variant !== undefined;
   if (!hasEffortOrVariant) {
     return { ok: true, target: nextTarget };
   }
@@ -194,7 +231,7 @@ function applyTargetConstraints(
       ok: true,
       target: {
         ...nextTarget,
-        ...(cleanEffort ? { effort: cleanEffort } : {}),
+        ...(normalizedEffort ? { effort: normalizedEffort } : {}),
         ...(options.variant !== undefined ? { variant: options.variant } : {}),
       },
     };
@@ -207,11 +244,21 @@ function applyTargetConstraints(
       reason: `External backend "${nextTarget.backendId}" has no explicit model and cannot apply requested reasoningEffort/variant overrides.`,
     };
   }
-  if (cleanEffort && options.externalProbe?.supportsEffort === false) {
+  if (normalizedEffort && options.externalProbe?.supportsEffort === false) {
     return {
       ok: false,
       code: 'UNSUPPORTED_OVERRIDE',
       reason: `External backend "${nextTarget.backendId}" does not support reasoningEffort overrides.`,
+    };
+  }
+  if (
+    normalizedEffort &&
+    !isEffortSupportedByExternalBackend(nextTarget.backendId, normalizedEffort)
+  ) {
+    return {
+      ok: false,
+      code: 'UNSUPPORTED_OVERRIDE',
+      reason: `External backend "${nextTarget.backendId}" does not support reasoningEffort "${normalizedEffort}" (supported: ${EXTERNAL_BACKEND_SUPPORTED_EFFORTS[nextTarget.backendId].join(', ')}).`,
     };
   }
 
@@ -221,7 +268,7 @@ function applyTargetConstraints(
       ...nextTarget,
       model: {
         ...nextTarget.model,
-        ...(cleanEffort ? { effort: cleanEffort } : {}),
+        ...(normalizedEffort ? { effort: normalizedEffort } : {}),
         ...(options.variant !== undefined ? { variant: options.variant } : {}),
       },
     },
@@ -252,12 +299,25 @@ export class WorkerRouter {
     if (
       request.reasoningEffort !== undefined &&
       request.reasoningEffort.trim() !== '' &&
-      !/^[a-z0-9_-]{1,32}$/iu.test(request.reasoningEffort.trim())
+      normalizeReasoningEffort(request.reasoningEffort) === undefined
     ) {
       return {
         ok: false,
         code: 'INVALID_MODEL_SPEC',
-        message: `Invalid reasoningEffort "${request.reasoningEffort}": expected alphanumeric/hyphen/underscore token.`,
+        message: `Invalid reasoningEffort "${request.reasoningEffort}": expected one of ${VALID_WORKER_REASONING_EFFORTS.join(', ')}.`,
+        availableProfiles,
+      };
+    }
+
+    if (
+      requestedModel !== undefined &&
+      (requestedModel.startsWith('-') ||
+        hasWhitespaceOrControlChar(requestedModel))
+    ) {
+      return {
+        ok: false,
+        code: 'INVALID_MODEL_SPEC',
+        message: `Invalid model "${requestedModel}": must not start with "-" or contain whitespace/control characters.`,
         availableProfiles,
       };
     }
@@ -616,14 +676,15 @@ export class WorkerRouter {
     }
 
     const access: WorkerAccessMode = request.access ?? 'read-write';
+    const normalizedAdHocEffort = request.reasoningEffort?.trim()
+      ? normalizeReasoningEffort(request.reasoningEffort)
+      : undefined;
     const target: WorkerTargetSpec = {
       kind: 'builtin',
       providerId: parsed.providerId,
       modelId: parsed.modelId,
       ...(request.variant !== undefined ? { variant: request.variant } : {}),
-      ...(request.reasoningEffort?.trim()
-        ? { effort: request.reasoningEffort.trim() }
-        : {}),
+      ...(normalizedAdHocEffort ? { effort: normalizedAdHocEffort } : {}),
       access,
       authMode: 'api-key',
     };
