@@ -5,9 +5,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
 
-const root = fileURLToPath(new URL('../', import.meta.url));
+const root = path.resolve(import.meta.dirname, '..');
 const devScriptPath = path.join(root, 'scripts/dev.mjs');
 
 function makeTempDir(prefix) {

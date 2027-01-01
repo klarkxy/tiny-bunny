@@ -9,10 +9,9 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
-const root = fileURLToPath(new URL('../', import.meta.url));
+const root = path.resolve(import.meta.dirname, '..');
 const vendorRoot = path.join(root, 'vendor/minimax-code');
 const outdir = path.join(root, 'dist/core');
 
@@ -106,16 +105,17 @@ const sourcePlugin = {
 };
 
 // Keep chunks and top-level entries anchored to dist/core while preserving
-// each top-level entry's real import.meta.url for direct CLI entrypoint checks.
+// each top-level entry's real import.meta.url and import.meta.filename for direct CLI entrypoint checks.
 const bundleBanner =
   'import { createRequire as __tb_cR } from "module"; ' +
   'import { basename as __tb_basename, dirname as __tb_dirname, join as __tb_join } from "path"; ' +
-  'import { fileURLToPath as __tb_fileURLToPath, pathToFileURL as __tb_pathToFileURL } from "url"; ' +
+  'import { pathToFileURL as __tb_pathToFileURL } from "url"; ' +
   'const __tb_rawModuleUrl = import.meta.url; ' +
-  'const __tb_currentModuleDir = __tb_dirname(__tb_fileURLToPath(__tb_rawModuleUrl)); ' +
+  'const __tb_currentModuleDir = import.meta.dirname; ' +
   'const __tb_isChunk = __tb_basename(__tb_currentModuleDir) === "chunks"; ' +
   'const __tb_bundleRoot = __tb_isChunk ? __tb_dirname(__tb_currentModuleDir) : __tb_currentModuleDir; ' +
-  'const __tb_bundleEntryUrl = __tb_isChunk ? __tb_pathToFileURL(__tb_join(__tb_bundleRoot, "index.js")).href : __tb_rawModuleUrl; ' +
+  'const __tb_bundleEntryFilename = __tb_isChunk ? __tb_join(__tb_bundleRoot, "index.js") : import.meta.filename; ' +
+  'const __tb_bundleEntryUrl = __tb_isChunk ? __tb_pathToFileURL(__tb_bundleEntryFilename).href : __tb_rawModuleUrl; ' +
   'const require = __tb_cR(__tb_bundleEntryUrl); ' +
   'var __dirname = __tb_bundleRoot;';
 
@@ -123,10 +123,8 @@ const bundleBanner =
 // preserves real `import.meta.url` so direct CLI/IPC entrypoint guards always match.
 const standaloneBanner =
   'import { createRequire as __tb_cR } from "module"; ' +
-  'import { dirname as __tb_dirname } from "path"; ' +
-  'import { fileURLToPath as __tb_fileURLToPath } from "url"; ' +
   'const require = __tb_cR(import.meta.url); ' +
-  'var __dirname = __tb_dirname(__tb_fileURLToPath(import.meta.url));';
+  'var __dirname = import.meta.dirname;';
 
 const productionCoreEntries = {
   'core-daemon': 'packages/core/src/core-daemon.ts',
@@ -216,6 +214,8 @@ const [sharedResult, productionCoreResults, workerResults] = await Promise.all([
     metafile: true,
     define: {
       'import.meta.url': '__tb_bundleEntryUrl',
+      'import.meta.dirname': '__tb_bundleRoot',
+      'import.meta.filename': '__tb_bundleEntryFilename',
       __TINY_BUNNY_CORE_VERIFY_BUILD__: 'true',
       ...commonDefines,
     },

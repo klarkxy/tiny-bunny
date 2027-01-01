@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 import { resolveElectronBinary } from './lib/electron-binary.mjs';
 
-const root = fileURLToPath(new URL('../', import.meta.url));
+const root = path.resolve(import.meta.dirname, '..');
 
 const cliArgs = process.argv.slice(2);
 if (cliArgs.length === 0) {

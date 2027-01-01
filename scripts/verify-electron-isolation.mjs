@@ -13,9 +13,8 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-const root = fileURLToPath(new URL('../', import.meta.url));
+const root = path.resolve(import.meta.dirname, '..');
 const electronOutDir = path.join(root, 'dist/electron');
 const coreOutDir = path.join(root, 'dist/core');
 const prodMainPath = path.join(electronOutDir, 'main.js');

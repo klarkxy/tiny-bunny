@@ -2,7 +2,7 @@ import { AlertDialog as AlertDialogPrimitive } from 'radix-ui';
 import {
   type ComponentProps,
   type ComponentPropsWithoutRef,
-  type ElementRef,
+  type ComponentRef,
   forwardRef,
 } from 'react';
 import { cn } from '@/lib/utils';
@@ -19,7 +19,7 @@ export function AlertDialog(
 }
 
 export const AlertDialogTrigger = forwardRef<
-  ElementRef<typeof AlertDialogPrimitive.Trigger>,
+  ComponentRef<typeof AlertDialogPrimitive.Trigger>,
   ComponentPropsWithoutRef<typeof AlertDialogPrimitive.Trigger>
 >(function AlertDialogTrigger(props, ref) {
   return (
@@ -46,7 +46,7 @@ export function AlertDialogPortal({
 }
 
 export const AlertDialogOverlay = forwardRef<
-  ElementRef<typeof AlertDialogPrimitive.Overlay>,
+  ComponentRef<typeof AlertDialogPrimitive.Overlay>,
   ComponentPropsWithoutRef<typeof AlertDialogPrimitive.Overlay> & {
     readonly scoped?: boolean;
   }
@@ -67,7 +67,7 @@ export const AlertDialogOverlay = forwardRef<
 });
 
 export const AlertDialogContent = forwardRef<
-  ElementRef<typeof AlertDialogPrimitive.Content>,
+  ComponentRef<typeof AlertDialogPrimitive.Content>,
   ComponentPropsWithoutRef<typeof AlertDialogPrimitive.Content> & {
     readonly container?: HTMLElement | null;
   }

@@ -6,10 +6,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
-const root = fileURLToPath(new URL('../', import.meta.url));
+const root = path.resolve(import.meta.dirname, '..');
 const outdir = path.join(root, 'dist/electron');
 
 const rootManifest = JSON.parse(

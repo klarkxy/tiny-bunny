@@ -3,7 +3,7 @@ import { Dialog as DialogPrimitive } from 'radix-ui';
 import {
   type ComponentProps,
   type ComponentPropsWithoutRef,
-  type ElementRef,
+  type ComponentRef,
   forwardRef,
 } from 'react';
 import { cn } from '@/lib/utils';
@@ -17,7 +17,7 @@ export function Dialog(props: ComponentProps<typeof DialogPrimitive.Root>) {
 }
 
 export const DialogTrigger = forwardRef<
-  ElementRef<typeof DialogPrimitive.Trigger>,
+  ComponentRef<typeof DialogPrimitive.Trigger>,
   ComponentPropsWithoutRef<typeof DialogPrimitive.Trigger>
 >(function DialogTrigger(props, ref) {
   return (
@@ -26,7 +26,7 @@ export const DialogTrigger = forwardRef<
 });
 
 export const DialogClose = forwardRef<
-  ElementRef<typeof DialogPrimitive.Close>,
+  ComponentRef<typeof DialogPrimitive.Close>,
   ComponentPropsWithoutRef<typeof DialogPrimitive.Close>
 >(function DialogClose(props, ref) {
   return (
@@ -49,7 +49,7 @@ export function DialogPortal({
 }
 
 export const DialogOverlay = forwardRef<
-  ElementRef<typeof DialogPrimitive.Overlay>,
+  ComponentRef<typeof DialogPrimitive.Overlay>,
   ComponentPropsWithoutRef<typeof DialogPrimitive.Overlay> & {
     readonly scoped?: boolean;
   }
@@ -70,7 +70,7 @@ export const DialogOverlay = forwardRef<
 });
 
 export const DialogContent = forwardRef<
-  ElementRef<typeof DialogPrimitive.Content>,
+  ComponentRef<typeof DialogPrimitive.Content>,
   ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
     readonly showCloseButton?: boolean;
     readonly container?: HTMLElement | null;

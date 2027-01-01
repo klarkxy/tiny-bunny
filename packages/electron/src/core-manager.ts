@@ -9,7 +9,6 @@ import {
 import http from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type {
   CoreCliGoalState,
   CoreEditMessageInput,
@@ -483,9 +482,7 @@ function resolveAppRepoRoot(): string | undefined {
     return cachedAppRepoRoot ?? undefined;
   }
   try {
-    const resolved = resolveAppRepoRootFromDir(
-      path.dirname(fileURLToPath(import.meta.url)),
-    );
+    const resolved = resolveAppRepoRootFromDir(import.meta.dirname);
     cachedAppRepoRoot = resolved ?? null;
     return resolved;
   } catch {
@@ -550,7 +547,7 @@ export function resolveElectronDataDir(
 }
 
 function resolveDefaultCoreEntry(): string {
-  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const moduleDir = import.meta.dirname;
   const fallback = path.resolve(moduleDir, '../core/core-daemon.js');
   const candidates = [
     fallback,
