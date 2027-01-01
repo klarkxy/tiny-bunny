@@ -19,6 +19,8 @@ export interface DefaultExternalAdaptersOptions {
   >;
   readonly getPoolMaxProcesses?: () => number;
   readonly getPoolIdleTtlMs?: () => number;
+  readonly dataDir?: string;
+  readonly extraSecrets?: () => readonly string[];
 }
 
 export interface ExternalAdapterRegistrar {
@@ -42,6 +44,8 @@ export function createDefaultExternalAdapters(
         backendId,
         processManager: options.processManager,
         commandOverride: overrides[backendId],
+        dataDir: options.dataDir,
+        extraSecrets: options.extraSecrets,
       }),
     );
   }
@@ -52,6 +56,8 @@ export function createDefaultExternalAdapters(
       commandOverride: overrides['native:codex-app-server'],
       getPoolMaxProcesses: options.getPoolMaxProcesses,
       getPoolIdleTtlMs: options.getPoolIdleTtlMs,
+      dataDir: options.dataDir,
+      extraSecrets: options.extraSecrets,
     }),
   );
 
@@ -59,6 +65,8 @@ export function createDefaultExternalAdapters(
     new ClaudeBareAdapter({
       processManager: options.processManager,
       commandOverride: overrides['native:claude-sdk'],
+      dataDir: options.dataDir,
+      extraSecrets: options.extraSecrets,
     }),
   );
 

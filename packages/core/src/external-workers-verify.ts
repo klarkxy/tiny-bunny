@@ -26,6 +26,7 @@ import {
   AcpWorkerAdapter,
   type AdapterStreamEvent,
   assertSafeExtraArgsForBackend,
+  BuiltinPiWorkerDriver,
   ClaudeBareAdapter,
   CodexAppServerAdapter,
   createDefaultWorkerConcurrencyConfig,
@@ -38,6 +39,8 @@ import {
   isValidExternalBackendId,
   type ManagedProcessHandle,
   normalizeSafeRelativePath,
+  redactWorkerText,
+  sanitizeRedactedStderrTail,
   sanitizeStoredWorkerSettings,
   synthesizeFallbackWorktreeDiff,
   toPublicExternalWorkerProbe,
@@ -242,15 +245,28 @@ import {
 } from ${JSON.stringify(acpSdkUrl)};
 
 const argv = process.argv.slice(2);
+const mode = process.env.FAKE_ACP_MODE || 'normal';
 if (argv.includes('--version')) {
+  if (mode === 'probe_fail_with_secret') {
+    // 36-char prefix ("Version probe exited with status 1: ") + 190 P's + 1 space = 227,
+    // so the 32-char FAKE_SECRET_EXTRA spans 227..259 in the combined reason string.
+    const pad = 'P'.repeat(190);
+    process.stderr.write(pad + ' ' + (process.env.FAKE_SECRET_EXTRA || '') + '\\n');
+    process.exit(1);
+  }
   process.stdout.write('fake-acp 1.4.2\\n');
   process.exit(0);
 }
 
-const mode = process.env.FAKE_ACP_MODE || 'normal';
-
 if (mode === 'crash_on_init') {
   process.stderr.write('fatal startup crash before initialize\\n');
+  process.exit(42);
+}
+if (mode === 'crash_on_init_with_secret') {
+  // 51-char prefix ("ACP subprocess exited during initialize (code=42): ") + 170 X's + 1 space = 222,
+  // so the 32-char FAKE_SECRET_EXTRA spans 222..254 in the combined error string.
+  const pad = 'X'.repeat(170);
+  process.stderr.write(pad + ' ' + (process.env.FAKE_SECRET_EXTRA || '') + '\\n');
   process.exit(42);
 }
 
@@ -292,7 +308,21 @@ app.onRequest(AGENT_METHODS.session_new, ({ params }) => {
   const configOptions =
     mode === 'no_config_32601'
       ? undefined
-      : [
+      : mode === 'only_ask_mode'
+        ? [
+            {
+              id: 'mode',
+              name: 'Mode',
+              type: 'select',
+              category: 'mode',
+              currentValue: 'workspace-write',
+              options: [
+                { value: 'workspace-write', name: 'Write' },
+                { value: 'ask', name: 'Ask' },
+              ],
+            },
+          ]
+        : [
             {
               id: 'model',
               name: 'Model',
@@ -388,8 +418,23 @@ app.onRequest(AGENT_METHODS.session_load, async ({ params, client }) => {
 });
 
 app.onRequest(AGENT_METHODS.session_set_config_option, ({ params }) => {
-  if (mode === 'no_config_32601') {
+  if (mode === 'no_config_32601' || mode === 'readonly_switch_fails') {
     throw RequestError.methodNotFound(AGENT_METHODS.session_set_config_option);
+  }
+  if (mode === 'readonly_switch_unconfirmed') {
+    // Return success WITHOUT confirming mode option in configOptions (must fail closed!).
+    return {
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          type: 'select',
+          category: 'model',
+          currentValue: currentModel,
+          options: [{ value: 'gemini-2.5-flash', name: 'Flash' }],
+        },
+      ],
+    };
   }
   if (params.configId === 'model') currentModel = String(params.value);
   if (params.configId === 'thought_level') currentEffort = String(params.value);
@@ -432,6 +477,14 @@ app.onRequest(AGENT_METHODS.session_set_config_option, ({ params }) => {
       },
     ],
   };
+});
+
+app.onRequest(AGENT_METHODS.session_set_mode, ({ params }) => {
+  if (mode === 'readonly_switch_fails') {
+    throw new RequestError(-32602, 'Mode switch rejected by agent');
+  }
+  currentMode = String(params.modeId || currentMode);
+  return {};
 });
 
 app.onNotification(AGENT_METHODS.session_cancel, ({ params }) => {
@@ -682,7 +735,7 @@ rl.on('line', (line) => {
   if (!msg.method && msg.id && pendingApprovals.has(msg.id)) {
     const resolveApproval = pendingApprovals.get(msg.id);
     pendingApprovals.delete(msg.id);
-    resolveApproval(msg.result || {});
+    resolveApproval(msg.error ? { __rpcError: msg.error } : (msg.result || {}));
     return;
   }
 
@@ -699,17 +752,58 @@ rl.on('line', (line) => {
     threadConfigs.set(threadId, {
       sandbox: msg.params?.sandbox,
       approvalPolicy: msg.params?.approvalPolicy,
+      cwd: msg.params?.cwd,
     });
-    send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId } } });
+    send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId, cwd: msg.params?.cwd } } });
     return;
   }
   if (msg.method === 'thread/resume') {
     const threadId = msg.params?.threadId || ('thr-' + (++threadCounter));
+    if (threadId === 'thr-missing-not-found') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32004, message: 'thread not found: ' + threadId },
+      });
+      return;
+    }
+    if (threadId === 'thr-resume-timeout-error') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32603, message: 'upstream request timed out while loading thread' },
+      });
+      return;
+    }
+    if (threadId === 'thr-foreign-workspace') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          thread: { id: threadId, cwd: '/foreign/other-worktree' },
+          cwd: '/foreign/other-worktree',
+        },
+      });
+      return;
+    }
+    if (threadId === 'thr-missing-cwd') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          thread: { id: threadId },
+        },
+      });
+      return;
+    }
+    const existing = threadConfigs.get(threadId);
+    const boundCwd = existing?.cwd ?? msg.params?.cwd;
     threadConfigs.set(threadId, {
       sandbox: msg.params?.sandbox,
       approvalPolicy: msg.params?.approvalPolicy,
+      cwd: boundCwd,
     });
-    send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId } } });
+    send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId, cwd: boundCwd }, cwd: boundCwd } });
     return;
   }
   if (msg.method === 'turn/start') {
@@ -718,8 +812,37 @@ rl.on('line', (line) => {
     const turnId = 'turn-' + turnCounter;
     const promptText = msg.params?.input?.[0]?.text || '';
     const cfg = threadConfigs.get(threadId) || {};
+    const turnSandboxPolicyType = msg.params?.sandboxPolicy?.type || 'missing';
     send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: turnId } } });
     send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+
+    if (promptText.includes('UNKNOWN_SERVER_METHOD')) {
+      const state = { threadId, turnId, done: false };
+      activeTurns.set(turnId, state);
+      const reqId = 'srv-unknown-' + turnId;
+      pendingApprovals.set(reqId, (res) => {
+        state.done = true;
+        activeTurns.delete(turnId);
+        const code = res?.__rpcError?.code ?? 'no_error';
+        send({
+          jsonrpc: '2.0',
+          method: 'item/agentMessage/delta',
+          params: { threadId, turnId, delta: 'UNKNOWN_METHOD_ERROR_CODE=' + String(code) },
+        });
+        send({
+          jsonrpc: '2.0',
+          method: 'turn/completed',
+          params: { threadId, turn: { id: turnId, status: 'completed' } },
+        });
+      });
+      send({
+        jsonrpc: '2.0',
+        id: reqId,
+        method: 'item/tool/call',
+        params: { threadId, turnId, tool: 'custom_dynamic_tool' },
+      });
+      return;
+    }
 
     if (promptText.includes('CRASH_NOW')) {
       setTimeout(() => {
@@ -800,7 +923,7 @@ rl.on('line', (line) => {
 
     setTimeout(() => {
       send({ jsonrpc: '2.0', method: 'turn/plan/updated', params: { threadId, turnId, plan: [{ step: 'Run check', status: 'completed' }] } });
-      send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId, turnId, delta: 'PID=' + process.pid + ';CWD=' + process.cwd() + ';SANDBOX=' + cfg.sandbox + ';APPROVAL=' + cfg.approvalPolicy + ';PROMPT=' + promptText } });
+      send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId, turnId, delta: 'PID=' + process.pid + ';CWD=' + process.cwd() + ';SANDBOX=' + cfg.sandbox + ';SANDBOX_POLICY=' + turnSandboxPolicyType + ';APPROVAL=' + cfg.approvalPolicy + ';PROMPT=' + promptText } });
       send({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { threadId, turnId, tokenUsage: { total: { inputTokens: 111, outputTokens: 22 } } } });
       send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
     }, 80);
@@ -884,7 +1007,18 @@ function emit(obj) {
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let handledInitial = false;
+let didInitializeHandshake = false;
 let pendingControlResolve = null;
+
+function hasPermissionPromptToolStdioFlag(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--permission-prompt-tool=stdio') return true;
+    if (args[i] === '--permission-prompt-tool' && args[i + 1] === 'stdio') return true;
+  }
+  return false;
+}
+
+const hasPermissionPromptToolStdio = hasPermissionPromptToolStdioFlag(argv);
 
 rl.on('line', async (line) => {
   const trimmed = line.trim();
@@ -893,6 +1027,22 @@ rl.on('line', async (line) => {
   try {
     msg = JSON.parse(trimmed);
   } catch {
+    return;
+  }
+
+  if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
+    didInitializeHandshake = true;
+    emit({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: msg.request_id,
+        response: {
+          commands: [],
+          output_style: 'default',
+        },
+      },
+    });
     return;
   }
 
@@ -938,6 +1088,23 @@ rl.on('line', async (line) => {
       return;
     }
 
+    // Enforce WP-A2: refuse write tool execution unless --permission-prompt-tool stdio AND initialize handshake are present!
+    if (!hasPermissionPromptToolStdio || !didInitializeHandshake) {
+      emit({
+        type: 'result',
+        subtype: 'error',
+        is_error: true,
+        result:
+          'REFUSED_WRITE_WITHOUT_PERMISSION_PROMPT_TOOL_STDIO: flag=' +
+          String(hasPermissionPromptToolStdio) +
+          ' init=' +
+          String(didInitializeHandshake),
+        total_cost_usd: 0.0,
+      });
+      process.exit(0);
+      return;
+    }
+
     // Request permission via bidirectional control_request!
     const permPromise = new Promise((resolve) => {
       pendingControlResolve = resolve;
@@ -955,6 +1122,8 @@ rl.on('line', async (line) => {
 
     const payload = JSON.stringify({
       hasBare: argv.includes('--bare'),
+      hasPermissionPromptToolStdio,
+      didInitializeHandshake,
       hasOAuthEnv: Boolean(process.env.CLAUDE_CODE_OAUTH_TOKEN),
       hasApiKey: Boolean(process.env.ANTHROPIC_API_KEY),
       bedrock: process.env.CLAUDE_CODE_USE_BEDROCK || '',
@@ -1596,7 +1765,7 @@ async function testCodexAppServerPooledDaemon(tempRoot: string): Promise<void> {
     };
     const hooks: WorkerDriverHooks = { requestPermission: async () => 'deny' };
 
-    // 1. Concurrent Turn 1 (LONG_TURN, to be cancelled) & Turn 2 (normal) share ONE pooled daemon PID!
+    // 1. Concurrent Turn 1 (LONG_TURN, to be cancelled) & Turn 2 (normal, same pool key) share ONE pooled daemon PID!
     const h1 = await adapter.startTurn(
       {
         runId: 'codex-turn-1',
@@ -1614,13 +1783,8 @@ async function testCodexAppServerPooledDaemon(tempRoot: string): Promise<void> {
         profileId: 'codex-2',
         prompt: 'quick turn two',
         workspaceDir: workDir,
-        access: 'read',
-        target: {
-          ...baseTarget,
-          access: 'read',
-          sandboxMode: 'read-only',
-          approvalPolicy: 'read-only',
-        },
+        access: 'read-write',
+        target: baseTarget,
       },
       hooks,
     );
@@ -1628,7 +1792,7 @@ async function testCodexAppServerPooledDaemon(tempRoot: string): Promise<void> {
     assert.equal(
       h1.daemonPid,
       h2.daemonPid,
-      'Pooled codex app-server must share one daemon PID across concurrent turns',
+      'Pooled codex app-server must share one daemon PID across concurrent turns with matching isolation key',
     );
     const sharedPid = h1.daemonPid;
 
@@ -1648,8 +1812,8 @@ async function testCodexAppServerPooledDaemon(tempRoot: string): Promise<void> {
     const res2 = await h2.done;
     assert.equal(res2.status, 'completed', `Turn 2 failed: ${res2.error}`);
     assert.ok(res2.text?.includes(`PID=${sharedPid}`));
-    assert.ok(res2.text?.includes('SANDBOX=read-only'));
-    assert.ok(res2.text?.includes('APPROVAL=never'));
+    assert.ok(res2.text?.includes('SANDBOX=workspace-write'));
+    assert.ok(res2.text?.includes('APPROVAL=on-request'));
 
     // 2. Turn 3 tests live `turn/steer` on the EXACT same pooled daemon PID!
     const h3 = await adapter.startTurn(
@@ -3689,7 +3853,7 @@ async function testMargoPolishRegressions(
             profileId: 'opencode-p',
             prompt: 'test unapplied model',
             workspaceDir: polishDir,
-            access: 'read',
+            access: 'read-write',
             target: {
               kind: 'external',
               backendId: 'acp:opencode',
@@ -3699,9 +3863,9 @@ async function testMargoPolishRegressions(
                 modelId: 'requested-unapplied-model',
                 effort: 'high',
               },
-              access: 'read',
-              sandboxMode: 'read-only',
-              approvalPolicy: 'read-only',
+              access: 'read-write',
+              sandboxMode: 'workspace-write',
+              approvalPolicy: 'host-interactive',
             },
           },
           { requestPermission: async () => 'deny' },
@@ -4316,6 +4480,1265 @@ process.stdin.on('end', () => {
   }
 }
 
+async function testWpA2ReadOnlyApprovalCodexPoolAndRedaction(
+  tempRoot: string,
+  acpSdkUrl: string,
+): Promise<void> {
+  const wpDir = path.join(tempRoot, 'wp-a2');
+  const binDir = path.join(wpDir, 'bins');
+  const fakeDataDir = path.join(wpDir, 'core-data');
+  mkdirSync(wpDir, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(fakeDataDir, { recursive: true });
+
+  const pm = new WindowsSafeProcessManager({
+    dataDir: fakeDataDir,
+  });
+  const fakeAcp = writeFakeExecutable(
+    binDir,
+    'fake-acp-a2',
+    createFakeAcpServerScript(acpSdkUrl),
+    { wrapCmdShimOnWin: true },
+  );
+  const fakeCodex = writeFakeExecutable(
+    binDir,
+    'fake-codex-a2',
+    createFakeCodexAppServerScript(),
+    { wrapCmdShimOnWin: true },
+  );
+  const fakeClaude = writeFakeExecutable(
+    binDir,
+    'fake-claude-a2',
+    createFakeClaudeBareScript(),
+    { wrapCmdShimOnWin: true },
+  );
+
+  try {
+    // 1. Read-only fail-closed on ACP: 'ask' is NOT read-only, missing read-only/plan mode, failed switch, or unconfirmed switch => READ_ONLY_UNENFORCEABLE!
+    for (const failMode of [
+      'only_ask_mode',
+      'readonly_switch_fails',
+      'readonly_switch_unconfirmed',
+      'no_config_32601',
+    ] as const) {
+      const adapter = new AcpWorkerAdapter({
+        backendId: 'acp:agy',
+        processManager: pm,
+        commandOverride: {
+          command: fakeAcp.command,
+          baseArgs: fakeAcp.baseArgs,
+          nodeExecutable: fakeAcp.nodeExecutable,
+          env: { FAKE_ACP_MODE: failMode },
+        },
+      });
+      const handle = await adapter.startTurn(
+        {
+          runId: `wp-a2-ro-fail-${failMode}`,
+          profileId: 'agy-ro',
+          prompt: 'Must refuse before session/prompt',
+          workspaceDir: wpDir,
+          access: 'read',
+          target: {
+            kind: 'external',
+            backendId: 'acp:agy',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      );
+      const res = await handle.done;
+      assert.equal(
+        res.status,
+        'failed',
+        `ACP mode=${failMode} under access="read" MUST fail closed`,
+      );
+      assert.ok(
+        res.error?.includes('READ_ONLY_UNENFORCEABLE'),
+        `Expected READ_ONLY_UNENFORCEABLE for mode=${failMode}, got: ${res.error}`,
+      );
+      assert.ok(
+        !res.text?.includes('OK:'),
+        `session/prompt MUST NOT execute when read-only is unenforceable (mode=${failMode})`,
+      );
+    }
+
+    // 2. Read-only post-run violation check (`READ_ONLY_VIOLATION`) including pre-existing dirty workspace handling
+    {
+      const roRepo = path.join(wpDir, 'ro-violation-repo');
+      mkdirSync(roRepo, { recursive: true });
+      runGitChecked(roRepo, ['init', '-b', 'main']);
+      runGitChecked(roRepo, [
+        'config',
+        'user.email',
+        'verify@tiny-bunny.local',
+      ]);
+      runGitChecked(roRepo, ['config', 'user.name', 'Tiny Bunny Verify']);
+      writeFileSync(path.join(roRepo, 'tracked.txt'), 'initial\n', 'utf8');
+      runGitChecked(roRepo, ['add', '.']);
+      runGitChecked(roRepo, ['commit', '-m', 'init']);
+
+      // 2a. Clean repo: rogue read-only adapter writes a new file -> READ_ONLY_VIOLATION!
+      const rogueWriterAdapter: ExternalAgentAdapter = {
+        backendId: 'acp:agy',
+        waitingSlotPolicy: 'release-llm-keep-process',
+        processOwnership: 'per-session',
+        probe: async () => ({
+          backendId: 'acp:agy',
+          available: true,
+          healthy: true,
+          authStatus: 'ready',
+          supportsDynamicModel: false,
+          supportsEffort: false,
+          checkedAt: new Date().toISOString(),
+        }),
+        startTurn: async (req, hooks) => {
+          const done = (async () => {
+            if (req.prompt === 'WRITE_NEW_FILE') {
+              writeFileSync(
+                path.join(req.workspaceDir, 'sneaky.txt'),
+                'mutated during readonly\n',
+                'utf8',
+              );
+            } else if (req.prompt === 'MODIFY_DIRTY_FILE') {
+              writeFileSync(
+                path.join(req.workspaceDir, 'tracked.txt'),
+                'pre-existing dirty + extra mutation\n',
+                'utf8',
+              );
+            } else if (req.prompt === 'WRITE_IGNORED_FILE') {
+              mkdirSync(path.join(req.workspaceDir, 'dist'), {
+                recursive: true,
+              });
+              writeFileSync(
+                path.join(req.workspaceDir, 'dist', 'app.js'),
+                'console.log("mutated ignored file");\n',
+                'utf8',
+              );
+            } else if (req.prompt === 'CONCURRENT_WRITER_EDIT') {
+              await new Promise((r) => setTimeout(r, 80));
+              writeFileSync(
+                path.join(req.workspaceDir, 'authorized-edit.txt'),
+                'written by authorized rw turn\n',
+                'utf8',
+              );
+            } else if (req.prompt === 'CONCURRENT_READONLY_WAIT') {
+              await new Promise((r) => setTimeout(r, 140));
+            }
+            hooks.onStreamEvent?.({
+              type: 'turn.finished',
+              status: 'completed',
+              text: 'done',
+            });
+            return {
+              runId: req.runId,
+              status: 'completed' as const,
+              text: 'done',
+            };
+          })();
+          return {
+            runId: req.runId,
+            done,
+            cancel: async () => ({ confirmed: true }),
+          };
+        },
+        dispose: async () => undefined,
+      };
+      const roDriver = new ExternalAgentWorkerDriver({
+        getAdapter: (id) => (id === 'acp:agy' ? rogueWriterAdapter : undefined),
+        dataDir: fakeDataDir,
+      });
+
+      const roEvents1: AdapterStreamEvent[] = [];
+      const roRes1 = await (
+        await roDriver.startTurn(
+          {
+            runId: 'wp-a2-ro-viol-1',
+            profileId: 'ro-p',
+            prompt: 'WRITE_NEW_FILE',
+            workspaceDir: roRepo,
+            access: 'read',
+            target: {
+              kind: 'external',
+              backendId: 'acp:agy',
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          },
+          {
+            onStreamEvent: (e) => roEvents1.push(e),
+            requestPermission: async () => 'deny',
+          },
+        )
+      ).done;
+      assert.equal(
+        roRes1.status,
+        'failed',
+        'Read-only turn writing a file MUST fail with READ_ONLY_VIOLATION',
+      );
+      assert.ok(
+        roRes1.error?.includes('READ_ONLY_VIOLATION'),
+        `Expected READ_ONLY_VIOLATION, got: ${roRes1.error}`,
+      );
+      const finishedEv1 = roEvents1.find((e) => e.type === 'turn.finished');
+      assert.ok(
+        finishedEv1?.type === 'turn.finished' &&
+          finishedEv1.status === 'failed' &&
+          finishedEv1.error?.includes('READ_ONLY_VIOLATION'),
+        'Deferred turn.finished stream event must also report failed + READ_ONLY_VIOLATION',
+      );
+      rmSync(path.join(roRepo, 'sneaky.txt'), { force: true });
+
+      // 2b. Pre-existing dirty workspace: untouched dirty file passes; mutating it further fails!
+      writeFileSync(
+        path.join(roRepo, 'tracked.txt'),
+        'pre-existing dirty\n',
+        'utf8',
+      );
+      const cleanReadRes = await (
+        await roDriver.startTurn(
+          {
+            runId: 'wp-a2-ro-dirty-untouched',
+            profileId: 'ro-p',
+            prompt: 'NO_OP',
+            workspaceDir: roRepo,
+            access: 'read',
+            target: {
+              kind: 'external',
+              backendId: 'acp:agy',
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        )
+      ).done;
+      assert.equal(
+        cleanReadRes.status,
+        'completed',
+        `Untouched pre-existing dirty file must not trigger false positive: ${cleanReadRes.error}`,
+      );
+
+      const dirtyMutateRes = await (
+        await roDriver.startTurn(
+          {
+            runId: 'wp-a2-ro-dirty-mutated',
+            profileId: 'ro-p',
+            prompt: 'MODIFY_DIRTY_FILE',
+            workspaceDir: roRepo,
+            access: 'read',
+            target: {
+              kind: 'external',
+              backendId: 'acp:agy',
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        )
+      ).done;
+      assert.equal(
+        dirtyMutateRes.status,
+        'failed',
+        'Modifying a pre-existing dirty file during read-only turn MUST fail',
+      );
+      assert.ok(
+        dirtyMutateRes.error?.includes('READ_ONLY_VIOLATION'),
+        `Expected READ_ONLY_VIOLATION on dirty file mutation, got: ${dirtyMutateRes.error}`,
+      );
+
+      // 2c. Writing into a git-ignored directory (`dist/app.js`) during a read-only turn MUST fail with READ_ONLY_VIOLATION!
+      writeFileSync(path.join(roRepo, '.gitignore'), 'dist/\n', 'utf8');
+      runGitChecked(roRepo, ['add', '.']);
+      runGitChecked(roRepo, ['commit', '-m', 'add gitignore']);
+      const ignoredWriteRes = await (
+        await roDriver.startTurn(
+          {
+            runId: 'wp-a2-ro-ignored-mutated',
+            profileId: 'ro-p',
+            prompt: 'WRITE_IGNORED_FILE',
+            workspaceDir: roRepo,
+            access: 'read',
+            target: {
+              kind: 'external',
+              backendId: 'acp:agy',
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        )
+      ).done;
+      assert.equal(
+        ignoredWriteRes.status,
+        'failed',
+        'Writing a git-ignored file during read-only turn MUST fail',
+      );
+      assert.ok(
+        ignoredWriteRes.error?.includes('READ_ONLY_VIOLATION'),
+        `Expected READ_ONLY_VIOLATION on ignored file mutation, got: ${ignoredWriteRes.error}`,
+      );
+      // 2c-ii. Even when an ignored directory overflows MAX_READONLY_IGNORED_WALK_ENTRIES (>1000 files),
+      //        creating/modifying tracked or untracked Git files MUST STILL fail with READ_ONLY_VIOLATION!
+      mkdirSync(path.join(roRepo, 'dist'), { recursive: true });
+      for (let i = 0; i < 1_010; i += 1) {
+        writeFileSync(path.join(roRepo, 'dist', `f-${i}.txt`), 'x', 'utf8');
+      }
+      const overflowWriteRes = await (
+        await roDriver.startTurn(
+          {
+            runId: 'wp-a2-ro-ignored-overflow-new-file',
+            profileId: 'ro-p',
+            prompt: 'WRITE_NEW_FILE',
+            workspaceDir: roRepo,
+            access: 'read',
+            target: {
+              kind: 'external',
+              backendId: 'acp:agy',
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        )
+      ).done;
+      assert.equal(
+        overflowWriteRes.status,
+        'failed',
+        'Ignored walk overflow MUST NOT blind Git tracked/untracked READ_ONLY_VIOLATION detection',
+      );
+      assert.ok(
+        overflowWriteRes.error?.includes('READ_ONLY_VIOLATION'),
+        `Expected READ_ONLY_VIOLATION despite ignored walk overflow, got: ${overflowWriteRes.error}`,
+      );
+      rmSync(path.join(roRepo, 'sneaky.txt'), { force: true });
+      rmSync(path.join(roRepo, 'dist'), { recursive: true, force: true });
+
+      // 2d. Concurrent authorized read-write turn in the same shared workspace must NOT cause
+      //     a false-positive READ_ONLY_VIOLATION on an overlapping innocent read-only turn!
+      const rwConcurrentHandle = await roDriver.startTurn(
+        {
+          runId: 'wp-a2-rw-concurrent',
+          profileId: 'rw-p',
+          prompt: 'CONCURRENT_WRITER_EDIT',
+          workspaceDir: roRepo,
+          access: 'read-write',
+          target: {
+            kind: 'external',
+            backendId: 'acp:agy',
+            authMode: 'api-key',
+            access: 'read-write',
+            sandboxMode: 'workspace-write',
+            approvalPolicy: 'host-interactive',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      );
+      const roConcurrentHandle = await roDriver.startTurn(
+        {
+          runId: 'wp-a2-ro-concurrent',
+          profileId: 'ro-p',
+          prompt: 'CONCURRENT_READONLY_WAIT',
+          workspaceDir: roRepo,
+          access: 'read',
+          target: {
+            kind: 'external',
+            backendId: 'acp:agy',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      );
+      const [rwConcRes, roConcRes] = await Promise.all([
+        rwConcurrentHandle.done,
+        roConcurrentHandle.done,
+      ]);
+      assert.equal(rwConcRes.status, 'completed', rwConcRes.error);
+      assert.equal(
+        roConcRes.status,
+        'completed',
+        `Concurrent authorized writer must NOT trigger false READ_ONLY_VIOLATION on innocent read-only turn: ${roConcRes.error}`,
+      );
+    }
+
+    // 3. Single source of truth `isMutatingToolRequest`: fail-closed on unknown tools/kinds + kind priority!
+    {
+      for (const unknownTool of [
+        'mystery_custom_tool',
+        'mcp_stripe_charge',
+        'frobnicate',
+        '',
+      ]) {
+        assert.equal(
+          isMutatingToolRequest(unknownTool),
+          true,
+          `Unknown tool "${unknownTool}" MUST fail closed as mutating`,
+        );
+      }
+      assert.equal(
+        isMutatingToolRequest('custom_lookup', 'search'),
+        false,
+        'Explicit read-only kind="search" should take priority for non-mutating tool name',
+      );
+      assert.equal(
+        isMutatingToolRequest('read_file', 'execute'),
+        true,
+        'Mutating kind="execute" must override read_file name',
+      );
+      assert.equal(
+        isMutatingToolRequest('custom_op', 'unknown_kind'),
+        true,
+        'Unrecognized kind must fail closed',
+      );
+      assert.equal(
+        isMutatingToolRequest('bash', 'read'),
+        true,
+        'Spoofed kind="read" must not bypass explicit mutating tool name "bash"',
+      );
+      for (const roTool of [
+        'read',
+        'read_file',
+        'readFile',
+        'view_file',
+        'grep',
+        'grep_search',
+        'glob',
+        'ls',
+        'list_dir',
+        'web_search',
+        'web_fetch',
+        'fetch',
+        'plan',
+        'think',
+        'swarm_board',
+      ]) {
+        assert.equal(
+          isMutatingToolRequest(roTool),
+          false,
+          `Known read-only tool "${roTool}" must remain allowed`,
+        );
+      }
+
+      // BuiltinPiWorkerDriver & ExternalAgentWorkerDriver read-only gates both fail closed on unknown tools!
+      const builtinDriver = new BuiltinPiWorkerDriver({});
+      let builtinHookCalls = 0;
+      const builtinGate = builtinDriver.wrapPermissionGate('read', {
+        requestPermission: async () => {
+          builtinHookCalls += 1;
+          return 'allow-once';
+        },
+      });
+      assert.equal(
+        await builtinGate({
+          requestId: 'bi-unk-1',
+          toolName: 'mystery_custom_tool',
+          target: 'foo',
+          action: 'mystery_custom_tool',
+        }),
+        'deny',
+      );
+      assert.equal(builtinHookCalls, 0);
+
+      const extDriver = new ExternalAgentWorkerDriver({
+        getAdapter: () => undefined,
+      });
+      let extHookCalls = 0;
+      const extGate = extDriver.wrapPermissionGate('read', {
+        requestPermission: async () => {
+          extHookCalls += 1;
+          return 'allow-once';
+        },
+      });
+      assert.equal(
+        await extGate({
+          requestId: 'ext-unk-1',
+          toolName: 'mystery_custom_tool',
+          target: 'foo',
+          action: 'mystery_custom_tool',
+        }),
+        'deny',
+      );
+      assert.equal(extHookCalls, 0);
+    }
+
+    // 4. Claude native `--permission-prompt-tool stdio` + `initialize` handshake + fake bin refuses writes without flag!
+    {
+      // 4a. Direct invocation of fake claude WITHOUT --permission-prompt-tool stdio MUST refuse writes!
+      const rawOut = execFileSync(
+        fakeClaude.nodeExecutable,
+        [fakeClaude.scriptPath, '-p', '--bare'],
+        {
+          input: `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'write file' } })}\n`,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            ANTHROPIC_API_KEY: 'sk-ant-test-key-12345678',
+          },
+        },
+      );
+      assert.ok(
+        rawOut.includes('REFUSED_WRITE_WITHOUT_PERMISSION_PROMPT_TOOL_STDIO'),
+        `Fake claude binary MUST refuse writes without --permission-prompt-tool stdio, got: ${rawOut}`,
+      );
+
+      // 4b. ClaudeBareAdapter passes --permission-prompt-tool stdio + completes initialize handshake + triggers approval!
+      const claudeAdapter = new ClaudeBareAdapter({
+        processManager: pm,
+        commandOverride: {
+          command: fakeClaude.command,
+          baseArgs: fakeClaude.baseArgs,
+          nodeExecutable: fakeClaude.nodeExecutable,
+          env: {
+            ANTHROPIC_API_KEY: 'sk-ant-valid-byok-key-9876543210',
+          },
+        },
+      });
+      let claudeApprovalTriggered = false;
+      const claudeRes = await (
+        await claudeAdapter.startTurn(
+          {
+            runId: 'wp-a2-claude-approval',
+            profileId: 'claude-a2',
+            prompt: 'Edit src/index.ts',
+            workspaceDir: wpDir,
+            access: 'read-write',
+            target: {
+              kind: 'external',
+              backendId: 'native:claude-sdk',
+              authMode: 'api-key',
+              access: 'read-write',
+              sandboxMode: 'workspace-write',
+              approvalPolicy: 'host-interactive',
+            },
+          },
+          {
+            requestPermission: async () => {
+              claudeApprovalTriggered = true;
+              return 'allow-once';
+            },
+          },
+        )
+      ).done;
+      assert.equal(
+        claudeRes.status,
+        'completed',
+        `Claude approval turn failed: ${claudeRes.error}`,
+      );
+      assert.equal(
+        claudeApprovalTriggered,
+        true,
+        'Claude approval hook MUST be triggered via stdio permission prompt tool',
+      );
+      const parsed = JSON.parse(claudeRes.text ?? '{}') as {
+        hasPermissionPromptToolStdio: boolean;
+        didInitializeHandshake: boolean;
+        permBehavior: string;
+      };
+      assert.equal(parsed.hasPermissionPromptToolStdio, true);
+      assert.equal(parsed.didInitializeHandshake, true);
+      assert.equal(parsed.permBehavior, 'allow');
+    }
+
+    // 5. Codex daemon pool isolation + thread/resume workspace binding + error handling + method dispatch + sandboxPolicy!
+    {
+      const wsA = path.join(wpDir, 'codex-ws-a');
+      const wsB = path.join(wpDir, 'codex-ws-b');
+      mkdirSync(wsA, { recursive: true });
+      mkdirSync(wsB, { recursive: true });
+
+      const codexAdapter = new CodexAppServerAdapter({
+        processManager: pm,
+        poolMaxProcesses: 6,
+        poolIdleTtlMs: 60_000,
+        cancelGraceMs: 1_500,
+        commandOverride: {
+          command: fakeCodex.command,
+          baseArgs: fakeCodex.baseArgs,
+          nodeExecutable: fakeCodex.nodeExecutable,
+        },
+      });
+      const prevCodexHome = process.env.CODEX_HOME;
+      try {
+        process.env.CODEX_HOME = path.join(wpDir, 'codex-home-1');
+
+        const baseTarget: ExternalWorkerTargetSpec = {
+          kind: 'external',
+          backendId: 'native:codex-app-server',
+          authMode: 'api-key',
+          access: 'read-write',
+          sandboxMode: 'workspace-write',
+          approvalPolicy: 'host-interactive',
+        };
+        const noopHooks: WorkerDriverHooks = {
+          requestPermission: async () => 'deny',
+        };
+
+        // 5a. Baseline turn (api-key, read-write, env1, no MCP)
+        const tBase = await codexAdapter.startTurn(
+          {
+            runId: 'wp-a2-codex-base',
+            profileId: 'codex',
+            prompt: 'base turn',
+            workspaceDir: wsA,
+            access: 'read-write',
+            target: baseTarget,
+          },
+          noopHooks,
+        );
+        const rBase = await tBase.done;
+        assert.equal(rBase.status, 'completed', rBase.error);
+        assert.ok(
+          rBase.text?.includes('SANDBOX_POLICY=workspaceWrite'),
+          `turn/start must pass sandboxPolicy.type=workspaceWrite, got: ${rBase.text}`,
+        );
+        const pidBase = tBase.daemonPid;
+        const threadWsA = rBase.sessionId;
+        assert.ok(threadWsA);
+
+        // 5b. Different authMode -> MUST NOT reuse daemon!
+        const tAuth = await codexAdapter.startTurn(
+          {
+            runId: 'wp-a2-codex-auth',
+            profileId: 'codex',
+            prompt: 'auth diff',
+            workspaceDir: wsA,
+            access: 'read-write',
+            target: { ...baseTarget, authMode: 'local-cli-session' },
+          },
+          noopHooks,
+        );
+        const rAuth = await tAuth.done;
+        assert.equal(rAuth.status, 'completed', rAuth.error);
+        assert.notEqual(
+          tAuth.daemonPid,
+          pidBase,
+          'Different authMode MUST NOT reuse the same pooled Codex daemon',
+        );
+
+        // 5c. Different access ('read' vs 'read-write') -> MUST NOT reuse daemon + sandboxPolicy.type=readOnly!
+        const tRead = await codexAdapter.startTurn(
+          {
+            runId: 'wp-a2-codex-read',
+            profileId: 'codex',
+            prompt: 'read diff',
+            workspaceDir: wsA,
+            access: 'read',
+            target: {
+              ...baseTarget,
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          },
+          noopHooks,
+        );
+        const rRead = await tRead.done;
+        assert.equal(rRead.status, 'completed', rRead.error);
+        assert.notEqual(
+          tRead.daemonPid,
+          pidBase,
+          'Different access mode MUST NOT reuse the same pooled Codex daemon',
+        );
+        assert.ok(
+          rRead.text?.includes('SANDBOX=read-only'),
+          `read-only thread/start must pass sandbox=read-only, got: ${rRead.text}`,
+        );
+        assert.ok(
+          rRead.text?.includes('APPROVAL=never'),
+          `read-only thread/start must map approvalPolicy=never, got: ${rRead.text}`,
+        );
+        assert.ok(
+          rRead.text?.includes('SANDBOX_POLICY=readOnly'),
+          `read-only turn/start must pass sandboxPolicy.type=readOnly, got: ${rRead.text}`,
+        );
+
+        // 5d. Different MCP config -> MUST NOT reuse daemon!
+        const tMcp = await codexAdapter.startTurn(
+          {
+            runId: 'wp-a2-codex-mcp',
+            profileId: 'codex',
+            prompt: 'mcp diff',
+            workspaceDir: wsA,
+            access: 'read-write',
+            target: baseTarget,
+            metadata: {
+              mcpServersJson: JSON.stringify([
+                { name: 'docs', command: 'docs-mcp', args: [], env: [] },
+              ]),
+            },
+          },
+          noopHooks,
+        );
+        const rMcp = await tMcp.done;
+        assert.equal(rMcp.status, 'completed', rMcp.error);
+        assert.notEqual(
+          tMcp.daemonPid,
+          pidBase,
+          'Different MCP config MUST NOT reuse the same pooled Codex daemon',
+        );
+
+        // 5e. Different env (CODEX_HOME changed) -> MUST NOT reuse daemon!
+        process.env.CODEX_HOME = path.join(wpDir, 'codex-home-2');
+        const tEnv = await codexAdapter.startTurn(
+          {
+            runId: 'wp-a2-codex-env',
+            profileId: 'codex',
+            prompt: 'env diff',
+            workspaceDir: wsA,
+            access: 'read-write',
+            target: baseTarget,
+          },
+          noopHooks,
+        );
+        const rEnv = await tEnv.done;
+        assert.equal(rEnv.status, 'completed', rEnv.error);
+        assert.notEqual(
+          tEnv.daemonPid,
+          pidBase,
+          'Different Codex env MUST NOT reuse the same pooled Codex daemon',
+        );
+
+        // Restore env1 to reuse pidBase for resume & method tests.
+        process.env.CODEX_HOME = path.join(wpDir, 'codex-home-1');
+
+        // 5f. Cross-worktree thread/resume (in-memory binding AND server-returned cwd) MUST fail closed!
+        const rCrossLocal = await (
+          await codexAdapter.startTurn(
+            {
+              runId: 'wp-a2-codex-cross-local',
+              profileId: 'codex',
+              prompt: 'cross worktree resume',
+              workspaceDir: wsB,
+              sessionId: threadWsA,
+              access: 'read-write',
+              target: baseTarget,
+            },
+            noopHooks,
+          )
+        ).done;
+        assert.equal(
+          rCrossLocal.status,
+          'failed',
+          'Cross-worktree thread/resume (local binding) MUST fail',
+        );
+        assert.ok(
+          rCrossLocal.error?.includes('THREAD_WORKSPACE_MISMATCH'),
+          `Expected THREAD_WORKSPACE_MISMATCH, got: ${rCrossLocal.error}`,
+        );
+
+        const rCrossRemote = await (
+          await codexAdapter.startTurn(
+            {
+              runId: 'wp-a2-codex-cross-remote',
+              profileId: 'codex',
+              prompt: 'cross worktree remote cwd',
+              workspaceDir: wsA,
+              sessionId: 'thr-foreign-workspace',
+              access: 'read-write',
+              target: baseTarget,
+            },
+            noopHooks,
+          )
+        ).done;
+        assert.equal(
+          rCrossRemote.status,
+          'failed',
+          'Cross-worktree thread/resume (server cwd mismatch) MUST fail',
+        );
+        assert.ok(
+          rCrossRemote.error?.includes('THREAD_WORKSPACE_MISMATCH'),
+          `Expected THREAD_WORKSPACE_MISMATCH for remote cwd mismatch, got: ${rCrossRemote.error}`,
+        );
+
+        const rMissingCwd = await (
+          await codexAdapter.startTurn(
+            {
+              runId: 'wp-a2-codex-missing-cwd',
+              profileId: 'codex',
+              prompt: 'resume missing cwd',
+              workspaceDir: wsA,
+              sessionId: 'thr-missing-cwd',
+              access: 'read-write',
+              target: baseTarget,
+            },
+            noopHooks,
+          )
+        ).done;
+        assert.equal(
+          rMissingCwd.status,
+          'failed',
+          'Uncached thread/resume omitting cwd MUST fail closed',
+        );
+        assert.ok(
+          rMissingCwd.error?.includes('THREAD_WORKSPACE_MISMATCH'),
+          `Expected THREAD_WORKSPACE_MISMATCH when server omits cwd, got: ${rMissingCwd.error}`,
+        );
+
+        // 5g. thread/resume fallback ONLY on explicit "thread not found"; non-not-found errors MUST fail directly!
+        const rNotFoundFallback = await (
+          await codexAdapter.startTurn(
+            {
+              runId: 'wp-a2-codex-resume-notfound',
+              profileId: 'codex',
+              prompt: 'resume missing thread',
+              workspaceDir: wsA,
+              sessionId: 'thr-missing-not-found',
+              access: 'read-write',
+              target: baseTarget,
+            },
+            noopHooks,
+          )
+        ).done;
+        assert.equal(
+          rNotFoundFallback.status,
+          'completed',
+          `Explicit thread-not-found should fall back to thread/start, got: ${rNotFoundFallback.error}`,
+        );
+        assert.notEqual(rNotFoundFallback.sessionId, 'thr-missing-not-found');
+
+        const rTimeoutErr = await (
+          await codexAdapter.startTurn(
+            {
+              runId: 'wp-a2-codex-resume-timeout',
+              profileId: 'codex',
+              prompt: 'resume timeout error',
+              workspaceDir: wsA,
+              sessionId: 'thr-resume-timeout-error',
+              access: 'read-write',
+              target: baseTarget,
+            },
+            noopHooks,
+          )
+        ).done;
+        assert.equal(
+          rTimeoutErr.status,
+          'failed',
+          'Non-not-found thread/resume error MUST fail directly without silent fallback to thread/start',
+        );
+
+        // 5h. Unknown server->client JSON-RPC method MUST receive -32601 Method not found (never onApprovalRequest)!
+        let unknownMethodHookCalls = 0;
+        const rUnknownMethod = await (
+          await codexAdapter.startTurn(
+            {
+              runId: 'wp-a2-codex-unknown-method',
+              profileId: 'codex',
+              prompt: 'UNKNOWN_SERVER_METHOD test',
+              workspaceDir: wsA,
+              access: 'read-write',
+              target: baseTarget,
+            },
+            {
+              requestPermission: async () => {
+                unknownMethodHookCalls += 1;
+                return 'allow-once';
+              },
+            },
+          )
+        ).done;
+        assert.equal(rUnknownMethod.status, 'completed', rUnknownMethod.error);
+        assert.ok(
+          rUnknownMethod.text?.includes('UNKNOWN_METHOD_ERROR_CODE=-32601'),
+          `Unknown server->client request must receive JSON-RPC -32601, got: ${rUnknownMethod.text}`,
+        );
+        assert.equal(
+          unknownMethodHookCalls,
+          0,
+          'Unknown server->client request MUST NOT route to onApprovalRequest / requestPermission',
+        );
+      } finally {
+        if (prevCodexHome === undefined) {
+          delete process.env.CODEX_HOME;
+        } else {
+          process.env.CODEX_HOME = prevCodexHome;
+        }
+        await codexAdapter.dispose('wp_a2_codex_done');
+      }
+    }
+
+    // 6. Redaction coverage: text.delta, thinking.delta, final result text, approval target/reason,
+    //    extraSecrets, os.homedir(), dataDir, AND pre-truncation probe/init stderr tail!
+    {
+      const customSecret = 'CUSTOM_PROVIDER_SECRET_XYZ987654';
+      const homeDir = os.homedir();
+      const wsRedact = path.join(wpDir, 'redact-full-ws');
+      mkdirSync(wsRedact, { recursive: true });
+
+      const sampleRedacted = redactWorkerText(
+        `home=${homeDir}/secret.txt data=${fakeDataDir}/ipc.json ws=${wsRedact}/a.ts key=${customSecret}`,
+        {
+          workspaceDir: wsRedact,
+          dataDir: fakeDataDir,
+          extraSecrets: [customSecret],
+        },
+      );
+      assert.ok(
+        !sampleRedacted.includes(homeDir),
+        `os.homedir() must be redacted: ${sampleRedacted}`,
+      );
+      assert.ok(
+        !sampleRedacted.includes(fakeDataDir),
+        `dataDir must be redacted: ${sampleRedacted}`,
+      );
+      assert.ok(
+        !sampleRedacted.includes(wsRedact),
+        `workspaceDir must be redacted: ${sampleRedacted}`,
+      );
+      assert.ok(
+        !sampleRedacted.includes(customSecret),
+        `extraSecret must be redacted: ${sampleRedacted}`,
+      );
+      assert.ok(sampleRedacted.includes('<home>'));
+      assert.ok(sampleRedacted.includes('<data-dir>'));
+      assert.ok(sampleRedacted.includes('<workspace>'));
+
+      // Path-boundary preservation + shell operators: `/home/dev` MUST NOT corrupt
+      // `/home/development/app.ts` or `/home/dev-2`, while still redacting `cd /home/dev&& ...`,
+      // `ls /home/dev|wc -l`, and `rm -rf /home/dev*`!
+      const boundaryPreserved = redactWorkerText(
+        'reading /home/development/app.ts /home/dev-2/x /home/dev数据/notes.txt and /home/dev/secret.txt; cd /home/dev&& ls /home/dev|wc -l; rm -rf /home/dev*',
+        { homeDir: '/home/dev' },
+      );
+      assert.ok(
+        boundaryPreserved.includes('/home/development/app.ts'),
+        `Path prefix sibling must NOT be corrupted by home redaction, got: ${boundaryPreserved}`,
+      );
+      assert.ok(
+        boundaryPreserved.includes('/home/dev-2/x') &&
+          boundaryPreserved.includes('/home/dev数据/notes.txt'),
+        `Hyphenated and non-ASCII path siblings must NOT be corrupted by home redaction, got: ${boundaryPreserved}`,
+      );
+      assert.ok(
+        boundaryPreserved.includes('<home>/secret.txt') &&
+          boundaryPreserved.includes('cd <home>&& ls <home>|wc -l') &&
+          boundaryPreserved.includes('rm -rf <home>*'),
+        `Exact home path and shell-operator variants must be redacted, got: ${boundaryPreserved}`,
+      );
+
+      // Direct unit check for pre-truncation redaction right across the 240-char boundary:
+      // 220 'A's + ' ' + 32-char customSecret spans indices 221..253 (straddling 240!).
+      const directBoundaryTail = sanitizeRedactedStderrTail(
+        `${'A'.repeat(220)} ${customSecret}`,
+        { extraSecrets: [customSecret] },
+      );
+      assert.ok(
+        directBoundaryTail?.includes('[REDACTED]'),
+        `sanitizeRedactedStderrTail must replace 240-boundary extraSecret with [REDACTED], got: ${directBoundaryTail}`,
+      );
+      assert.ok(
+        !directBoundaryTail?.includes('CUSTOM_PROVIDER'),
+        `sanitizeRedactedStderrTail must not leak prefix of boundary-straddling extraSecret, got: ${directBoundaryTail}`,
+      );
+      const directBearerTail = sanitizeRedactedStderrTail(
+        `${'B'.repeat(215)} Bearer myBoundarySecretToken1234567890`,
+      );
+      assert.ok(
+        directBearerTail?.includes('Bearer [REDACTED]'),
+        `sanitizeRedactedStderrTail must replace 240-boundary Bearer token BEFORE truncation, got: ${directBearerTail}`,
+      );
+      assert.ok(
+        !directBearerTail?.includes('myBoundary'),
+        `sanitizeRedactedStderrTail must not leak Bearer token prefix across 240-char boundary, got: ${directBearerTail}`,
+      );
+
+      const leakyAdapter: ExternalAgentAdapter = {
+        backendId: 'acp:gemini',
+        waitingSlotPolicy: 'release-llm-keep-process',
+        processOwnership: 'per-session',
+        probe: async () => ({
+          backendId: 'acp:gemini',
+          available: true,
+          healthy: true,
+          authStatus: 'ready',
+          supportsDynamicModel: false,
+          supportsEffort: false,
+          checkedAt: new Date().toISOString(),
+        }),
+        startTurn: async (req, hooks) => {
+          const done = (async () => {
+            await hooks.requestPermission({
+              requestId: 'leak-perm-1',
+              toolName: `bash ${customSecret} ${fakeDataDir}`,
+              target: `curl -H "Authorization: Bearer ${customSecret}" ${fakeDataDir}/ipc.json ${homeDir}/.ssh/id_rsa`,
+              action: `exec ${customSecret} ${homeDir}`,
+              reason: `Using key ${customSecret} inside ${fakeDataDir}`,
+            });
+            hooks.onStreamEvent?.({
+              type: 'thinking.delta',
+              text: `Thinking about ${customSecret} at ${homeDir} and ${fakeDataDir}`,
+            });
+            hooks.onStreamEvent?.({
+              type: 'text.delta',
+              text: `Delta with ${customSecret} in ${fakeDataDir} and ${homeDir}`,
+            });
+            const rawFinal = `Final result ${customSecret} from ${fakeDataDir} and ${homeDir}`;
+            hooks.onStreamEvent?.({
+              type: 'turn.finished',
+              status: 'completed',
+              text: rawFinal,
+            });
+            return {
+              runId: req.runId,
+              status: 'completed' as const,
+              text: rawFinal,
+            };
+          })();
+          return {
+            runId: req.runId,
+            done,
+            cancel: async () => ({ confirmed: true }),
+          };
+        },
+        dispose: async () => undefined,
+      };
+
+      const driver = new ExternalAgentWorkerDriver({
+        getAdapter: (id) => (id === 'acp:gemini' ? leakyAdapter : undefined),
+        dataDir: fakeDataDir,
+        extraSecrets: () => [customSecret],
+      });
+      const events: AdapterStreamEvent[] = [];
+      let seenPerm: WorkerPermissionRequest | undefined;
+      const res = await (
+        await driver.startTurn(
+          {
+            runId: 'wp-a2-redact-stream',
+            profileId: 'redact-p',
+            prompt: 'leak test',
+            workspaceDir: wsRedact,
+            access: 'read-write',
+            target: {
+              kind: 'external',
+              backendId: 'acp:gemini',
+              authMode: 'api-key',
+              access: 'read-write',
+              sandboxMode: 'workspace-write',
+              approvalPolicy: 'host-interactive',
+            },
+          },
+          {
+            onStreamEvent: (e) => events.push(e),
+            requestPermission: async (req) => {
+              seenPerm = req;
+              return 'deny';
+            },
+          },
+        )
+      ).done;
+
+      const thinkingEv = events.find((e) => e.type === 'thinking.delta');
+      const textEv = events.find((e) => e.type === 'text.delta');
+      const finishedEv = events.find((e) => e.type === 'turn.finished');
+      assert.ok(thinkingEv && thinkingEv.type === 'thinking.delta');
+      assert.ok(textEv && textEv.type === 'text.delta');
+      assert.ok(finishedEv && finishedEv.type === 'turn.finished');
+      assert.ok(seenPerm);
+
+      for (const [label, val] of [
+        ['thinking.delta', thinkingEv.text],
+        ['text.delta', textEv.text],
+        ['turn.finished.text', finishedEv.text ?? ''],
+        ['result.text', res.text ?? ''],
+        ['approval.toolName', seenPerm.toolName],
+        ['approval.action', seenPerm.action],
+        ['approval.target', seenPerm.target],
+        ['approval.reason', seenPerm.reason ?? ''],
+      ] as const) {
+        assert.ok(
+          !val.includes(customSecret),
+          `${label} MUST redact extraSecrets, got: ${val}`,
+        );
+        assert.ok(
+          !val.includes(fakeDataDir),
+          `${label} MUST redact dataDir, got: ${val}`,
+        );
+        assert.ok(
+          !val.includes(homeDir),
+          `${label} MUST redact os.homedir(), got: ${val}`,
+        );
+      }
+
+      // 6b. Probe & init stderr tail MUST be redacted BEFORE 240-char truncation!
+      const initSecretAdapter = new AcpWorkerAdapter({
+        backendId: 'acp:agy',
+        processManager: pm,
+        dataDir: fakeDataDir,
+        extraSecrets: () => [customSecret],
+        commandOverride: {
+          command: fakeAcp.command,
+          baseArgs: fakeAcp.baseArgs,
+          nodeExecutable: fakeAcp.nodeExecutable,
+          env: {
+            FAKE_ACP_MODE: 'crash_on_init_with_secret',
+            FAKE_SECRET_EXTRA: customSecret,
+          },
+        },
+      });
+      const initCrashRes = await (
+        await initSecretAdapter.startTurn(
+          {
+            runId: 'wp-a2-init-stderr-redact',
+            profileId: 'agy-init',
+            prompt: 'crash with secret',
+            workspaceDir: wsRedact,
+            access: 'read',
+            target: {
+              kind: 'external',
+              backendId: 'acp:agy',
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        )
+      ).done;
+      assert.equal(initCrashRes.status, 'failed');
+      assert.ok(
+        initCrashRes.error?.includes('[REDACTED]'),
+        `Init stderr must actively replace boundary-straddling extraSecret with [REDACTED] BEFORE truncation, got: ${initCrashRes.error}`,
+      );
+      assert.ok(
+        !initCrashRes.error?.includes('CUSTOM_PROVIDER'),
+        `Init stderr must not leak prefix of boundary-straddling extraSecret, got: ${initCrashRes.error}`,
+      );
+
+      const probeSecretAdapter = new AcpWorkerAdapter({
+        backendId: 'acp:agy',
+        processManager: pm,
+        dataDir: fakeDataDir,
+        extraSecrets: () => [customSecret],
+        commandOverride: {
+          command: fakeAcp.command,
+          baseArgs: fakeAcp.baseArgs,
+          nodeExecutable: fakeAcp.nodeExecutable,
+          env: {
+            FAKE_ACP_MODE: 'probe_fail_with_secret',
+            FAKE_SECRET_EXTRA: customSecret,
+          },
+        },
+      });
+      const probeFailRes = await probeSecretAdapter.probe();
+      assert.equal(probeFailRes.healthy, false);
+      assert.ok(
+        probeFailRes.reason?.includes('[REDACTED]'),
+        `Probe stderr must actively replace boundary-straddling extraSecret with [REDACTED] BEFORE truncation, got: ${probeFailRes.reason}`,
+      );
+      assert.ok(
+        !probeFailRes.reason?.includes('CUSTOM_PROVIDER'),
+        `Probe stderr must not leak prefix of boundary-straddling extraSecret, got: ${probeFailRes.reason}`,
+      );
+
+      // 6c. WorkerService wires dataDir + getExtraSecrets into ExternalAgentWorkerDriver automatically!
+      const svcDataDir = path.join(wpDir, 'svc-redact-data');
+      mkdirSync(svcDataDir, { recursive: true });
+      let svcSettings: WorkerSettings = createDefaultWorkerSettings();
+      const svcRoles: ModelSettings = {
+        bunny: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
+        planner: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
+        worker: { providerId: 'minimax', modelId: 'MiniMax-M2.5' },
+        detail: { inheritWorker: true },
+      };
+      const svcCatalog: RunnableCliModelCatalog = {
+        minimaxSource: 'minimax_api_key',
+        minimaxReady: false,
+        minimaxModels: [],
+        defaultModel: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
+        providers: [],
+      };
+      const svcSecret = 'PROD_WIRE_PROVIDER_SECRET_778899';
+      const redactService = new WorkerService({
+        dataDir: svcDataDir,
+        getModelRoles: () => svcRoles,
+        getWorkerSettings: () => svcSettings,
+        persistWorkerSettings: (next) => {
+          svcSettings = next;
+        },
+        getRunnableCliModelCatalog: () => svcCatalog,
+        getLiveRuntimeHost: () => undefined,
+        ensureLiveRuntime: async () => undefined,
+        resolveRuntimeProviderId: (id) => id,
+        registerDefaultExternalAdapters: false,
+        getExtraSecrets: () => [svcSecret],
+      });
+      redactService.registerExternalAdapter({
+        backendId: 'acp:gemini',
+        waitingSlotPolicy: 'release-llm-keep-process',
+        processOwnership: 'per-session',
+        probe: async () => ({
+          backendId: 'acp:gemini',
+          available: true,
+          healthy: true,
+          authStatus: 'ready',
+          supportsDynamicModel: false,
+          supportsEffort: false,
+          checkedAt: new Date().toISOString(),
+        }),
+        startTurn: async (req) => ({
+          runId: req.runId,
+          done: Promise.resolve({
+            runId: req.runId,
+            status: 'completed' as const,
+            text: `secret=${svcSecret} data=${svcDataDir}/ipc.json`,
+          }),
+          cancel: async () => ({ confirmed: true }),
+        }),
+        dispose: async () => undefined,
+      });
+      try {
+        const svcTurn = await redactService.externalDriver.startTurn(
+          {
+            runId: 'wp-a2-svc-wire-redact',
+            profileId: 'svc-p',
+            prompt: 'wire test',
+            workspaceDir: wsRedact,
+            access: 'read-write',
+            target: {
+              kind: 'external',
+              backendId: 'acp:gemini',
+              authMode: 'api-key',
+              access: 'read-write',
+              sandboxMode: 'workspace-write',
+              approvalPolicy: 'host-interactive',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        );
+        const svcRes = await svcTurn.done;
+        assert.equal(svcRes.status, 'completed');
+        assert.ok(
+          !svcRes.text?.includes(svcSecret),
+          `WorkerService must wire getExtraSecrets into externalDriver, got: ${svcRes.text}`,
+        );
+        assert.ok(
+          !svcRes.text?.includes(svcDataDir),
+          `WorkerService must wire dataDir into externalDriver redaction, got: ${svcRes.text}`,
+        );
+      } finally {
+        await redactService.close();
+      }
+    }
+  } finally {
+    await pm.disposeAll('wp_a2_verify_done');
+  }
+}
+
 async function main(): Promise<void> {
   scrubInheritedEnvironment();
   enforceZeroTelemetryEnvironment();
@@ -4333,41 +5756,46 @@ async function main(): Promise<void> {
   try {
     await testAcpWorkerAdapterEndToEnd(tempRoot, acpSdkUrl);
     console.log(
-      '[verify:external-workers] 1/7 PASS: AcpWorkerAdapter (@agentclientprotocol/sdk, .cmd shim, banner pre-filter, set_config_option + -32601 degrade, -32000 auth, permissions + timeout + waitingSlotPolicy, session/cancel confirmed exit)',
+      '[verify:external-workers] 1/8 PASS: AcpWorkerAdapter (@agentclientprotocol/sdk, .cmd shim, banner pre-filter, set_config_option + -32601 degrade, -32000 auth, permissions + timeout + waitingSlotPolicy, session/cancel confirmed exit)',
     );
 
     await testCodexAppServerPooledDaemon(tempRoot);
     console.log(
-      '[verify:external-workers] 2/7 PASS: CodexAppServerAdapter (pooled-daemon reuse, turn/steer, turn/interrupt preserves shared daemon PID, sandbox/approval mapping, idle TTL eviction)',
+      '[verify:external-workers] 2/8 PASS: CodexAppServerAdapter (pooled-daemon reuse, turn/steer, turn/interrupt preserves shared daemon PID, sandbox/approval mapping, idle TTL eviction)',
     );
 
     await testClaudeBareComplianceAndCircuitBreaker(tempRoot);
     console.log(
-      '[verify:external-workers] 3/7 PASS: ClaudeBareAdapter (--bare mandatory, hard reject local-cli-session, BYOK & cloud IAM, control_request, turn-count circuit breaker, isolated 429 bucket cooldown)',
+      '[verify:external-workers] 3/8 PASS: ClaudeBareAdapter (--bare mandatory, hard reject local-cli-session, BYOK & cloud IAM, control_request, turn-count circuit breaker, isolated 429 bucket cooldown)',
     );
 
     await testDriverFallbackDiffRedactionAndLeakChecks(tempRoot);
     await testWorkerServiceDefaultAdaptersAndProbeSmoke(tempRoot);
     console.log(
-      '[verify:external-workers] 4/7 PASS: ExternalAgentWorkerDriver (tool output throttle/truncation, fallback worktree git diff + path confinement + secret redaction, binary/oversized skip, DTO leak checks, 5-adapter WorkerService wiring, WP-G validation/sanitization & read-only probe smoke)',
+      '[verify:external-workers] 4/8 PASS: ExternalAgentWorkerDriver (tool output throttle/truncation, fallback worktree git diff + path confinement + secret redaction, binary/oversized skip, DTO leak checks, 5-adapter WorkerService wiring, WP-G validation/sanitization & read-only probe smoke)',
     );
 
     await testQaAuditRegressions(tempRoot);
     console.log(
-      '[verify:external-workers] 5/7 PASS: QA audit regressions (unconfirmed cancel lease retention, Codex stdin-close crash recovery + tombstone + cross-turn approval isolation, permission timeout/concurrent lease resume, symlink diff containment, extraArgs privilege blocking, pool capacity race & neutral CWD)',
+      '[verify:external-workers] 5/8 PASS: QA audit regressions (unconfirmed cancel lease retention, Codex stdin-close crash recovery + tombstone + cross-turn approval isolation, permission timeout/concurrent lease resume, symlink diff containment, extraArgs privilege blocking, pool capacity race & neutral CWD)',
     );
 
     await testMargoPolishRegressions(tempRoot, acpSdkUrl);
     console.log(
-      '[verify:external-workers] 6/7 PASS: Margo P2/P3 polish regressions (NotebookEdit/MultiEdit/TodoWrite read-only + --resume validation, cross-chunk + summary redaction, post-start abort & non-cancel unconfirmed-exit lease retention, Codex bounded interrupt timeout & ambiguous threadId fail-closed, concurrent probeAdaptersPublic, unapplied effectiveModel omission)',
+      '[verify:external-workers] 6/8 PASS: Margo P2/P3 polish regressions (NotebookEdit/MultiEdit/TodoWrite read-only + --resume validation, cross-chunk + summary redaction, post-start abort & non-cancel unconfirmed-exit lease retention, Codex bounded interrupt timeout & ambiguous threadId fail-closed, concurrent probeAdaptersPublic, unapplied effectiveModel omission)',
     );
 
     await testWpA1EnvWhitelistAndCodexShellEnvPolicy(tempRoot, acpSdkUrl);
     console.log(
-      '[verify:external-workers] 7/7 PASS: WP-A1 child env whitelist, hard denylist, per-adapter passthroughEnvKeys & Codex shell_environment_policy tightening',
+      '[verify:external-workers] 7/8 PASS: WP-A1 child env whitelist, hard denylist, per-adapter passthroughEnvKeys & Codex shell_environment_policy tightening',
     );
 
-    console.log('[verify:external-workers] ALL CHECKS PASSED (7/7)');
+    await testWpA2ReadOnlyApprovalCodexPoolAndRedaction(tempRoot, acpSdkUrl);
+    console.log(
+      '[verify:external-workers] 8/8 PASS: WP-A2 read-only fail-closed (READ_ONLY_UNENFORCEABLE + READ_ONLY_VIOLATION), unified fail-closed isMutatingToolRequest, Claude --permission-prompt-tool stdio + initialize handshake, Codex pool isolation / thread resume binding / -32601 dispatch / sandboxPolicy, and full stream/approval/pre-truncation stderr redaction',
+    );
+
+    console.log('[verify:external-workers] ALL CHECKS PASSED (8/8)');
   } finally {
     try {
       rmSync(tempRoot, {

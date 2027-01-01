@@ -9,18 +9,19 @@ import { canonicalizePathWithExistingAncestor } from '../../data-dir.js';
 import type { TinyBunnyRuntimeHost } from '../../runtime-host.js';
 import { HttpError } from '../../server/validation.js';
 import { detectRateLimitInfo } from '../adapters/common.js';
-import type {
-  AdapterStreamEvent,
-  CoreScheduleEvent,
-  ProcessOwnership,
-  WaitingSlotPolicy,
-  WorkerDriver,
-  WorkerDriverHooks,
-  WorkerEffectiveModel,
-  WorkerPermissionRequest,
-  WorkerRunHandle,
-  WorkerRunResult,
-  WorkerTurnRequest,
+import {
+  type AdapterStreamEvent,
+  type CoreScheduleEvent,
+  isMutatingToolRequest,
+  type ProcessOwnership,
+  type WaitingSlotPolicy,
+  type WorkerDriver,
+  type WorkerDriverHooks,
+  type WorkerEffectiveModel,
+  type WorkerPermissionRequest,
+  type WorkerRunHandle,
+  type WorkerRunResult,
+  type WorkerTurnRequest,
 } from '../contracts.js';
 import {
   normalizeWorkerProviderId,
@@ -28,9 +29,6 @@ import {
 } from '../defaults.js';
 
 export { READONLY_BUILTIN_WORKER_AGENTS } from '../defaults.js';
-
-const WRITE_OR_EXEC_TOOL_NAME_RE =
-  /^(?:write|edit|multi_edit|bash|shell|exec|run_command|delete|remove|website_deploy|computer_)/iu;
 
 export interface BuiltinPiRuntimeGlobalEvent {
   readonly type: string;
@@ -500,7 +498,7 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
       return hooks.requestPermission;
     }
     return async (request: WorkerPermissionRequest, signal?: AbortSignal) => {
-      if (WRITE_OR_EXEC_TOOL_NAME_RE.test(request.toolName.trim())) {
+      if (isMutatingToolRequest(request.toolName, undefined, request.action)) {
         return 'deny';
       }
       return hooks.requestPermission(request, signal);

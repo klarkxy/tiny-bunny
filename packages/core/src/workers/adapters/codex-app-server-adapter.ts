@@ -1,19 +1,19 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
+import { canonicalizePathWithExistingAncestor } from '../../data-dir.js';
 import { HttpError } from '../../server/validation.js';
-import {
-  type AdapterStreamEvent,
-  type ExternalAgentAdapter,
-  type ExternalTurnRequest,
-  type ExternalWorkerProbe,
-  type ProcessOwnership,
-  sanitizePublicProbeReason,
-  type WaitingSlotPolicy,
-  type WorkerDriverHooks,
-  type WorkerEffectiveModel,
-  type WorkerRunHandle,
-  type WorkerRunResult,
+import type {
+  AdapterStreamEvent,
+  ExternalAgentAdapter,
+  ExternalTurnRequest,
+  ExternalWorkerProbe,
+  ProcessOwnership,
+  WaitingSlotPolicy,
+  WorkerDriverHooks,
+  WorkerEffectiveModel,
+  WorkerRunHandle,
+  WorkerRunResult,
 } from '../contracts.js';
 import {
   DEFAULT_EXTERNAL_POOL_IDLE_TTL_MS,
@@ -21,6 +21,7 @@ import {
 } from '../defaults.js';
 import {
   BoundedByteRingBuffer,
+  buildWhitelistedChildEnv,
   type ManagedProcessExit,
   type ManagedProcessHandle,
   type WindowsSafeProcessManager,
@@ -42,7 +43,118 @@ import {
   probeExternalCommand,
   redactWorkerText,
   resolveEffectiveAccess,
+  sanitizeRedactedStderrTail,
 } from './common.js';
+
+/**
+ * Explicit set of Codex app-server v2/v1 server->client JSON-RPC request methods that
+ * expect `{ decision: 'accept' | 'decline' }` approval responses.
+ * All other server->client requests (e.g. `item/tool/call`, `item/tool/requestUserInput`,
+ * `mcpServer/elicitation/request`, `account/chatgptAuthTokens/refresh`, unknown methods)
+ * MUST receive JSON-RPC error `-32601` (Method not found) instead of routing to `onApprovalRequest`.
+ */
+const CODEX_APPROVAL_REQUEST_METHODS: ReadonlySet<string> = new Set([
+  'item/commandExecution/requestApproval',
+  'item/fileChange/requestApproval',
+  'applyPatchApproval',
+  'execCommandApproval',
+]);
+
+const MAX_TRACKED_THREAD_WORKSPACE_BINDINGS = 2_000;
+
+function sha256Short(input: string): string {
+  return createHash('sha256').update(input, 'utf8').digest('hex').slice(0, 16);
+}
+
+function normalizeWorkspaceForCompare(dir: string): string {
+  const canonical = canonicalizePathWithExistingAncestor(dir);
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+function hashEffectiveChildEnv(
+  env: Readonly<Record<string, string | undefined>>,
+): string {
+  const entries = Object.entries(env)
+    .filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+    .sort(([a], [b]) => a.localeCompare(b, 'en'));
+  const serialized = entries.map(([k, v]) => `${k}=${v}`).join('\u0000');
+  return sha256Short(serialized);
+}
+
+function hashMcpMetadata(
+  metadata: Readonly<Record<string, string>> | undefined,
+): string {
+  if (!metadata) return 'none';
+  const mcpEntries = Object.entries(metadata)
+    .filter(([k]) => k.toLowerCase().includes('mcp'))
+    .sort(([a], [b]) => a.localeCompare(b, 'en'));
+  if (mcpEntries.length === 0) return 'none';
+  const canonical = mcpEntries
+    .map(([k, v]) => {
+      const trimmed = v.trim();
+      try {
+        return `${k}=${JSON.stringify(JSON.parse(trimmed))}`;
+      } catch {
+        return `${k}=${trimmed}`;
+      }
+    })
+    .join('\u0000');
+  return sha256Short(canonical);
+}
+
+function isCodexThreadNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if (error instanceof HttpError) return false;
+  const err = error as { code?: unknown; message?: unknown };
+  const msg = typeof err.message === 'string' ? err.message.toLowerCase() : '';
+  if (
+    !msg ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('abort') ||
+    msg.includes('closed') ||
+    msg.includes('disconnect') ||
+    msg.includes('workspace')
+  ) {
+    return false;
+  }
+  return (
+    /\bthread\b.*\bnot[\s_-]?found\b/u.test(msg) ||
+    /\bunknown[\s_-]+thread\b/u.test(msg) ||
+    /\bno[\s_-]+such[\s_-]+thread\b/u.test(msg) ||
+    /\bthread[\s_-]+does[\s_-]+not[\s_-]+exist\b/u.test(msg) ||
+    /\bthread_not_found\b/u.test(msg)
+  );
+}
+
+type CodexTurnSandboxPolicy =
+  | { readonly type: 'readOnly'; readonly networkAccess: false }
+  | {
+      readonly type: 'workspaceWrite';
+      readonly writableRoots: readonly string[];
+      readonly networkAccess: false;
+      readonly excludeTmpdirEnvVar: false;
+      readonly excludeSlashTmp: false;
+    };
+
+function buildCodexTurnSandboxPolicy(
+  sandbox: 'read-only' | 'workspace-write',
+  workspaceAbs: string,
+): CodexTurnSandboxPolicy {
+  if (sandbox === 'read-only') {
+    return {
+      type: 'readOnly',
+      networkAccess: false,
+    };
+  }
+  return {
+    type: 'workspaceWrite',
+    writableRoots: [workspaceAbs],
+    networkAccess: false,
+    excludeTmpdirEnvVar: false,
+    excludeSlashTmp: false,
+  };
+}
 
 export interface PooledDaemonEntry<TClient> {
   readonly poolId: string;
@@ -595,9 +707,22 @@ class CodexJsonRpcDaemonClient {
       return;
     }
 
-    // 2. Server-to-client request (e.g. reverse approval request).
+    // 2. Server-to-client request: dispatch strictly by `method`.
+    //    ONLY known approval methods route to `onApprovalRequest`; all unknown/unsupported
+    //    server->client requests MUST receive JSON-RPC error `-32601` (Method not found).
     if (hasId && hasMethod) {
       const method = String(msg.method);
+      if (!CODEX_APPROVAL_REQUEST_METHODS.has(method)) {
+        void this.writeJson({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: {
+            code: -32601,
+            message: `Method not found: ${method}`,
+          },
+        }).catch(() => undefined);
+        return;
+      }
       const params =
         msg.params &&
         typeof msg.params === 'object' &&
@@ -665,6 +790,8 @@ export interface CodexAppServerAdapterOptions {
   readonly getPoolIdleTtlMs?: () => number;
   readonly cancelGraceMs?: number;
   readonly permissionTimeoutMs?: number;
+  readonly dataDir?: string;
+  readonly extraSecrets?: () => readonly string[];
   readonly onFilteredStdoutLine?: (line: string) => void;
 }
 
@@ -720,8 +847,11 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
   private readonly commandOverride?: ExternalCommandOverride;
   private readonly cancelGraceMs: number;
   private readonly permissionTimeoutMs: number;
+  private readonly dataDir?: string;
+  private readonly extraSecrets?: () => readonly string[];
   private readonly onFilteredStdoutLine?: (line: string) => void;
   private readonly activeTurns = new Map<string, CodexWorkerRunHandle>();
+  private readonly threadWorkspaceBindings = new Map<string, string>();
   private disposed = false;
 
   constructor(options: CodexAppServerAdapterOptions) {
@@ -733,6 +863,8 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
     this.cancelGraceMs = options.cancelGraceMs ?? 3_000;
     this.permissionTimeoutMs =
       options.permissionTimeoutMs ?? DEFAULT_PERMISSION_TIMEOUT_MS;
+    this.dataDir = options.dataDir;
+    this.extraSecrets = options.extraSecrets;
     this.onFilteredStdoutLine = options.onFilteredStdoutLine;
     this.pool = new ExternalProcessPool<CodexJsonRpcDaemonClient>({
       maxProcesses: options.poolMaxProcesses,
@@ -740,6 +872,25 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
       getMaxProcesses: options.getPoolMaxProcesses,
       getIdleTtlMs: options.getPoolIdleTtlMs,
     });
+  }
+
+  private rememberThreadWorkspaceBinding(
+    tid: string,
+    normalizedWorkspace: string,
+  ): void {
+    if (!tid) return;
+    if (this.threadWorkspaceBindings.has(tid)) {
+      // Refresh LRU insertion order so active threads are not evicted ahead of idle ones.
+      this.threadWorkspaceBindings.delete(tid);
+    } else if (
+      this.threadWorkspaceBindings.size >= MAX_TRACKED_THREAD_WORKSPACE_BINDINGS
+    ) {
+      const oldestKey = this.threadWorkspaceBindings.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.threadWorkspaceBindings.delete(oldestKey);
+      }
+    }
+    this.threadWorkspaceBindings.set(tid, normalizedWorkspace);
   }
 
   async probe(signal?: AbortSignal): Promise<ExternalWorkerProbe> {
@@ -752,6 +903,8 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
       supportsEffort: true,
       env: this.commandOverride?.env,
       nodeExecutable: this.commandOverride?.nodeExecutable,
+      dataDir: this.dataDir,
+      extraSecrets: this.extraSecrets?.(),
       signal,
     });
   }
@@ -805,10 +958,21 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
 
     const command = this.commandOverride?.command ?? 'codex';
     const baseArgs = this.commandOverride?.baseArgs ?? ['app-server'];
-    const poolKey =
-      validatedExtraArgs.length > 0
-        ? `codex:${validatedExtraArgs.join('\u0000')}`
-        : 'codex:default';
+    const childEnvOverlay = mergeAdapterEnv(
+      buildChildEnvHygienePatch(),
+      this.commandOverride?.env,
+    );
+    const effectiveWhitelistedEnv = buildWhitelistedChildEnv({
+      hostEnv: process.env,
+      overrides: childEnvOverlay,
+      passthroughEnvKeys: this.passthroughEnvKeys,
+    });
+    const envHash = hashEffectiveChildEnv(effectiveWhitelistedEnv);
+    const mcpHash = hashMcpMetadata(request.metadata);
+    const argsHash = sha256Short(
+      [command, ...baseArgs, ...validatedExtraArgs].join('\u0000'),
+    );
+    const poolKey = `codex:${request.target.authMode}:${effectiveAccess}:${sandbox}:env=${envHash}:mcp=${mcpHash}:args=${argsHash}`;
 
     const daemonEntry = await this.pool.acquire(
       poolKey,
@@ -821,10 +985,7 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
           command,
           args: [...baseArgs, ...validatedExtraArgs],
           cwd: daemonNeutralCwd,
-          env: mergeAdapterEnv(
-            buildChildEnvHygienePatch(),
-            this.commandOverride?.env,
-          ),
+          env: childEnvOverlay,
           passthroughEnvKeys: this.passthroughEnvKeys,
           ownership: 'pooled-daemon',
           cancelGraceMs: this.cancelGraceMs,
@@ -851,7 +1012,11 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
               initGuard.signal,
             ),
             handle.exit.then((exit) => {
-              const tail = sanitizePublicProbeReason(exit.stderrTail.trim());
+              const tail = sanitizeRedactedStderrTail(exit.stderrTail, {
+                workspaceDir: workspaceAbs,
+                dataDir: this.dataDir,
+                extraSecrets: this.extraSecrets?.(),
+              });
               throw new Error(
                 `codex app-server exited during initialize (code=${String(exit.code)})${tail ? `: ${tail}` : ''}.`,
               );
@@ -1104,7 +1269,11 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
                 : 'modified';
             const diffStr =
               typeof rec.diff === 'string'
-                ? redactWorkerText(rec.diff, { workspaceDir: workspaceAbs })
+                ? redactWorkerText(rec.diff, {
+                    workspaceDir: workspaceAbs,
+                    dataDir: this.dataDir,
+                    extraSecrets: this.extraSecrets?.(),
+                  })
                 : undefined;
             files.push({
               relativePath: rel,
@@ -1159,7 +1328,11 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
               ? (params.error as Record<string, unknown>)
               : params;
           const msgText = String(errObj.message ?? 'Codex error');
-          const rl = detectRateLimitInfo(msgText);
+          const rl = detectRateLimitInfo(msgText, {
+            workspaceDir: workspaceAbs,
+            dataDir: this.dataDir,
+            extraSecrets: this.extraSecrets?.(),
+          });
           if (rl.rateLimited) {
             safeEmitStream(hooks, {
               type: 'rate_limited',
@@ -1192,7 +1365,12 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
                 : typeof tObj.error === 'string'
                   ? tObj.error
                   : 'Codex turn failed';
-            const rl = detectRateLimitInfo(rawErr);
+            const redactOpts = {
+              workspaceDir: workspaceAbs,
+              dataDir: this.dataDir,
+              extraSecrets: this.extraSecrets?.(),
+            };
+            const rl = detectRateLimitInfo(rawErr, redactOpts);
             if (rl.rateLimited) {
               safeEmitStream(hooks, {
                 type: 'rate_limited',
@@ -1206,8 +1384,8 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
             resolveTurnSettled({
               status: 'failed',
               error:
-                sanitizePublicProbeReason(rawErr) ??
-                redactWorkerText(rawErr, { workspaceDir: workspaceAbs }),
+                sanitizeRedactedStderrTail(rawErr, redactOpts) ??
+                redactWorkerText(rawErr, redactOpts),
             });
           } else {
             resolveTurnSettled({ status: 'completed' });
@@ -1418,48 +1596,12 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
       void interruptTurnWithoutKillingDaemon('signal_aborted');
     }
 
+    const normalizedWorkspace = normalizeWorkspaceForCompare(workspaceAbs);
+
     const done = (async (): Promise<WorkerRunResult> => {
       client.registerTurn(observer);
       try {
-        // 1. Start or resume thread respecting sandbox & approvalPolicy.
-        if (threadId) {
-          try {
-            await client.request(
-              'thread/resume',
-              {
-                threadId,
-                cwd: workspaceAbs,
-                sandbox,
-                approvalPolicy,
-                ...(request.target.model?.modelId
-                  ? { model: request.target.model.modelId }
-                  : {}),
-              },
-              turnAbort.signal,
-            );
-          } catch {
-            // Fall back to fresh thread/start if resume is unsupported/unknown.
-            const started = await client.request<Record<string, unknown>>(
-              'thread/start',
-              {
-                cwd: workspaceAbs,
-                sandbox,
-                approvalPolicy,
-                ...(request.target.model?.modelId
-                  ? { model: request.target.model.modelId }
-                  : {}),
-              },
-              turnAbort.signal,
-            );
-            const tObj = started.thread as { id?: unknown } | undefined;
-            threadId =
-              (typeof tObj?.id === 'string' ? tObj.id : undefined) ??
-              (typeof started.threadId === 'string'
-                ? started.threadId
-                : undefined) ??
-              `thr-${randomUUID().slice(0, 8)}`;
-          }
-        } else {
+        const startNewThread = async (): Promise<string> => {
           const started = await client.request<Record<string, unknown>>(
             'thread/start',
             {
@@ -1473,12 +1615,79 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
             turnAbort.signal,
           );
           const tObj = started.thread as { id?: unknown } | undefined;
-          threadId =
+          const nextId =
             (typeof tObj?.id === 'string' ? tObj.id : undefined) ??
             (typeof started.threadId === 'string'
               ? started.threadId
               : undefined) ??
             `thr-${randomUUID().slice(0, 8)}`;
+          this.rememberThreadWorkspaceBinding(nextId, normalizedWorkspace);
+          return nextId;
+        };
+
+        // 1. Start or resume thread respecting sandbox, approvalPolicy & thread<->workspace binding.
+        if (threadId) {
+          const boundWorkspace = this.threadWorkspaceBindings.get(threadId);
+          if (boundWorkspace && boundWorkspace !== normalizedWorkspace) {
+            throw new HttpError(
+              409,
+              'THREAD_WORKSPACE_MISMATCH',
+              `Refusing to resume Codex thread "${threadId}" across a different worktree/workspace.`,
+            );
+          }
+          try {
+            const resumed = await client.request<Record<string, unknown>>(
+              'thread/resume',
+              {
+                threadId,
+                cwd: workspaceAbs,
+                sandbox,
+                approvalPolicy,
+                ...(request.target.model?.modelId
+                  ? { model: request.target.model.modelId }
+                  : {}),
+              },
+              turnAbort.signal,
+            );
+            const resumedThread =
+              resumed &&
+              typeof resumed === 'object' &&
+              resumed.thread &&
+              typeof resumed.thread === 'object'
+                ? (resumed.thread as { cwd?: unknown })
+                : undefined;
+            const reportedCwd =
+              typeof resumedThread?.cwd === 'string' &&
+              resumedThread.cwd.trim().length > 0
+                ? resumedThread.cwd.trim()
+                : typeof resumed?.cwd === 'string' &&
+                    resumed.cwd.trim().length > 0
+                  ? resumed.cwd.trim()
+                  : undefined;
+            if (
+              (!reportedCwd && !boundWorkspace) ||
+              (reportedCwd &&
+                normalizeWorkspaceForCompare(reportedCwd) !==
+                  normalizedWorkspace)
+            ) {
+              throw new HttpError(
+                409,
+                'THREAD_WORKSPACE_MISMATCH',
+                `Refusing to resume Codex thread "${threadId}": thread workspace could not be verified against requested workspace.`,
+              );
+            }
+            this.rememberThreadWorkspaceBinding(threadId, normalizedWorkspace);
+          } catch (resumeError) {
+            // Only fall back to creating a new thread when the server explicitly confirms
+            // "thread not found"; timeouts, transport errors, workspace mismatches, and other
+            // failures MUST fail directly without silent fallback (WP-A2).
+            if (!isCodexThreadNotFoundError(resumeError)) {
+              throw resumeError;
+            }
+            threadId = await startNewThread();
+          }
+        } else {
+          threadId = await startNewThread();
         }
 
         safeEmitStream(hooks, {
@@ -1489,14 +1698,19 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
             : {}),
         });
 
-        // 2. Start turn.
+        // 2. Start turn with Codex app-server v2 `TurnStartParams` (`sandboxPolicy` object).
         turnStartSent = true;
+        const sandboxPolicy = buildCodexTurnSandboxPolicy(
+          sandbox,
+          workspaceAbs,
+        );
         const turnStartRes = await client.request<Record<string, unknown>>(
           'turn/start',
           {
             threadId,
+            cwd: workspaceAbs,
             input: [{ type: 'text', text: request.prompt }],
-            sandbox,
+            sandboxPolicy,
             approvalPolicy,
             ...(request.target.model?.modelId
               ? { model: request.target.model.modelId }
@@ -1582,7 +1796,13 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
           };
         }
         const rawMsg = error instanceof Error ? error.message : String(error);
-        const rl = detectRateLimitInfo(rawMsg);
+        const errorCode = error instanceof HttpError ? error.code : undefined;
+        const redactOpts = {
+          workspaceDir: workspaceAbs,
+          dataDir: this.dataDir,
+          extraSecrets: this.extraSecrets?.(),
+        };
+        const rl = detectRateLimitInfo(rawMsg, redactOpts);
         if (rl.rateLimited) {
           safeEmitStream(hooks, {
             type: 'rate_limited',
@@ -1593,9 +1813,13 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
             ...(rl.message ? { message: rl.message } : {}),
           });
         }
+        const safeDetail =
+          sanitizeRedactedStderrTail(rawMsg, redactOpts) ??
+          redactWorkerText(rawMsg, redactOpts);
         const safeErr =
-          sanitizePublicProbeReason(rawMsg) ??
-          redactWorkerText(rawMsg, { workspaceDir: workspaceAbs });
+          errorCode && !safeDetail.includes(errorCode)
+            ? `${errorCode}: ${safeDetail}`
+            : safeDetail;
         safeEmitStream(hooks, {
           type: 'turn.finished',
           status: 'failed',
@@ -1605,6 +1829,7 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
           runId: request.runId,
           status: 'failed',
           error: safeErr,
+          ...(errorCode ? { errorCode } : {}),
           ...(accumulatedText.trim() ? { text: accumulatedText.trim() } : {}),
           ...(threadId ? { sessionId: threadId } : {}),
           ...(effectiveModel ? { effectiveModel } : {}),

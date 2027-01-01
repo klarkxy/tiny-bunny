@@ -97,6 +97,11 @@ export interface WorkerServiceDeps {
     ExternalAgentWorkerDriverDeps,
     'getAdapter' | 'scheduler' | 'resolveProfile'
   >;
+  /**
+   * Optional provider/auth secret supplier wired by CoreState so `ExternalAgentWorkerDriver`
+   * and external adapters redact configured API keys and tokens across streams, approvals, and errors.
+   */
+  readonly getExtraSecrets?: () => readonly string[];
 }
 
 /**
@@ -181,6 +186,8 @@ export class WorkerService {
         ? { bindSessionPermissionHandler: deps.bindSessionPermissionHandler }
         : {}),
     });
+    const resolvedExtraSecrets =
+      deps.externalDriverOptions?.extraSecrets ?? deps.getExtraSecrets;
     this.externalDriver = new ExternalAgentWorkerDriver({
       getAdapter: (backendId) => this.externalAdapters.get(backendId),
       scheduler: this.scheduler,
@@ -188,16 +195,22 @@ export class WorkerService {
       isManagedWorktree: (dirPath) =>
         this.workspaceManager.isManagedWorktree(dirPath),
       manageConcurrency: false,
+      dataDir: deps.dataDir,
       ...deps.externalDriverOptions,
+      ...(resolvedExtraSecrets ? { extraSecrets: resolvedExtraSecrets } : {}),
     });
     if (deps.registerDefaultExternalAdapters !== false) {
+      const adapterExtraSecrets =
+        deps.externalAdapterOptions?.extraSecrets ?? deps.getExtraSecrets;
       registerDefaultExternalAdapters(this, {
         processManager: this.processManager,
         getPoolMaxProcesses: () =>
           this.scheduler.getConfig().externalPoolMaxProcesses,
         getPoolIdleTtlMs: () =>
           this.scheduler.getConfig().externalPoolIdleTtlMs,
+        dataDir: deps.dataDir,
         ...deps.externalAdapterOptions,
+        ...(adapterExtraSecrets ? { extraSecrets: adapterExtraSecrets } : {}),
       });
     }
     this.syncProfileOverridesToScheduler();

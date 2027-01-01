@@ -1,19 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { HttpError } from '../../server/validation.js';
-import {
-  type AdapterStreamEvent,
-  type AdapterUsageReport,
-  type ExternalAgentAdapter,
-  type ExternalTurnRequest,
-  type ExternalWorkerProbe,
-  type ProcessOwnership,
-  sanitizePublicProbeReason,
-  type WaitingSlotPolicy,
-  type WorkerDriverHooks,
-  type WorkerEffectiveModel,
-  type WorkerRunHandle,
-  type WorkerRunResult,
+import type {
+  AdapterStreamEvent,
+  AdapterUsageReport,
+  ExternalAgentAdapter,
+  ExternalTurnRequest,
+  ExternalWorkerProbe,
+  ProcessOwnership,
+  WaitingSlotPolicy,
+  WorkerDriverHooks,
+  WorkerEffectiveModel,
+  WorkerRunHandle,
+  WorkerRunResult,
 } from '../contracts.js';
 import {
   BoundedByteRingBuffer,
@@ -26,6 +25,7 @@ import {
   BoundedLineSplitter,
   buildChildEnvHygienePatch,
   buildTimeoutAbortSignal,
+  DEFAULT_ACP_INIT_TIMEOUT_MS,
   DEFAULT_DIAGNOSTIC_RING_BYTES,
   DEFAULT_PERMISSION_TIMEOUT_MS,
   detectRateLimitInfo,
@@ -37,6 +37,7 @@ import {
   redactWorkerText,
   resolveEffectiveAccess,
   resolveEffectiveProcessEnv,
+  sanitizeRedactedStderrTail,
 } from './common.js';
 
 export const DEFAULT_CLAUDE_MAX_TURNS = 25;
@@ -64,7 +65,10 @@ export interface ClaudeBareAdapterOptions {
   readonly defaultMaxTurns?: number;
   readonly defaultMaxBudgetUsd?: number;
   readonly cancelGraceMs?: number;
+  readonly initializeTimeoutMs?: number;
   readonly permissionTimeoutMs?: number;
+  readonly dataDir?: string;
+  readonly extraSecrets?: () => readonly string[];
   readonly onFilteredStdoutLine?: (line: string) => void;
 }
 
@@ -159,7 +163,10 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
   private readonly defaultMaxTurns: number;
   private readonly defaultMaxBudgetUsd?: number;
   private readonly cancelGraceMs: number;
+  private readonly initializeTimeoutMs: number;
   private readonly permissionTimeoutMs: number;
+  private readonly dataDir?: string;
+  private readonly extraSecrets?: () => readonly string[];
   private readonly onFilteredStdoutLine?: (line: string) => void;
   private readonly activeHandles = new Map<string, WorkerRunHandle>();
   private disposed = false;
@@ -176,8 +183,12 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
     );
     this.defaultMaxBudgetUsd = options.defaultMaxBudgetUsd;
     this.cancelGraceMs = options.cancelGraceMs ?? 3_000;
+    this.initializeTimeoutMs =
+      options.initializeTimeoutMs ?? DEFAULT_ACP_INIT_TIMEOUT_MS;
     this.permissionTimeoutMs =
       options.permissionTimeoutMs ?? DEFAULT_PERMISSION_TIMEOUT_MS;
+    this.dataDir = options.dataDir;
+    this.extraSecrets = options.extraSecrets;
     this.onFilteredStdoutLine = options.onFilteredStdoutLine;
   }
 
@@ -191,6 +202,8 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
       supportsEffort: true,
       env: this.commandOverride?.env,
       nodeExecutable: this.commandOverride?.nodeExecutable,
+      dataDir: this.dataDir,
+      extraSecrets: this.extraSecrets?.(),
       signal,
     });
   }
@@ -257,6 +270,8 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
       'stream-json',
       '--output-format',
       'stream-json',
+      '--permission-prompt-tool',
+      'stdio',
       '--verbose',
     ];
 
@@ -466,7 +481,12 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
     };
 
     const emitRateLimit = (text: string, retryAfterMs?: number): void => {
-      const detected = detectRateLimitInfo(text);
+      const redactOpts = {
+        workspaceDir: workspaceAbs,
+        dataDir: this.dataDir,
+        extraSecrets: this.extraSecrets?.(),
+      };
+      const detected = detectRateLimitInfo(text, redactOpts);
       const providerId = request.target.model?.providerId ?? 'anthropic';
       safeEmitStream(hooks, {
         type: 'rate_limited',
@@ -476,9 +496,32 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
             ? { retryAfterMs: detected.retryAfterMs }
             : {}),
         bucketHint: `provider:${providerId}:${request.target.authMode}`,
-        message: detected.message ?? redactWorkerText(text.slice(0, 240)),
+        message:
+          detected.message ??
+          redactWorkerText(text, redactOpts)
+            .replace(/[\r\n\0]+/gu, ' ')
+            .slice(0, 240),
       });
     };
+
+    const initRequestId = `claude-init-${randomUUID().slice(0, 8)}`;
+    let resolveInitHandshake:
+      | ((
+          outcome:
+            | { readonly ok: true }
+            | { readonly ok: false; readonly error: string },
+        ) => void)
+      | undefined;
+    let initHandshakeSettled = false;
+    const initHandshakePromise = new Promise<
+      { readonly ok: true } | { readonly ok: false; readonly error: string }
+    >((resolve) => {
+      resolveInitHandshake = (outcome) => {
+        if (initHandshakeSettled) return;
+        initHandshakeSettled = true;
+        resolve(outcome);
+      };
+    });
 
     const handleNdjsonLine = (rawLine: string): void => {
       const trimmed = rawLine.trim();
@@ -657,6 +700,27 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
         return;
       }
 
+      if (msgType === 'control_response') {
+        const respObj =
+          msg.response && typeof msg.response === 'object'
+            ? (msg.response as Record<string, unknown>)
+            : {};
+        const respReqId = String(respObj.request_id ?? msg.request_id ?? '');
+        if (respReqId === initRequestId) {
+          const subtype = String(respObj.subtype ?? '');
+          if (subtype === 'success') {
+            resolveInitHandshake?.({ ok: true });
+          } else {
+            const errMsg =
+              typeof respObj.error === 'string' && respObj.error.trim()
+                ? respObj.error.trim()
+                : `Claude control initialize failed (subtype=${subtype || 'unknown'}).`;
+            resolveInitHandshake?.({ ok: false, error: errMsg });
+          }
+        }
+        return;
+      }
+
       if (msgType === 'rate_limit_event') {
         const retryMs =
           typeof msg.retry_after_ms === 'number' &&
@@ -684,9 +748,14 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
         if (detectRateLimitInfo(errText).rateLimited) {
           emitRateLimit(errText);
         }
+        const redactOpts = {
+          workspaceDir: workspaceAbs,
+          dataDir: this.dataDir,
+          extraSecrets: this.extraSecrets?.(),
+        };
         resultError =
-          sanitizePublicProbeReason(errText) ??
-          redactWorkerText(errText, { workspaceDir: workspaceAbs });
+          sanitizeRedactedStderrTail(errText, redactOpts) ??
+          redactWorkerText(errText, redactOpts);
         return;
       }
 
@@ -709,9 +778,14 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
           if (detectRateLimitInfo(rawErr).rateLimited) {
             emitRateLimit(rawErr);
           }
+          const redactOpts = {
+            workspaceDir: workspaceAbs,
+            dataDir: this.dataDir,
+            extraSecrets: this.extraSecrets?.(),
+          };
           resultError =
-            sanitizePublicProbeReason(rawErr) ??
-            redactWorkerText(rawErr, { workspaceDir: workspaceAbs });
+            sanitizeRedactedStderrTail(rawErr, redactOpts) ??
+            redactWorkerText(rawErr, redactOpts);
         } else if (typeof msg.result === 'string') {
           finalResultText = msg.result;
         }
@@ -766,18 +840,91 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
     if (request.signal?.aborted) {
       void cancelTurn('signal_aborted');
     } else {
-      // Send initial stream-json user prompt over stdin only when not already aborted during spawn.
+      // Send bidirectional stream-json `initialize` control handshake first (required for
+      // `--permission-prompt-tool stdio` reverse permission approval routing).
       writeStdinJson({
-        type: 'user',
-        message: {
-          role: 'user',
-          content: request.prompt,
+        type: 'control_request',
+        request_id: initRequestId,
+        request: {
+          subtype: 'initialize',
         },
       });
     }
 
     const done = (async (): Promise<WorkerRunResult> => {
       try {
+        if (!cancelRequested && !turnAbort.signal.aborted) {
+          const initGuard = buildTimeoutAbortSignal(
+            turnAbort.signal,
+            this.initializeTimeoutMs,
+          );
+          try {
+            const initOutcome = await Promise.race([
+              initHandshakePromise,
+              managedHandle.exit.then((exit) => {
+                const tail = sanitizeRedactedStderrTail(exit.stderrTail, {
+                  workspaceDir: workspaceAbs,
+                  dataDir: this.dataDir,
+                  extraSecrets: this.extraSecrets?.(),
+                });
+                return {
+                  ok: false as const,
+                  error: `Claude bare runner exited during control initialize (code=${String(exit.code)})${tail ? `: ${tail}` : ''}.`,
+                };
+              }),
+              new Promise<{ readonly ok: false; readonly error: string }>(
+                (resolve) => {
+                  if (initGuard.signal.aborted) {
+                    resolve({
+                      ok: false,
+                      error: initGuard.didTimeout()
+                        ? `Claude control initialize timed out after ${this.initializeTimeoutMs}ms.`
+                        : 'Claude control initialize was aborted.',
+                    });
+                    return;
+                  }
+                  initGuard.signal.addEventListener(
+                    'abort',
+                    () =>
+                      resolve({
+                        ok: false,
+                        error: initGuard.didTimeout()
+                          ? `Claude control initialize timed out after ${this.initializeTimeoutMs}ms.`
+                          : 'Claude control initialize was aborted.',
+                      }),
+                    { once: true },
+                  );
+                },
+              ),
+            ]);
+
+            if (!initOutcome.ok) {
+              if (!cancelRequested && !turnAbort.signal.aborted) {
+                resultError =
+                  sanitizeRedactedStderrTail(initOutcome.error, {
+                    workspaceDir: workspaceAbs,
+                    dataDir: this.dataDir,
+                    extraSecrets: this.extraSecrets?.(),
+                  }) ?? initOutcome.error;
+                await managedHandle
+                  .cancel('claude_initialize_failed')
+                  .catch(() => undefined);
+              }
+            } else if (!cancelRequested && !turnAbort.signal.aborted) {
+              // Handshake confirmed: dispatch initial user prompt over stdin.
+              writeStdinJson({
+                type: 'user',
+                message: {
+                  role: 'user',
+                  content: request.prompt,
+                },
+              });
+            }
+          } finally {
+            initGuard.cleanup();
+          }
+        }
+
         const exit = await managedHandle.exit;
         splitter.flush();
 
@@ -810,7 +957,7 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
           };
         }
 
-        if (cancelRequested || exit.killedByCancel) {
+        if (cancelRequested) {
           safeEmitStream(hooks, {
             type: 'turn.finished',
             status: 'aborted',
@@ -844,14 +991,33 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
           };
         }
 
+        if (exit.killedByCancel) {
+          safeEmitStream(hooks, {
+            type: 'turn.finished',
+            status: 'aborted',
+            ...(text ? { text } : {}),
+          });
+          return {
+            runId: request.runId,
+            status: 'aborted',
+            ...(text ? { text } : {}),
+            ...(sessionId ? { sessionId } : {}),
+            ...(effectiveModel ? { effectiveModel } : {}),
+            ...(latestUsage ? { usage: latestUsage } : {}),
+          };
+        }
+
         if (exit.code !== 0) {
           const stderrText = exit.stderrTail.trim();
           if (detectRateLimitInfo(stderrText).rateLimited) {
             emitRateLimit(stderrText);
           }
           const err =
-            sanitizePublicProbeReason(stderrText) ??
-            `Claude bare runner exited with code ${String(exit.code)}.`;
+            sanitizeRedactedStderrTail(stderrText, {
+              workspaceDir: workspaceAbs,
+              dataDir: this.dataDir,
+              extraSecrets: this.extraSecrets?.(),
+            }) ?? `Claude bare runner exited with code ${String(exit.code)}.`;
           safeEmitStream(hooks, {
             type: 'turn.finished',
             status: 'failed',

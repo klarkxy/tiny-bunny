@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   AuthMode,
@@ -11,8 +12,12 @@ import { HttpError } from '../../server/validation.js';
 import {
   classifyPublicProbeErrorReason,
   type ExternalWorkerProbe,
+  isMutatingToolRequest,
   sanitizePublicProbeReason,
 } from '../contracts.js';
+
+export { isMutatingToolRequest };
+
 import {
   BoundedByteRingBuffer,
   type ManagedProcessHandle,
@@ -138,13 +143,6 @@ export function getDefaultPassthroughEnvKeysForBackend(
   }
   return [];
 }
-
-export const MUTATING_TOOL_NAME_RE =
-  /^(?:write|edit|multiedit|todowrite|notebookedit|patch|applypatch|bash|shell|exec|runcommand|terminal|command|delete|remove|rm|rename|move|mkdir|createfile|writefile|editfile|deletefile|websitedeploy|computer|git(?:commit|push|reset|checkout|clean))/iu;
-
-const MUTATING_TOOL_SUFFIX_RE = /(?:write|edit|delete|patch)$/iu;
-
-const MUTATING_TOOL_KINDS = new Set(['edit', 'delete', 'move', 'execute']);
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -448,6 +446,8 @@ export interface ProbeExternalCommandOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly nodeExecutable?: string;
   readonly cwd?: string;
+  readonly dataDir?: string;
+  readonly extraSecrets?: readonly string[];
   readonly signal?: AbortSignal;
 }
 
@@ -609,6 +609,13 @@ export async function probeExternalCommand(
     const combined = `${stdoutRing.toString()}\n${exit.stderrTail}`;
     version = extractVersionFromOutput(combined);
     if (exit.code !== 0 && !version) {
+      const redactedTail = sanitizeRedactedStderrTail(exit.stderrTail, {
+        workspaceDir: options.cwd,
+        dataDir: options.dataDir,
+        extraSecrets: options.extraSecrets,
+        privateExecutable: resolvedExecutable,
+      });
+      const rawReason = `Version probe exited with status ${String(exit.code ?? 'null')}${redactedTail ? `: ${redactedTail}` : ''}.`;
       return {
         backendId: options.backendId,
         available: true,
@@ -617,10 +624,12 @@ export async function probeExternalCommand(
         supportsDynamicModel: options.supportsDynamicModel,
         supportsEffort: options.supportsEffort,
         reason:
-          sanitizePublicProbeReason(
-            `Version probe exited with status ${String(exit.code ?? 'null')}.`,
-            resolvedExecutable,
-          ) ?? 'External adapter probe failed.',
+          sanitizeRedactedStderrTail(rawReason, {
+            workspaceDir: options.cwd,
+            dataDir: options.dataDir,
+            extraSecrets: options.extraSecrets,
+            privateExecutable: resolvedExecutable,
+          }) ?? 'External adapter probe failed.',
         checkedAt,
         resolvedExecutable,
       };
@@ -663,40 +672,10 @@ export async function probeExternalCommand(
   };
 }
 
-function normalizeToolIdentifier(raw: string): string {
-  return raw.trim().toLowerCase().replace(/[_-]+/gu, '');
-}
-
-export function isMutatingToolRequest(
-  toolName: string,
-  toolKind?: string | null,
-  action?: string,
-): boolean {
-  if (toolKind && MUTATING_TOOL_KINDS.has(toolKind.toLowerCase())) {
-    return true;
-  }
-  const normTool = normalizeToolIdentifier(toolName);
-  if (
-    normTool &&
-    (MUTATING_TOOL_NAME_RE.test(normTool) ||
-      MUTATING_TOOL_SUFFIX_RE.test(normTool))
-  ) {
-    return true;
-  }
-  if (action) {
-    const normAction = normalizeToolIdentifier(action);
-    if (
-      normAction &&
-      (MUTATING_TOOL_NAME_RE.test(normAction) ||
-        MUTATING_TOOL_SUFFIX_RE.test(normAction))
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function detectRateLimitInfo(text: string): {
+export function detectRateLimitInfo(
+  text: string,
+  redactOptions?: RedactWorkerTextOptions,
+): {
   readonly rateLimited: boolean;
   readonly retryAfterMs?: number;
   readonly message?: string;
@@ -736,10 +715,15 @@ export function detectRateLimitInfo(text: string): {
     }
   }
 
+  // Redact BEFORE truncating so secrets straddling the 240-char boundary never leak partially.
+  const redactedMessage = redactWorkerText(trimmed, redactOptions)
+    .replace(/[\r\n\0]+/gu, ' ')
+    .slice(0, 240);
+
   return {
     rateLimited: true,
     ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-    message: redactSensitiveText(trimmed.slice(0, 240)),
+    message: redactedMessage,
   };
 }
 
@@ -1311,36 +1295,96 @@ const EXTRA_DIFF_SECRET_PATTERNS: readonly [RegExp, string][] = [
   ],
 ];
 
+export interface RedactWorkerTextOptions {
+  readonly workspaceDir?: string;
+  readonly dataDir?: string;
+  readonly homeDir?: string;
+  readonly extraSecrets?: readonly string[];
+}
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+function collectPathVariants(rawPath: string | undefined): readonly string[] {
+  const trimmed = rawPath?.trim();
+  if (!trimmed || trimmed.length < 4) return [];
+  const resolved = path.resolve(trimmed);
+  const candidates = new Set<string>();
+  for (const base of [resolved, trimmed]) {
+    const noTrailing = base.replace(/[\\/]+$/u, '');
+    if (noTrailing.length < 4) continue;
+    candidates.add(noTrailing);
+    candidates.add(noTrailing.replaceAll('\\', '/'));
+    candidates.add(noTrailing.replaceAll('\\', '\\\\'));
+  }
+  return [...candidates];
+}
+
 /**
- * Redacts credentials, tokens, private keys, and host workspace root paths from diff/output payloads.
+ * Redacts credentials, tokens, private keys, and host paths (`workspaceDir`, `dataDir`, `os.homedir()`)
+ * from worker stream, approval, error, and diff payloads.
  */
 export function redactWorkerText(
   text: string,
-  options?: {
-    readonly workspaceDir?: string;
-    readonly extraSecrets?: readonly string[];
-  },
+  options?: RedactWorkerTextOptions,
 ): string {
   let clean = text;
-  const ws = options?.workspaceDir?.trim();
-  if (ws && ws.length >= 4) {
-    const resolvedWs = path.resolve(ws);
-    const variants = new Set<string>([
-      resolvedWs,
-      resolvedWs.replaceAll('\\', '/'),
-      resolvedWs.replaceAll('\\', '\\\\'),
-      ws,
-    ]);
-    for (const variant of variants) {
-      if (variant.length >= 4 && clean.includes(variant)) {
-        clean = clean.split(variant).join('<workspace>');
-      }
+  const homeDir =
+    options?.homeDir !== undefined ? options.homeDir : os.homedir();
+  const pathReplacements: Array<{
+    readonly variant: string;
+    readonly token: string;
+  }> = [];
+  for (const variant of collectPathVariants(options?.workspaceDir)) {
+    pathReplacements.push({ variant, token: '<workspace>' });
+  }
+  for (const variant of collectPathVariants(options?.dataDir)) {
+    pathReplacements.push({ variant, token: '<data-dir>' });
+  }
+  for (const variant of collectPathVariants(homeDir)) {
+    pathReplacements.push({ variant, token: '<home>' });
+  }
+  // Sort longest-first so `<workspace>` / `<data-dir>` inside `<home>` match before `<home>`.
+  pathReplacements.sort((a, b) => b.variant.length - a.variant.length);
+
+  const isWin = process.platform === 'win32';
+  for (const { variant, token } of pathReplacements) {
+    const escaped = escapeRegExpLiteral(variant);
+    // Require path-segment boundaries (disallow trailing Unicode letters/numbers/`_`/`-`)
+    // so `/home/dev` does NOT corrupt `/home/development/app.ts`, `/home/dev-2`, or `/home/dev数据/notes.txt`,
+    // while still redacting shell operators like `cd /home/dev&& ...`, `ls /home/dev|wc -l`, and `rm -rf /home/dev*`.
+    const pattern = new RegExp(
+      `(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_-])`,
+      isWin ? 'giu' : 'gu',
+    );
+    if (
+      isWin
+        ? clean.toLowerCase().includes(variant.toLowerCase())
+        : clean.includes(variant)
+    ) {
+      clean = clean.replace(pattern, token);
     }
   }
   for (const [pattern, replacement] of EXTRA_DIFF_SECRET_PATTERNS) {
     clean = clean.replace(pattern, replacement);
   }
   return redactSensitiveText(clean, options?.extraSecrets ?? []);
+}
+
+/**
+ * Redacts secrets and host paths from probe/init stderr tails BEFORE `sanitizePublicProbeReason`
+ * truncates to 240 chars so credentials straddling the truncation boundary never leak partially.
+ */
+export function sanitizeRedactedStderrTail(
+  rawStderr: string | undefined,
+  options?: RedactWorkerTextOptions & { readonly privateExecutable?: string },
+): string | undefined {
+  if (typeof rawStderr !== 'string') return undefined;
+  const trimmed = rawStderr.trim();
+  if (!trimmed) return undefined;
+  const redacted = redactWorkerText(trimmed, options);
+  return sanitizePublicProbeReason(redacted, options?.privateExecutable);
 }
 
 /**

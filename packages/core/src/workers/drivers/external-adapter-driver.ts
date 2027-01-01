@@ -1,10 +1,14 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   closeSync,
+  type Dirent,
   existsSync,
   lstatSync,
   openSync,
+  readdirSync,
   readFileSync,
+  readlinkSync,
   readSync,
   realpathSync,
 } from 'node:fs';
@@ -30,6 +34,7 @@ import {
 } from '../adapters/common.js';
 import {
   computeRequiredConcurrencyBuckets,
+  normalizeWorkspaceLockKey,
   parseBucketDimension,
   type WorkerConcurrencyScheduler,
 } from '../concurrency-scheduler.js';
@@ -116,6 +121,7 @@ export interface ExternalAgentWorkerDriverDeps {
   readonly maxDiffBytesPerFile?: number;
   readonly maxTotalDiffBytes?: number;
   readonly maxSourceFileBytesForDiff?: number;
+  readonly dataDir?: string;
   readonly extraSecrets?: () => readonly string[];
 }
 
@@ -127,6 +133,7 @@ export interface SynthesizedDiffFile {
 
 export interface FallbackGitDiffOptions {
   readonly workspaceDir: string;
+  readonly dataDir?: string;
   readonly maxFiles?: number;
   readonly maxBytesPerFile?: number;
   readonly maxTotalBytes?: number;
@@ -197,6 +204,7 @@ interface PorcelainEntry {
   readonly rawPath: string;
   readonly kind: 'added' | 'modified' | 'deleted' | 'renamed';
   readonly untracked: boolean;
+  readonly ignored?: boolean;
 }
 
 function parsePorcelainZ(output: string): PorcelainEntry[] {
@@ -210,6 +218,15 @@ function parsePorcelainZ(output: string): PorcelainEntry[] {
     const filePath = token.slice(3);
     if (!filePath) continue;
 
+    if (x === '!' && y === '!') {
+      entries.push({
+        rawPath: filePath,
+        kind: 'added',
+        untracked: true,
+        ignored: true,
+      });
+      continue;
+    }
     if (x === '?' && y === '?') {
       entries.push({ rawPath: filePath, kind: 'added', untracked: true });
       continue;
@@ -399,6 +416,7 @@ export function synthesizeFallbackWorktreeDiff(
       const preBounded = truncateUtf8Bytes(rawDiff, budget * 2).text;
       const redacted = redactWorkerText(preBounded, {
         workspaceDir: workspaceAbs,
+        dataDir: options.dataDir,
         extraSecrets,
       });
       const capped = truncateUtf8Bytes(redacted, budget);
@@ -416,6 +434,245 @@ export function synthesizeFallbackWorktreeDiff(
   }
 
   return files;
+}
+
+const MAX_READONLY_SNAPSHOT_HASH_BYTES = 512 * 1024;
+const MAX_READONLY_HASH_ENTRIES = 500;
+const MAX_READONLY_NONGIT_WALK_ENTRIES = 5_000;
+const MAX_READONLY_IGNORED_WALK_ENTRIES = 1_000;
+
+interface ReadOnlyWorkspaceSnapshot {
+  readonly isGit: boolean;
+  /** Always-complete map of Git `HEAD` + tracked/untracked/deleted/staged status fingerprints. */
+  readonly gitStatusFingerprints: ReadonlyMap<string, string>;
+  /** Bounded directory walk fingerprints (git-ignored entries or non-Git directory trees). */
+  readonly walkFingerprints: ReadonlyMap<string, string>;
+  readonly walkComplete: boolean;
+}
+
+function fingerprintFileForReadOnlyCheck(
+  absPath: string,
+  allowContentHash = true,
+): string {
+  try {
+    const st = lstatSync(absPath);
+    if (st.isSymbolicLink()) {
+      let target = '';
+      try {
+        target = readlinkSync(absPath);
+      } catch {
+        // ignore
+      }
+      return `symlink:${target}`;
+    }
+    if (st.isDirectory()) {
+      return `dir:${Math.trunc(st.mtimeMs)}`;
+    }
+    if (st.isFile()) {
+      if (allowContentHash && st.size <= MAX_READONLY_SNAPSHOT_HASH_BYTES) {
+        const hash = createHash('sha256')
+          .update(readFileSync(absPath))
+          .digest('hex')
+          .slice(0, 24);
+        return `file:${st.size}:${hash}`;
+      }
+      return `file:${st.size}:${Math.trunc(st.mtimeMs)}`;
+    }
+    return `other:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+function walkDirectoryFingerprints(
+  rootAbs: string,
+  relPrefix: string,
+  fingerprints: Map<string, string>,
+  maxEntries: number,
+  counter: { count: number; exceeded: boolean },
+): void {
+  if (counter.exceeded) return;
+  let items: Dirent[];
+  try {
+    items = readdirSync(rootAbs, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  items.sort((a, b) => a.name.localeCompare(b.name, 'en'));
+  for (const dirent of items) {
+    if (dirent.name === '.git' || dirent.name === 'node_modules') continue;
+    counter.count += 1;
+    if (counter.count > maxEntries) {
+      counter.exceeded = true;
+      return;
+    }
+    const rel = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+    const abs = path.join(rootAbs, dirent.name);
+    if (dirent.isDirectory()) {
+      fingerprints.set(rel, fingerprintFileForReadOnlyCheck(abs, false));
+      walkDirectoryFingerprints(abs, rel, fingerprints, maxEntries, counter);
+    } else {
+      fingerprints.set(
+        rel,
+        fingerprintFileForReadOnlyCheck(
+          abs,
+          counter.count <= MAX_READONLY_HASH_ENTRIES,
+        ),
+      );
+    }
+  }
+}
+
+function captureReadOnlyWorkspaceSnapshot(
+  workspaceAbs: string,
+): ReadOnlyWorkspaceSnapshot {
+  const wsInfo = inspectGitWorkspace(workspaceAbs);
+  const gitStatusFingerprints = new Map<string, string>();
+  const walkFingerprints = new Map<string, string>();
+
+  if (wsInfo.isGit) {
+    const headRes = runGitSafe(workspaceAbs, ['rev-parse', '--verify', 'HEAD']);
+    gitStatusFingerprints.set(
+      '\0HEAD',
+      headRes.ok ? headRes.stdout.trim() : 'no-head',
+    );
+
+    // Include `--ignored=traditional` so writes to `.gitignore`d files/dirs (e.g. `.env`, `dist/`)
+    // are caught while collapsing huge ignored directories like `node_modules/` into a single entry.
+    const statusRes = runGitSafe(workspaceAbs, [
+      'status',
+      '--porcelain=v1',
+      '-z',
+      '-uall',
+      '--ignored=traditional',
+    ]);
+    const ignoredWalkCounter = { count: 0, exceeded: false };
+    if (statusRes.ok && statusRes.stdout) {
+      const entries = parsePorcelainZ(statusRes.stdout);
+      for (const entry of entries) {
+        const cleanedRaw = entry.rawPath.replace(/\/+$/u, '');
+        const rel =
+          normalizeSafeRelativePath(cleanedRaw, workspaceAbs) ?? cleanedRaw;
+        const absFile = path.resolve(workspaceAbs, rel);
+        if (entry.ignored) {
+          const baseName = path.posix.basename(rel);
+          if (baseName === '.git') {
+            continue;
+          }
+          const fp = fingerprintFileForReadOnlyCheck(absFile, true);
+          walkFingerprints.set(rel, `ignored:${fp}`);
+          // Collapse `node_modules/` to its top-level directory fingerprint instead of recursing.
+          if (baseName !== 'node_modules' && fp.startsWith('dir:')) {
+            walkDirectoryFingerprints(
+              absFile,
+              rel,
+              walkFingerprints,
+              MAX_READONLY_IGNORED_WALK_ENTRIES,
+              ignoredWalkCounter,
+            );
+          }
+          continue;
+        }
+        const contentFp =
+          entry.kind === 'deleted'
+            ? 'deleted'
+            : fingerprintFileForReadOnlyCheck(absFile, true);
+        gitStatusFingerprints.set(
+          rel,
+          `${entry.kind}:${entry.untracked ? 'u' : 't'}:${contentFp}`,
+        );
+      }
+    }
+    return {
+      isGit: true,
+      gitStatusFingerprints,
+      walkFingerprints,
+      walkComplete: !ignoredWalkCounter.exceeded,
+    };
+  }
+
+  // Bounded deterministic snapshot for non-Git directories; retain partial fingerprints on overflow
+  // instead of discarding them so mutations in walked files are still caught.
+  const counter = { count: 0, exceeded: false };
+  walkDirectoryFingerprints(
+    workspaceAbs,
+    '',
+    walkFingerprints,
+    MAX_READONLY_NONGIT_WALK_ENTRIES,
+    counter,
+  );
+  return {
+    isGit: false,
+    gitStatusFingerprints,
+    walkFingerprints,
+    walkComplete: !counter.exceeded,
+  };
+}
+
+function diffReadOnlyWorkspaceSnapshots(
+  workspaceAbs: string,
+  before: ReadOnlyWorkspaceSnapshot,
+  after: ReadOnlyWorkspaceSnapshot,
+  fallbackDiffFiles: readonly SynthesizedDiffFile[],
+): readonly string[] {
+  const changed = new Set<string>();
+
+  // 1. Always perform FULL bidirectional comparison on Git HEAD + tracked/untracked/deleted entries,
+  //    completely independent of any ignored-directory walk overflow.
+  if (before.isGit && after.isGit) {
+    for (const [key, val] of after.gitStatusFingerprints.entries()) {
+      if (before.gitStatusFingerprints.get(key) !== val) {
+        changed.add(key === '\0HEAD' ? 'HEAD' : key);
+      }
+    }
+    for (const key of before.gitStatusFingerprints.keys()) {
+      if (!after.gitStatusFingerprints.has(key)) {
+        changed.add(key === '\0HEAD' ? 'HEAD' : key);
+      }
+    }
+  }
+
+  // 2. Compare walked entries (git-ignored files/dirs or non-Git directory trees).
+  if (before.walkComplete && after.walkComplete) {
+    for (const [key, val] of after.walkFingerprints.entries()) {
+      if (before.walkFingerprints.get(key) !== val) {
+        changed.add(key);
+      }
+    }
+    for (const key of before.walkFingerprints.keys()) {
+      if (!after.walkFingerprints.has(key)) {
+        changed.add(key);
+      }
+    }
+  } else {
+    // Partial walk fallback (oversized ignored/non-Git tree): detect any modification of
+    // common entries AND any deletion of previously fingerprinted entries from disk.
+    for (const [key, beforeVal] of before.walkFingerprints.entries()) {
+      const afterVal = after.walkFingerprints.get(key);
+      if (afterVal !== undefined) {
+        if (afterVal !== beforeVal) {
+          changed.add(key);
+        }
+      } else if (!existsSync(path.resolve(workspaceAbs, key))) {
+        changed.add(key);
+      }
+    }
+  }
+
+  if (before.isGit && before.gitStatusFingerprints.size <= 1) {
+    for (const file of fallbackDiffFiles) {
+      changed.add(file.relativePath);
+    }
+  }
+  return [...changed].sort((a, b) => a.localeCompare(b, 'en'));
+}
+
+function workspacesOverlap(aNorm: string, bNorm: string): boolean {
+  if (aNorm === bNorm) return true;
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  const aPrefix = aNorm.endsWith(sep) ? aNorm : `${aNorm}${sep}`;
+  const bPrefix = bNorm.endsWith(sep) ? bNorm : `${bNorm}${sep}`;
+  return bNorm.startsWith(aPrefix) || aNorm.startsWith(bPrefix);
 }
 
 interface ToolOutputBufferState {
@@ -439,6 +696,7 @@ class ToolOutputThrottler {
       readonly maxBytesPerEvent: number;
       readonly maxBytesPerTool: number;
       readonly workspaceDir: string;
+      readonly dataDir?: string;
       readonly extraSecrets: readonly string[];
     },
   ) {}
@@ -504,6 +762,7 @@ class ToolOutputThrottler {
     const preBounded = truncateUtf8Bytes(raw, eventCap * 2);
     const redacted = redactWorkerText(preBounded.text, {
       workspaceDir: this.options.workspaceDir,
+      dataDir: this.options.dataDir,
       extraSecrets: this.options.extraSecrets,
     });
     const capped = truncateUtf8Bytes(redacted, eventCap);
@@ -589,10 +848,43 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
 
   private readonly deps: ExternalAgentWorkerDriverDeps;
   private readonly activeTurns = new Map<string, ActiveExternalTurn>();
+  private readonly activeWritableWorkspaces = new Map<string, number>();
+  private readonly workspaceWriteSeq = new Map<string, number>();
   private disposed = false;
 
   constructor(deps: ExternalAgentWorkerDriverDeps) {
     this.deps = deps;
+  }
+
+  private getOverlappingWriteSeqSum(workspaceNorm: string): number {
+    let total = 0;
+    for (const [ws, seq] of this.workspaceWriteSeq.entries()) {
+      if (workspacesOverlap(ws, workspaceNorm)) {
+        total += seq;
+      }
+    }
+    return total;
+  }
+
+  private hasConcurrentAuthorizedWriter(workspaceNorm: string): boolean {
+    for (const [ws, count] of this.activeWritableWorkspaces.entries()) {
+      if (count > 0 && workspacesOverlap(ws, workspaceNorm)) {
+        return true;
+      }
+    }
+    const snap = this.deps.scheduler?.getOccupancySnapshot();
+    if (snap) {
+      for (const bucket of snap.buckets) {
+        if (bucket.active <= 0 || !bucket.bucketKey.startsWith('workspace:')) {
+          continue;
+        }
+        const bucketWs = bucket.bucketKey.slice('workspace:'.length);
+        if (workspacesOverlap(bucketWs, workspaceNorm)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   /**
@@ -609,6 +901,9 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
     options?: {
       readonly lease?: SlotLease;
       readonly turnSignal?: AbortSignal;
+      readonly workspaceDir?: string;
+      readonly dataDir?: string;
+      readonly extraSecrets?: readonly string[];
     },
   ): WorkerDriverHooks['requestPermission'] {
     const lease = options?.lease;
@@ -616,6 +911,13 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
     let pendingCount = 0;
     let suspendedByGate = false;
     let resumeInFlight: Promise<void> | undefined;
+
+    const redactPermissionField = (value: string): string =>
+      redactWorkerText(value, {
+        workspaceDir: options?.workspaceDir,
+        dataDir: options?.dataDir ?? this.deps.dataDir,
+        extraSecrets: options?.extraSecrets ?? this.deps.extraSecrets?.() ?? [],
+      });
 
     const ensureLeaseResumed = async (): Promise<boolean> => {
       if (!lease || lease.released || !lease.suspended) {
@@ -680,11 +982,22 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
 
       let decision: PermissionReply = 'deny';
       try {
+        const sanitizedRequest: WorkerPermissionRequest = {
+          ...request,
+          toolName: redactPermissionField(request.toolName),
+          action: redactPermissionField(normalizedAction),
+          target: redactPermissionField(request.target),
+          ...(request.reason !== undefined
+            ? { reason: redactPermissionField(request.reason) }
+            : {}),
+          ...(request.items !== undefined
+            ? {
+                items: request.items.map((item) => redactPermissionField(item)),
+              }
+            : {}),
+        };
         const rawDecision = await hooks.requestPermission(
-          {
-            ...request,
-            action: normalizedAction,
-          },
+          sanitizedRequest,
           signal ?? turnSignal,
         );
         if (!turnSignal?.aborted && !signal?.aborted) {
@@ -856,7 +1169,64 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
       });
     const turnAbort = new AbortController();
     const workspaceAbs = path.resolve(request.workspaceDir);
+    const workspaceNorm = normalizeWorkspaceLockKey(workspaceAbs);
+    const dataDir = this.deps.dataDir;
     const extraSecrets = this.deps.extraSecrets?.() ?? [];
+    const redactText = (raw: string): string =>
+      redactWorkerText(raw, {
+        workspaceDir: workspaceAbs,
+        dataDir,
+        extraSecrets,
+      });
+
+    // Track active writable turns on this workspace so concurrent authorized writers on a
+    // shared non-isolated workspace do not cause false-positive `READ_ONLY_VIOLATION` on a
+    // concurrent read-only turn.
+    let releaseWritableWorkspaceTracking: (() => void) | undefined;
+    if (effectiveAccess === 'read-write') {
+      this.activeWritableWorkspaces.set(
+        workspaceNorm,
+        (this.activeWritableWorkspaces.get(workspaceNorm) ?? 0) + 1,
+      );
+      this.workspaceWriteSeq.set(
+        workspaceNorm,
+        (this.workspaceWriteSeq.get(workspaceNorm) ?? 0) + 1,
+      );
+      let releasedTracking = false;
+      releaseWritableWorkspaceTracking = () => {
+        if (releasedTracking) return;
+        releasedTracking = true;
+        const nextCount = Math.max(
+          0,
+          (this.activeWritableWorkspaces.get(workspaceNorm) ?? 1) - 1,
+        );
+        if (nextCount === 0) {
+          this.activeWritableWorkspaces.delete(workspaceNorm);
+        } else {
+          this.activeWritableWorkspaces.set(workspaceNorm, nextCount);
+        }
+        this.workspaceWriteSeq.set(
+          workspaceNorm,
+          (this.workspaceWriteSeq.get(workspaceNorm) ?? 0) + 1,
+        );
+      };
+    }
+
+    const preWriteSeqSum =
+      effectiveAccess === 'read'
+        ? this.getOverlappingWriteSeqSum(workspaceNorm)
+        : 0;
+    const hadConcurrentWriterAtStart =
+      effectiveAccess === 'read'
+        ? this.hasConcurrentAuthorizedWriter(workspaceNorm)
+        : false;
+
+    // Capture pre-run workspace state for read-only turns so any file mutation produced
+    // during the turn is caught and failed with `READ_ONLY_VIOLATION` (WP-A2).
+    const preReadOnlySnapshot =
+      effectiveAccess === 'read'
+        ? captureReadOnlyWorkspaceSnapshot(workspaceAbs)
+        : undefined;
 
     let emittedExplicitDiff = false;
     let adapterDeferredTurnFinished: Extract<
@@ -884,6 +1254,7 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
           this.deps.maxToolOutputBytesPerTool ??
           DEFAULT_MAX_TOOL_OUTPUT_BYTES_PER_TOOL,
         workspaceDir: workspaceAbs,
+        dataDir,
         extraSecrets,
       },
     );
@@ -891,22 +1262,27 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
     const wrappedPermission = this.wrapPermissionGate(effectiveAccess, hooks, {
       lease: activeLease,
       turnSignal: turnAbort.signal,
+      workspaceDir: workspaceAbs,
+      dataDir,
+      extraSecrets,
     });
 
     const adapterHooks: WorkerDriverHooks = {
       requestPermission: wrappedPermission,
       onScheduleEvent: hooks.onScheduleEvent,
       onStreamEvent: (event: AdapterStreamEvent) => {
+        if (event.type === 'text.delta' || event.type === 'thinking.delta') {
+          safeEmitStream(hooks, {
+            ...event,
+            text: redactText(event.text),
+          });
+          return;
+        }
         if (event.type === 'tool.started') {
           safeEmitStream(hooks, {
             ...event,
             ...(event.inputSummary !== undefined
-              ? {
-                  inputSummary: redactWorkerText(event.inputSummary, {
-                    workspaceDir: workspaceAbs,
-                    extraSecrets,
-                  }),
-                }
+              ? { inputSummary: redactText(event.inputSummary) }
               : {}),
           });
           return;
@@ -920,12 +1296,7 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
           safeEmitStream(hooks, {
             ...event,
             ...(event.outputSummary !== undefined
-              ? {
-                  outputSummary: redactWorkerText(event.outputSummary, {
-                    workspaceDir: workspaceAbs,
-                    extraSecrets,
-                  }),
-                }
+              ? { outputSummary: redactText(event.outputSummary) }
               : {}),
           });
           return;
@@ -941,10 +1312,7 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
             const redactedDiff =
               file.diff !== undefined
                 ? truncateUtf8Bytes(
-                    redactWorkerText(file.diff, {
-                      workspaceDir: workspaceAbs,
-                      extraSecrets,
-                    }),
+                    redactText(file.diff),
                     this.deps.maxDiffBytesPerFile ??
                       DEFAULT_MAX_DIFF_BYTES_PER_FILE,
                   ).text
@@ -981,21 +1349,22 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
           safeEmitStream(hooks, {
             ...event,
             bucketHint: bucketKey,
-            ...(event.message
-              ? {
-                  message: redactWorkerText(event.message, {
-                    workspaceDir: workspaceAbs,
-                    extraSecrets,
-                  }),
-                }
-              : {}),
+            ...(event.message ? { message: redactText(event.message) } : {}),
           });
           return;
         }
         if (event.type === 'turn.finished') {
-          // Hold `turn.finished` until fallback git diff (if needed) has been emitted first.
+          // Hold `turn.finished` until fallback git diff / read-only check has completed first.
           throttler.flushAll();
-          adapterDeferredTurnFinished = event;
+          adapterDeferredTurnFinished = {
+            ...event,
+            ...(event.text !== undefined
+              ? { text: redactText(event.text) }
+              : {}),
+            ...(event.error !== undefined
+              ? { error: redactText(event.error) }
+              : {}),
+          };
           return;
         }
         safeEmitStream(hooks, event);
@@ -1032,6 +1401,7 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
     try {
       adapterHandle = await adapter.startTurn(adapterRequest, adapterHooks);
     } catch (error) {
+      releaseWritableWorkspaceTracking?.();
       throttler.dispose();
       // Start failed before a live process could continue; release owned lease immediately.
       if (ownedLease && !leaseReleased) {
@@ -1045,18 +1415,85 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
 
     const done = (async (): Promise<WorkerRunResult> => {
       try {
-        const result = await adapterHandle.done;
+        const rawResult = await adapterHandle.done;
         throttler.flushAll();
+
+        let finalResult: WorkerRunResult = {
+          ...rawResult,
+          ...(rawResult.text !== undefined
+            ? { text: redactText(rawResult.text) }
+            : {}),
+          ...(rawResult.error !== undefined
+            ? { error: redactText(rawResult.error) }
+            : {}),
+        };
+
+        // Post-run read-only integrity check (WP-A2): verify via `synthesizeFallbackWorktreeDiff()`
+        // and pre/post workspace snapshot that a read-only turn produced ZERO file mutations.
+        // If an authorized concurrent writer overlapped on the same shared workspace, only attribute
+        // explicit `diff.updated` events emitted by THIS turn to avoid false positives.
+        if (effectiveAccess === 'read' && preReadOnlySnapshot) {
+          const concurrentWriterObserved =
+            hadConcurrentWriterAtStart ||
+            this.hasConcurrentAuthorizedWriter(workspaceNorm) ||
+            this.getOverlappingWriteSeqSum(workspaceNorm) !== preWriteSeqSum;
+          let changedPaths: readonly string[] = [];
+          if (!concurrentWriterObserved) {
+            const fallbackDiffFiles = synthesizeFallbackWorktreeDiff({
+              workspaceDir: workspaceAbs,
+              dataDir,
+              maxFiles: this.deps.maxDiffFiles,
+              maxBytesPerFile: this.deps.maxDiffBytesPerFile,
+              maxTotalBytes: this.deps.maxTotalDiffBytes,
+              maxSourceFileBytes: this.deps.maxSourceFileBytesForDiff,
+              extraSecrets,
+            });
+            const postSnapshot = captureReadOnlyWorkspaceSnapshot(workspaceAbs);
+            changedPaths = diffReadOnlyWorkspaceSnapshots(
+              workspaceAbs,
+              preReadOnlySnapshot,
+              postSnapshot,
+              fallbackDiffFiles,
+            );
+          }
+          if (changedPaths.length > 0 || emittedExplicitDiff) {
+            const summaryPaths =
+              changedPaths.length > 0
+                ? changedPaths.slice(0, 8).join(', ')
+                : 'workspace diff emitted';
+            const baseViolation = redactText(
+              `READ_ONLY_VIOLATION: Read-only external worker modified workspace files (${summaryPaths}).`,
+            );
+            const violationError = finalResult.error?.includes(
+              'UNCONFIRMED_PROCESS_EXIT',
+            )
+              ? `UNCONFIRMED_PROCESS_EXIT: ${baseViolation}`
+              : baseViolation;
+            finalResult = {
+              ...finalResult,
+              status: 'failed',
+              errorCode: 'READ_ONLY_VIOLATION',
+              error: violationError,
+            };
+            adapterDeferredTurnFinished = {
+              type: 'turn.finished',
+              status: 'failed',
+              ...(finalResult.text ? { text: finalResult.text } : {}),
+              error: violationError,
+            };
+          }
+        }
 
         // Synthesize fallback worktree `git diff` on completed writable turns when the adapter
         // produced filesystem writes without emitting explicit `diff.updated` events.
         if (
-          result.status === 'completed' &&
+          finalResult.status === 'completed' &&
           effectiveAccess === 'read-write' &&
           !emittedExplicitDiff
         ) {
           const fallbackFiles = synthesizeFallbackWorktreeDiff({
             workspaceDir: workspaceAbs,
+            dataDir,
             maxFiles: this.deps.maxDiffFiles,
             maxBytesPerFile: this.deps.maxDiffBytesPerFile,
             maxTotalBytes: this.deps.maxTotalDiffBytes,
@@ -1076,9 +1513,9 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
         } else {
           safeEmitStream(hooks, {
             type: 'turn.finished',
-            status: result.status,
-            ...(result.text ? { text: result.text } : {}),
-            ...(result.error ? { error: result.error } : {}),
+            status: finalResult.status,
+            ...(finalResult.text ? { text: finalResult.text } : {}),
+            ...(finalResult.error ? { error: finalResult.error } : {}),
           });
         }
 
@@ -1086,13 +1523,14 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
         // when `cancelRequested` is true OR when the adapter explicitly signaled unconfirmed exit —
         // retain `ownedLease` & `activeTurns` until `cancel()`/`dispose()` confirms exit!
         const hasUnconfirmedExit =
-          result.status === 'failed' &&
-          Boolean(result.error?.includes('UNCONFIRMED_PROCESS_EXIT'));
+          finalResult.status === 'failed' &&
+          Boolean(finalResult.error?.includes('UNCONFIRMED_PROCESS_EXIT'));
         if (!cancelRequested && !hasUnconfirmedExit) {
           exitConfirmed = true;
         }
-        return result;
+        return finalResult;
       } finally {
+        releaseWritableWorkspaceTracking?.();
         throttler.dispose();
         releaseOwnedLeaseIfConfirmed();
         if (exitConfirmed) {
