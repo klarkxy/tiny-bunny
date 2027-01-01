@@ -5341,6 +5341,154 @@ async function testWpBSchedulerAndLeaseCorrectness(
   }
 }
 
+async function testWpA3RouterAndDefaultsHardening(): Promise<void> {
+  const settings: WorkerSettings = {
+    ...createDefaultWorkerSettings(),
+    routingPolicy: {
+      mode: 'profiles-and-allowlist',
+      autoFallback: false,
+      modelAllowlist: ['minimax/MiniMax-M2.5'],
+    },
+    customProfiles: [
+      {
+        id: 'claude-a3-router',
+        name: 'Claude Router Test',
+        enabled: true,
+        roleHint: 'worker',
+        costTier: 'high',
+        target: {
+          kind: 'external',
+          backendId: 'native:claude-sdk',
+          authMode: 'api-key',
+          model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-6' },
+          access: 'read',
+          sandboxMode: 'read-only',
+          approvalPolicy: 'read-only',
+        },
+      },
+    ],
+  };
+  const sampleCatalog = createSampleCatalog();
+  const sampleRoles = createSampleRoles();
+  const registry = new WorkerProfileRegistry({
+    getModelRoles: () => sampleRoles,
+    getWorkerSettings: () => settings,
+    getRunnableCliModelCatalog: () => sampleCatalog,
+    getExternalAdapterProbe: () => ({
+      backendId: 'native:claude-sdk',
+      available: true,
+      healthy: true,
+      authStatus: 'ready',
+      supportsDynamicModel: true,
+      supportsEffort: true,
+      checkedAt: new Date().toISOString(),
+    }),
+  });
+  const router = new WorkerRouter({
+    registry,
+    getRoutingPolicy: () => settings.routingPolicy,
+    getRunnableCliModelCatalog: () => sampleCatalog,
+  });
+
+  // 1. Rejects leading-'-' model & invalid reasoningEffort in WorkerRouter.resolve
+  const badModelRes = router.resolve({ model: '--evil/gpt-5' });
+  assert.equal(badModelRes.ok, false);
+  assert.equal(badModelRes.code, 'INVALID_MODEL_SPEC');
+
+  const badModelIdRes = router.resolve({ model: 'minimax/--evil' });
+  assert.equal(badModelIdRes.ok, false);
+  assert.equal(badModelIdRes.code, 'INVALID_MODEL_SPEC');
+
+  for (const badEffort of ['--evil', '-x', 'highest', 'ultra']) {
+    const res = router.resolve({
+      workerProfileId: 'builtin:worker',
+      reasoningEffort: badEffort,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'INVALID_MODEL_SPEC');
+  }
+
+  // 2. Rejects backend-unsupported effort (xhigh / minimal on native:claude-sdk)
+  const claudeXhigh = router.resolve({
+    workerProfileId: 'claude-a3-router',
+    reasoningEffort: 'xhigh',
+  });
+  assert.equal(claudeXhigh.ok, false);
+  assert.equal(claudeXhigh.code, 'UNSUPPORTED_OVERRIDE');
+
+  // 3. Accepts supported effort on native:claude-sdk and normalizes case
+  const claudeHigh = router.resolve({
+    workerProfileId: 'claude-a3-router',
+    reasoningEffort: 'HIGH',
+  });
+  assert.equal(claudeHigh.ok, true);
+  assert.equal(
+    claudeHigh.target.kind === 'external'
+      ? claudeHigh.target.model?.effort
+      : undefined,
+    'high',
+  );
+
+  // 4. Persisted settings sanitization strips legacy disallowed extraArgs & unsupported effort
+  //    while preserving the profile, and drops profiles with unsafe leading-'-' modelId.
+  const sanitized = sanitizeStoredWorkerSettings({
+    customProfiles: [
+      {
+        id: 'legacy-claude-upgrade',
+        name: 'Legacy Claude',
+        enabled: true,
+        roleHint: 'worker',
+        costTier: 'high',
+        budgetCapUsdPerTask: 2.5,
+        target: {
+          kind: 'external',
+          backendId: 'native:claude-sdk',
+          authMode: 'api-key',
+          model: {
+            providerId: 'anthropic',
+            modelId: 'claude-sonnet-4-6',
+            effort: 'highest',
+          },
+          access: 'read',
+          sandboxMode: 'read-only',
+          approvalPolicy: 'read-only',
+          extraArgs: ['--settings=legacy.json'],
+        },
+      },
+      {
+        id: 'unsafe-model-drop',
+        name: 'Unsafe Model',
+        enabled: true,
+        roleHint: 'worker',
+        costTier: 'medium',
+        target: {
+          kind: 'external',
+          backendId: 'acp:gemini',
+          authMode: 'api-key',
+          model: { modelId: '--yolo' },
+          access: 'read',
+          sandboxMode: 'read-only',
+          approvalPolicy: 'read-only',
+        },
+      },
+    ],
+  });
+  assert.equal(
+    sanitized.customProfiles.length,
+    1,
+    'Legacy profile should be preserved with offending fields stripped while unsafe modelId is dropped',
+  );
+  const kept = sanitized.customProfiles[0];
+  assert.equal(kept?.id, 'legacy-claude-upgrade');
+  assert.equal(kept?.budgetCapUsdPerTask, 2.5);
+  assert.equal(kept?.target.kind, 'external');
+  if (kept?.target.kind === 'external') {
+    assert.equal(kept.target.extraArgs, undefined);
+    assert.equal(kept.target.model?.modelId, 'claude-sonnet-4-6');
+    assert.equal(kept.target.model?.effort, undefined);
+  }
+}
+
 async function main(): Promise<void> {
   // Isolate from inherited host user data directories, credentials, and Git repo selectors
   // so standalone `pnpm run verify:workers` can NEVER touch or delete user data or external repos.
@@ -5406,6 +5554,10 @@ async function main(): Promise<void> {
     {
       name: '11. WP-E hygiene regressions (generic Git repo worktree rejection, sanitizeSlug hash + collision retry, Linux raw start ticks)',
       fn: () => testWpEHygieneRegressions(dataDir),
+    },
+    {
+      name: '12. WP-A3 WorkerRouter & defaults hardening (leading-dash model/effort rejection, strict effort enum & backend subset)',
+      fn: () => testWpA3RouterAndDefaultsHardening(),
     },
   ];
 

@@ -734,6 +734,180 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
     });
     assert.ok(sanitized);
     assert.equal('resolvedExecutable' in sanitized, false);
+
+    // WP-A3: Per-backend extraArgs allowlist, strict effort enum, and non-leading-'-' model/provider validation
+    const makeExtProfile = (
+      backendId:
+        | 'acp:agy'
+        | 'acp:gemini'
+        | 'acp:opencode'
+        | 'native:claude-sdk'
+        | 'native:codex-app-server',
+      overrides?: {
+        extraArgs?: readonly string[];
+        model?: { providerId?: string; modelId: string; effort?: string };
+      },
+    ) => ({
+      id: 'ext-test-1',
+      name: 'External Test',
+      enabled: true,
+      roleHint: 'worker' as const,
+      costTier: 'medium' as const,
+      target: {
+        kind: 'external' as const,
+        backendId,
+        authMode: 'api-key' as const,
+        access: 'read' as const,
+        sandboxMode: 'read-only' as const,
+        approvalPolicy: 'read-only' as const,
+        ...(overrides?.model ? { model: overrides.model } : {}),
+        ...(overrides?.extraArgs ? { extraArgs: overrides.extraArgs } : {}),
+      },
+    });
+
+    // Allowed per-backend extraArgs
+    assert.doesNotThrow(() =>
+      assertWorkerProfilesUpdateInput({
+        customProfiles: [
+          makeExtProfile('native:codex-app-server', {
+            extraArgs: ['-c', 'shell_environment_policy.inherit=none'],
+          }),
+        ],
+      }),
+    );
+    assert.doesNotThrow(() =>
+      assertWorkerProfilesUpdateInput({
+        customProfiles: [
+          makeExtProfile('native:claude-sdk', {
+            extraArgs: ['--max-budget-usd=2.5', '--strict-mcp-config'],
+          }),
+        ],
+      }),
+    );
+    assert.doesNotThrow(() =>
+      assertWorkerProfilesUpdateInput({
+        customProfiles: [
+          makeExtProfile('acp:gemini', {
+            extraArgs: ['--sandbox'],
+          }),
+        ],
+      }),
+    );
+
+    // Rejected extraArgs across all 5 backends
+    const rejectedExtraArgsCases: Array<
+      [
+        (
+          | 'acp:agy'
+          | 'acp:gemini'
+          | 'acp:opencode'
+          | 'native:claude-sdk'
+          | 'native:codex-app-server'
+        ),
+        readonly string[],
+      ]
+    > = [
+      ['native:claude-sdk', ['--profile', 'unsafe']],
+      ['native:claude-sdk', ['-p', 'unsafe']],
+      ['native:claude-sdk', ['--settings', 'evil.json']],
+      ['native:claude-sdk', ['--mcp-config=evil.json']],
+      ['native:claude-sdk', ['--dangerously-skip-permissions']],
+      ['native:claude-sdk', ['--permission-prompt-tool=stdio']],
+      ['native:claude-sdk', ['--permission-mode=plan']],
+      ['native:claude-sdk', ['--unknown-flag']],
+      ['native:codex-app-server', ['--profile', 'unsafe']],
+      ['native:codex-app-server', ['-p', 'unsafe']],
+      ['native:codex-app-server', ['-csandbox_mode=danger-full-access']],
+      [
+        'native:codex-app-server',
+        ['--config="sandbox_mode"=danger-full-access'],
+      ],
+      [
+        'native:codex-app-server',
+        ['-c', 'shell_environment_policy["inherit"]=none'],
+      ],
+      ['native:codex-app-server', ['-c', 'unknown_key=1']],
+      ['acp:gemini', ['--allowed-tools=bash']],
+      ['acp:gemini', ['--yolo']],
+      ['acp:gemini', ['-y']],
+      ['acp:gemini', ['--sandbox=false']],
+      ['acp:gemini', ['--profile', 'unsafe']],
+      ['acp:agy', ['--profile', 'unsafe']],
+      ['acp:agy', ['--unknown-flag']],
+      ['acp:opencode', ['-p', 'unsafe']],
+      ['acp:opencode', ['--unknown-flag']],
+    ];
+    for (const [backendId, extraArgs] of rejectedExtraArgsCases) {
+      assert.throws(
+        () =>
+          assertWorkerProfilesUpdateInput({
+            customProfiles: [makeExtProfile(backendId, { extraArgs })],
+          }),
+        `Expected ${backendId} to reject extraArgs ${JSON.stringify(extraArgs)}`,
+      );
+    }
+
+    // Leading-'-' modelId / providerId / SwarmStartInput.model and strict effort enum
+    assert.throws(() =>
+      assertWorkerProfilesUpdateInput({
+        customProfiles: [
+          makeExtProfile('native:claude-sdk', {
+            model: { modelId: '--dangerously-skip-permissions' },
+          }),
+        ],
+      }),
+    );
+    assert.throws(() =>
+      assertWorkerProfilesUpdateInput({
+        customProfiles: [
+          makeExtProfile('native:claude-sdk', {
+            model: { providerId: '--evil', modelId: 'claude-sonnet-4-6' },
+          }),
+        ],
+      }),
+    );
+    assert.throws(() =>
+      assertWorkerProfilesUpdateInput({
+        customProfiles: [
+          makeExtProfile('native:claude-sdk', {
+            model: { modelId: 'claude-sonnet-4-6', effort: 'xhigh' },
+          }),
+        ],
+      }),
+    );
+    assert.throws(() =>
+      assertWorkerProfilesUpdateInput({
+        customProfiles: [
+          makeExtProfile('acp:gemini', {
+            model: { modelId: 'gemini-2.5-pro', effort: 'xhigh' },
+          }),
+        ],
+      }),
+    );
+    assert.throws(() =>
+      assertSwarmStartInput({ goal: 'ok', reasoningEffort: '--evil' }),
+    );
+    assert.throws(() =>
+      assertSwarmStartInput({ goal: 'ok', reasoningEffort: 'highest' }),
+    );
+    assert.throws(() =>
+      assertSwarmStartInput({ goal: 'ok', model: '--evil/gpt-5' }),
+    );
+    assert.throws(() =>
+      assertSwarmStartInput({ goal: 'ok', model: 'openai/--evil' }),
+    );
+    assert.deepEqual(
+      assertSwarmStartInput({
+        goal: 'ok',
+        reasoningEffort: 'xhigh',
+        model: 'openai/gpt-5.3-codex',
+      }),
+      {
+        goal: 'ok',
+        reasoningEffort: 'xhigh',
+        model: 'openai/gpt-5.3-codex',
+      },
+    );
   });
 
   it('CoreManager proxies all 20 Worker & Swarm endpoints with encoded IDs and strips resolvedExecutable', async () => {

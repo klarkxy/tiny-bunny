@@ -23,6 +23,151 @@ import {
   TINY_BUNNY_ROLE_AGENT_NAMES,
 } from '../agents/roles.js';
 import { HttpError } from '../server/validation.js';
+import { assertSafeExtraArgsForBackend } from './adapters/common.js';
+import {
+  EXTERNAL_BACKEND_SUPPORTED_EFFORTS,
+  isEffortSupportedByExternalBackend,
+  isValidModelId,
+  isValidProviderId,
+  normalizeReasoningEffort,
+  VALID_WORKER_REASONING_EFFORTS,
+  type WorkerReasoningEffort,
+} from './contracts.js';
+
+export function validateSafeProviderId(raw: unknown, label: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label} must be a non-empty string.`,
+    );
+  }
+  const trimmed = raw.trim();
+  if (!isValidProviderId(trimmed)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label} "${trimmed}" must not start with "-" and must contain only safe identifier characters.`,
+    );
+  }
+  return normalizeWorkerProviderId(trimmed);
+}
+
+export function validateSafeModelId(raw: unknown, label: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label} must be a non-empty string.`,
+    );
+  }
+  const trimmed = raw.trim();
+  if (!isValidModelId(trimmed)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label} "${trimmed}" must not start with "-" and must contain only safe identifier characters.`,
+    );
+  }
+  return trimmed;
+}
+
+function hasWhitespaceOrControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return /\s/u.test(value);
+}
+
+/**
+ * Validates an optional qualified `<providerId>/<modelId>` or model token supplied via Swarm API/tools.
+ * Rejects leading `-`, whitespace/control chars, and invalid provider/model segments.
+ */
+export function validateOptionalQualifiedModelSpec(
+  raw: unknown,
+  label = 'model',
+): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${label} must be a string.`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (
+    trimmed.length > 256 ||
+    trimmed.startsWith('-') ||
+    hasWhitespaceOrControlChar(trimmed)
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label} "${trimmed}" must not start with "-" or contain whitespace/control characters.`,
+    );
+  }
+  const slash = trimmed.indexOf('/');
+  if (slash >= 0) {
+    const providerPart = trimmed.slice(0, slash);
+    const modelPart = trimmed.slice(slash + 1);
+    if (!isValidProviderId(providerPart) || !isValidModelId(modelPart)) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `${label} "${trimmed}" must be a safe "<providerId>/<modelId>" without leading "-" or unsafe characters.`,
+      );
+    }
+  } else if (!isValidModelId(trimmed)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label} "${trimmed}" must not start with "-" and must contain only safe identifier characters.`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Single-source-of-truth validator for `effort` / `reasoningEffort` across Worker profiles,
+ * WorkerRouter, and Swarm API/tools (WP-A3).
+ */
+export function validateOptionalReasoningEffort(
+  raw: unknown,
+  label = 'reasoningEffort',
+  backendId?: ExternalBackendId,
+): WorkerReasoningEffort | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label} must be one of ${VALID_WORKER_REASONING_EFFORTS.join(', ')}.`,
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label} must be one of ${VALID_WORKER_REASONING_EFFORTS.join(', ')}.`,
+    );
+  }
+  const normalized = normalizeReasoningEffort(trimmed);
+  if (!normalized) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label} "${trimmed}" must be one of ${VALID_WORKER_REASONING_EFFORTS.join(', ')}.`,
+    );
+  }
+  if (backendId && !isEffortSupportedByExternalBackend(backendId, normalized)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label} "${normalized}" is not supported by backend "${backendId}" (supported: ${EXTERNAL_BACKEND_SUPPORTED_EFFORTS[backendId].join(', ')}).`,
+    );
+  }
+  return normalized;
+}
 
 export const READONLY_BUILTIN_WORKER_AGENTS = new Set<string>([
   TINY_BUNNY_ROLE_AGENT_NAMES.planner,
@@ -637,20 +782,11 @@ function validateBuiltinTargetSpec(
   raw: Record<string, unknown>,
   label: string,
 ): BuiltinWorkerTargetSpec {
-  if (typeof raw.providerId !== 'string' || !raw.providerId.trim()) {
-    throw new HttpError(
-      400,
-      'VALIDATION_ERROR',
-      `${label}.providerId must be a non-empty string.`,
-    );
-  }
-  if (typeof raw.modelId !== 'string' || !raw.modelId.trim()) {
-    throw new HttpError(
-      400,
-      'VALIDATION_ERROR',
-      `${label}.modelId must be a non-empty string.`,
-    );
-  }
+  const providerId = validateSafeProviderId(
+    raw.providerId,
+    `${label}.providerId`,
+  );
+  const modelId = validateSafeModelId(raw.modelId, `${label}.modelId`);
   if (raw.variant !== undefined && typeof raw.variant !== 'string') {
     throw new HttpError(
       400,
@@ -658,18 +794,7 @@ function validateBuiltinTargetSpec(
       `${label}.variant must be a string.`,
     );
   }
-  if (raw.effort !== undefined) {
-    if (
-      typeof raw.effort !== 'string' ||
-      !/^[a-z0-9_-]{1,32}$/iu.test(raw.effort.trim())
-    ) {
-      throw new HttpError(
-        400,
-        'VALIDATION_ERROR',
-        `${label}.effort must be an alphanumeric/hyphen/underscore token.`,
-      );
-    }
-  }
+  const effort = validateOptionalReasoningEffort(raw.effort, `${label}.effort`);
   if (raw.agentName !== undefined) {
     if (typeof raw.agentName !== 'string' || !raw.agentName.trim()) {
       throw new HttpError(
@@ -703,10 +828,10 @@ function validateBuiltinTargetSpec(
   }
   return {
     kind: 'builtin',
-    providerId: normalizeWorkerProviderId(raw.providerId),
-    modelId: raw.modelId.trim(),
+    providerId,
+    modelId,
     ...(raw.variant !== undefined ? { variant: raw.variant } : {}),
-    ...(typeof raw.effort === 'string' ? { effort: raw.effort.trim() } : {}),
+    ...(effort !== undefined ? { effort } : {}),
     ...(typeof raw.agentName === 'string'
       ? { agentName: raw.agentName.trim() }
       : {}),
@@ -780,23 +905,17 @@ function validateExternalTargetSpec(
         `${label}.model must be an object.`,
       );
     }
-    if (typeof raw.model.modelId !== 'string' || !raw.model.modelId.trim()) {
-      throw new HttpError(
-        400,
-        'VALIDATION_ERROR',
-        `${label}.model.modelId must be a non-empty string.`,
-      );
-    }
-    if (
-      raw.model.providerId !== undefined &&
-      (typeof raw.model.providerId !== 'string' || !raw.model.providerId.trim())
-    ) {
-      throw new HttpError(
-        400,
-        'VALIDATION_ERROR',
-        `${label}.model.providerId must be a non-empty string.`,
-      );
-    }
+    const modelId = validateSafeModelId(
+      raw.model.modelId,
+      `${label}.model.modelId`,
+    );
+    const providerId =
+      raw.model.providerId !== undefined
+        ? validateSafeProviderId(
+            raw.model.providerId,
+            `${label}.model.providerId`,
+          )
+        : undefined;
     if (
       raw.model.variant !== undefined &&
       typeof raw.model.variant !== 'string'
@@ -807,28 +926,18 @@ function validateExternalTargetSpec(
         `${label}.model.variant must be a string.`,
       );
     }
-    if (
-      raw.model.effort !== undefined &&
-      (typeof raw.model.effort !== 'string' ||
-        !/^[a-z0-9_-]{1,32}$/iu.test(raw.model.effort.trim()))
-    ) {
-      throw new HttpError(
-        400,
-        'VALIDATION_ERROR',
-        `${label}.model.effort must be an alphanumeric/hyphen/underscore token.`,
-      );
-    }
+    const effort = validateOptionalReasoningEffort(
+      raw.model.effort,
+      `${label}.model.effort`,
+      raw.backendId,
+    );
     model = {
-      ...(typeof raw.model.providerId === 'string'
-        ? { providerId: normalizeWorkerProviderId(raw.model.providerId) }
-        : {}),
-      modelId: raw.model.modelId.trim(),
+      ...(providerId !== undefined ? { providerId } : {}),
+      modelId,
       ...(raw.model.variant !== undefined
         ? { variant: raw.model.variant }
         : {}),
-      ...(typeof raw.model.effort === 'string'
-        ? { effort: raw.model.effort.trim() }
-        : {}),
+      ...(effort !== undefined ? { effort } : {}),
     };
   }
 
@@ -858,7 +967,7 @@ function validateExternalTargetSpec(
       }
       parsedArgs.push(arg);
     }
-    extraArgs = parsedArgs;
+    extraArgs = assertSafeExtraArgsForBackend(raw.backendId, parsedArgs);
   }
 
   return {
@@ -1314,6 +1423,78 @@ export function validateWorkerSettings(raw: unknown): WorkerSettings {
   };
 }
 
+function tryRecoverPersistedProfileStrippingLegacyFields(raw: unknown):
+  | {
+      readonly profile: WorkerProfile;
+      readonly strippedFields: readonly string[];
+    }
+  | undefined {
+  if (!isPlainRecord(raw) || !isPlainRecord(raw.target)) {
+    return undefined;
+  }
+  const strippedFields: string[] = [];
+  const nextTarget: Record<string, unknown> = { ...raw.target };
+
+  if (nextTarget.kind === 'external') {
+    if (!isValidExternalBackendId(nextTarget.backendId)) {
+      return undefined;
+    }
+    const backendId = nextTarget.backendId;
+    if (nextTarget.extraArgs !== undefined) {
+      try {
+        if (!Array.isArray(nextTarget.extraArgs)) {
+          throw new Error('non-array extraArgs');
+        }
+        assertSafeExtraArgsForBackend(
+          backendId,
+          nextTarget.extraArgs as readonly string[],
+        );
+      } catch {
+        delete nextTarget.extraArgs;
+        strippedFields.push('target.extraArgs');
+      }
+    }
+    if (
+      isPlainRecord(nextTarget.model) &&
+      nextTarget.model.effort !== undefined
+    ) {
+      try {
+        validateOptionalReasoningEffort(
+          nextTarget.model.effort,
+          'target.model.effort',
+          backendId,
+        );
+      } catch {
+        const nextModel: Record<string, unknown> = { ...nextTarget.model };
+        delete nextModel.effort;
+        nextTarget.model = nextModel;
+        strippedFields.push('target.model.effort');
+      }
+    }
+  } else if (nextTarget.kind === 'builtin') {
+    if (nextTarget.effort !== undefined) {
+      try {
+        validateOptionalReasoningEffort(nextTarget.effort, 'target.effort');
+      } catch {
+        delete nextTarget.effort;
+        strippedFields.push('target.effort');
+      }
+    }
+  } else {
+    return undefined;
+  }
+
+  if (strippedFields.length === 0) {
+    return undefined;
+  }
+  try {
+    const profile = validateWorkerProfile({ ...raw, target: nextTarget });
+    return { profile, strippedFields };
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Tolerantly sanitizes persisted `workers` settings from `settings.json` on startup,
  * falling back cleanly to safe defaults on missing or corrupted subfields.
@@ -1425,7 +1606,26 @@ export function sanitizeStoredWorkerSettings(raw: unknown): WorkerSettings {
           customProfiles.push(validated);
         }
       } catch {
-        // Drop malformed persisted entry without failing startup.
+        // WP-A3 upgrade resilience: if a persisted profile only fails because of legacy
+        // non-allowlisted `extraArgs` or an unsupported `effort`, strip ONLY those offending
+        // fields and preserve the profile (with a warning) instead of silently deleting it.
+        // Unsafe `modelId`/`providerId` or structurally invalid profiles are still dropped.
+        const recovered = tryRecoverPersistedProfileStrippingLegacyFields(item);
+        if (recovered && !seen.has(recovered.profile.id)) {
+          seen.add(recovered.profile.id);
+          customProfiles.push(recovered.profile);
+          console.warn(
+            `[workers] Stripped unsupported persisted field(s) (${recovered.strippedFields.join(', ')}) from custom worker profile "${recovered.profile.id}" during settings load.`,
+          );
+        } else {
+          const idHint =
+            isPlainRecord(item) && typeof item.id === 'string'
+              ? item.id.trim()
+              : '<unknown>';
+          console.warn(
+            `[workers] Dropped invalid persisted custom worker profile "${idHint}" during settings load.`,
+          );
+        }
       }
     }
   }
