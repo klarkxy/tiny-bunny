@@ -1915,6 +1915,86 @@ describe('CoreManager Windows shutdown budget and process-tree fallback kill', (
     assert.equal(existsSync(path.join(dataDir, 'ipc.json')), false);
   });
 
+  it('computeTaskkillTimeoutMs and terminateProcessTree clamp fractional (0, 1) timeouts to 1ms instead of 0 or 10_000ms', async () => {
+    assert.equal(computeTaskkillTimeoutMs(2_000, 0.5), 1);
+    assert.equal(computeTaskkillTimeoutMs(2_000, 0.01), 1);
+    assert.equal(computeTaskkillTimeoutMs(1, 0.5), 1);
+
+    const fakeChild = new FakeChildProcess(84_841);
+    const observedTimeouts: number[] = [];
+    await terminateProcessTree(fakeChild, {
+      platform: 'win32',
+      taskkillTimeoutMs: computeTaskkillTimeoutMs(2_000, 0.5),
+      execFileAsync: async (_file, _args, options) => {
+        observedTimeouts.push(options.timeout);
+      },
+    });
+    await terminateProcessTree(fakeChild, {
+      platform: 'win32',
+      taskkillTimeoutMs: 0.25,
+      execFileAsync: async (_file, _args, options) => {
+        observedTimeouts.push(options.timeout);
+      },
+    });
+    assert.deepEqual(observedTimeouts, [1, 1]);
+  });
+
+  it('CoreManager.stop() preserves ipc.json when forced termination does not cause child exit', async () => {
+    const dataDir = makeDataDir();
+    const fakeChild = new FakeChildProcess(84_842);
+    // Child ignores SIGKILL and never emits exit.
+    fakeChild.kill = (signal) => {
+      fakeChild.killCalls.push(signal);
+      return true;
+    };
+
+    const srv = await startMockCoreServer({
+      ownerToken: 'tok-no-exit',
+      onRequest: (req, res, url) => {
+        if (req.method === 'POST' && url.pathname === '/v1/shutdown') {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'shutdown failed' }));
+          return true;
+        }
+        return false;
+      },
+    });
+    cleanupServers.push(srv);
+
+    const descriptor = {
+      schemaVersion: 1 as const,
+      pid: fakeChild.pid,
+      origin: `http://127.0.0.1:${srv.port}`,
+      port: srv.port,
+      ownerToken: 'tok-no-exit',
+    };
+    const ipcPath = path.join(dataDir, 'ipc.json');
+    writeFileSync(ipcPath, JSON.stringify(descriptor), 'utf8');
+
+    const cm = new CoreManager({ dataDir });
+    attachOwnedSidecarForTest(
+      cm,
+      fakeChild as unknown as ChildProcess,
+      descriptor,
+    );
+
+    await assert.rejects(
+      () =>
+        cm.stop({
+          platform: 'win32',
+          finalWaitMs: 60,
+          processTreeDeps: {
+            platform: 'win32',
+            execFileAsync: async () => {
+              throw new Error('taskkill failed');
+            },
+          },
+        }),
+      /did not exit after SIGKILL/,
+    );
+    assert.equal(existsSync(ipcPath), true);
+  });
+
   it('CoreManager.stop() never terminates an externally managed Core daemon (ownedSidecar = false)', async () => {
     const dataDir = makeDataDir();
     const srv = await startMockCoreServer({ ownerToken: 'tok-external' });

@@ -52,7 +52,7 @@ export function computeTaskkillTimeoutMs(
     Number.isFinite(overrideTimeoutMs) &&
     overrideTimeoutMs > 0
   ) {
-    return Math.min(Math.floor(overrideTimeoutMs), maxTaskkillMs);
+    return Math.max(1, Math.min(Math.floor(overrideTimeoutMs), maxTaskkillMs));
   }
   return maxTaskkillMs;
 }
@@ -185,7 +185,7 @@ export async function terminateProcessTree(
         deps?.taskkillTimeoutMs !== undefined &&
         Number.isFinite(deps.taskkillTimeoutMs) &&
         deps.taskkillTimeoutMs > 0
-          ? Math.floor(deps.taskkillTimeoutMs)
+          ? Math.max(1, Math.floor(deps.taskkillTimeoutMs))
           : DEFAULT_TASKKILL_TIMEOUT_MS;
       try {
         await execFileWithTimeout(

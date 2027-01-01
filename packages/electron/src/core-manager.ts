@@ -3906,6 +3906,7 @@ export class CoreManager {
 
     if (
       forcedTermination &&
+      exited &&
       descriptor &&
       (!child.pid || descriptor.pid === child.pid)
     ) {

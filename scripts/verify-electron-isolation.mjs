@@ -990,6 +990,9 @@ async function runLivePoisonedEnvCheck(electronBinary) {
           if (!result.error && result.status === 0) {
             return;
           }
+          console.warn(
+            `[verify-electron-isolation] taskkill.exe failed for PID ${child.pid} (status=${result.status ?? 'null'} signal=${result.signal ?? 'null'}${result.error ? ` error=${result.error.message}` : ''}); falling back to child.kill(${sig}), which may not terminate descendant Core processes.`,
+          );
         } else if (process.platform !== 'win32' && child.pid) {
           try {
             process.kill(-child.pid, sig);
