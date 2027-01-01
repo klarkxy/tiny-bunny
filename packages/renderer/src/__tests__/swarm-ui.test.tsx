@@ -467,6 +467,11 @@ class TestElement extends TestNode {
   checkVisibility(): boolean {
     return !this.hidden && this.style.display !== 'none';
   }
+  hasPointerCapture(): boolean {
+    return false;
+  }
+  setPointerCapture(): void {}
+  releasePointerCapture(): void {}
   click(): void {
     if (this.disabled) return;
     this.focus();
@@ -2144,10 +2149,34 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       )[0],
       'profileSelect',
     );
-    const optionValues = profileSelect.options.map((opt) =>
-      opt.getAttribute('value'),
-    );
-    expect(optionValues).toEqual(['builtin:worker', 'gemini-acp-pro']);
+    expect(profileSelect.getAttribute('role')).toBe('combobox');
+    await act(async () => {
+      profileSelect.dispatchEvent({
+        type: 'pointerdown',
+        bubbles: true,
+        button: 0,
+        ctrlKey: false,
+        pointerType: 'mouse',
+      } as unknown as Parameters<typeof profileSelect.dispatchEvent>[0]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const optionTexts = findElements(
+      doc.body,
+      (el) => el.getAttribute('role') === 'option',
+    ).map((opt) => opt.textContent);
+    expect(optionTexts.some((t) => t.includes('Worker (内置)'))).toBe(true);
+    expect(optionTexts.some((t) => t.includes('Gemini ACP 专员'))).toBe(true);
+    expect(optionTexts).toHaveLength(2);
+    // Close dropdown before submitting
+    await act(async () => {
+      profileSelect.dispatchEvent({
+        type: 'keydown',
+        bubbles: true,
+        key: 'Escape',
+      });
+      await Promise.resolve();
+    });
 
     const goalInput = must(
       findElements(

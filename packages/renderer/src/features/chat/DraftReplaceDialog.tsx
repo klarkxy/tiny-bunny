@@ -46,7 +46,7 @@ export function DraftReplaceDialog({
               输入框中还有未发送的内容，确认替换为「
               {pendingDraftReplace.nextDraft.trim()}」吗？
             </span>
-            <span className="max-h-20 overflow-y-auto rounded-[8px] border border-border bg-secondary/70 px-2 py-1 font-mono text-[11px] break-all whitespace-pre-wrap text-foreground">
+            <span className="max-h-20 overflow-y-auto rounded-sm border border-border bg-secondary/70 px-2 py-1 font-mono text-xs break-all whitespace-pre-wrap text-foreground">
               {pendingDraftReplace.existingDraft}
             </span>
           </span>

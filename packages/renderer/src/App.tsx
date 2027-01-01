@@ -74,10 +74,12 @@ function BridgeUnavailableView() {
   return (
     <main data-theme="system">
       <section className="bridge-error-shell" role="alert">
-        <span className="avatar">
-          <Rabbit size={23} />
+        <span className="tb-app-avatar">
+          <Rabbit className="size-5" aria-hidden="true" />
         </span>
-        <strong className="brand">Tiny Bunny</strong>
+        <strong className="text-xl font-semibold text-foreground">
+          Tiny Bunny
+        </strong>
         <p>
           未检测到桌面运行桥接（<code>window.tinyBunny</code>）。请通过 Tiny
           Bunny Electron 桌面端启动应用，而非直接在普通浏览器打开静态页面。
@@ -646,7 +648,17 @@ function LiveApp() {
       <TooltipProvider delayDuration={300}>
         <main
           data-theme={activeTheme}
-          className={`${layoutMode === 'desk' ? 'desk' : layoutMode === 'expanded' ? 'expanded' : ''} ${preview ? 'peek' : ''}`}
+          className={[
+            layoutMode === 'desk'
+              ? 'desk'
+              : layoutMode === 'expanded'
+                ? 'expanded'
+                : '',
+            route.kind === 'settings' ? 'with-settings' : '',
+            preview ? 'peek' : '',
+          ]
+            .filter(Boolean)
+            .join(' ')}
         >
           <ChatScreen
             app={app}
@@ -697,6 +709,12 @@ function LiveApp() {
             onDismissNoticeAndReturn={handleDismissNoticeAndReturn}
             onEnterMiniApp={shellActions.enter}
             onOpenTaskFromFeed={shellActions.handleOpenTaskFromFeed}
+            onOpenArtifact={
+              liveBridge.openArtifact
+                ? shellActions.handleOpenArtifact
+                : undefined
+            }
+            onTellBunny={composerAndCards.handleTellBunny}
             onResolveCard={composerAndCards.handleResolveCard}
             onDismissBtw={slashAndBtw.handleDismissBtw}
             onDraftChange={composerAndCards.handleDraftChange}

@@ -100,30 +100,34 @@ export const SwarmDetailView = memo(function SwarmDetailView({
     <aside
       data-slot="swarm-panel"
       aria-label="蜂群协同"
-      className="flex min-h-0 flex-col bg-card text-foreground"
+      className="tb-side text-foreground"
     >
-      <header>
+      <header className="tb-side-head">
         {onBack && (
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="icon"
             title="返回任务列表"
             aria-label="返回任务列表"
             onClick={onBack}
           >
-            <ArrowLeft />
-          </button>
+            <ArrowLeft className="size-4" aria-hidden="true" />
+          </Button>
         )}
-        <Users className="size-4 shrink-0 text-primary" aria-hidden="true" />
+        <Users
+          className="size-4 shrink-0 text-muted-foreground"
+          aria-hidden="true"
+        />
         <h2
           ref={resolvedHeadingRef}
           tabIndex={-1}
-          className="m-0 truncate text-[14px] font-semibold"
+          className="m-0 truncate text-lg font-semibold text-foreground"
         >
           {ctrl.activeSwarm ? ctrl.activeSwarm.title : '蜂群协同'}
         </h2>
         <div className="ml-auto flex items-center gap-1">
           <Button
-            size="xs"
+            size="icon-sm"
             variant="ghost"
             title="刷新蜂群列表"
             aria-label="刷新蜂群列表"
@@ -143,8 +147,8 @@ export const SwarmDetailView = memo(function SwarmDetailView({
           {bridge.startSwarm && (
             <Button
               ref={startFormTriggerRef}
-              size="xs"
-              variant={ctrl.startFormOpen ? 'secondary' : 'soft'}
+              size="sm"
+              variant="secondary"
               onClick={(event) => {
                 if (!ctrl.startFormOpen) {
                   captureStartFormTrigger(event.currentTarget);
@@ -158,7 +162,7 @@ export const SwarmDetailView = memo(function SwarmDetailView({
             </Button>
           )}
           <Button
-            size="icon-xs"
+            size="icon"
             variant="ghost"
             title="关闭蜂群面板"
             aria-label="关闭蜂群面板"
@@ -169,7 +173,7 @@ export const SwarmDetailView = memo(function SwarmDetailView({
         </div>
       </header>
 
-      <div className="pages flex flex-col gap-3 p-3.5">
+      <div className="pages flex flex-col gap-3">
         <LiveStatusRegion
           message={ctrl.panelError}
           politeness="assertive"
@@ -223,15 +227,15 @@ export const SwarmDetailView = memo(function SwarmDetailView({
                 const selected = item.id === ctrl.selectedSwarmId;
                 const statusMeta = SWARM_STATUS_META[item.status];
                 return (
-                  <button
+                  <Button
                     key={item.id}
-                    type="button"
+                    variant="secondary"
                     data-swarm-id={item.id}
                     aria-pressed={selected}
                     className={cn(
-                      'flex max-w-full flex-col items-start gap-1 rounded-[10px] border px-2.5 py-1.5 text-left text-xs transition-colors',
+                      'h-auto max-w-full flex-col items-start gap-1 rounded-md px-3 py-2 text-left text-xs font-normal whitespace-normal',
                       selected
-                        ? 'border-primary bg-accent text-foreground'
+                        ? 'border-foreground bg-card text-foreground'
                         : 'border-border bg-background text-muted-foreground hover:bg-secondary hover:text-foreground',
                     )}
                     onClick={() => ctrl.setSelectedSwarmId(item.id)}
@@ -247,17 +251,17 @@ export const SwarmDetailView = memo(function SwarmDetailView({
                         {SWARM_MODE_LABELS[item.mode]}
                       </Badge>
                       {item.pendingDecisions > 0 && (
-                        <Badge variant="warning">
+                        <Badge variant="default">
                           待审批 {item.pendingDecisions}
                         </Badge>
                       )}
                     </div>
-                    <span className="text-[11px] text-muted-foreground">
+                    <span className="text-xs text-muted-foreground">
                       {item.memberCounts.working} 运行 ·{' '}
                       {item.memberCounts.pending} 排队 · 更新于{' '}
                       {formatShortTime(item.updatedAt)}
                     </span>
-                  </button>
+                  </Button>
                 );
               })}
             </div>
@@ -279,26 +283,26 @@ export const SwarmDetailView = memo(function SwarmDetailView({
             }
           }}
         >
-          <TabsList className="w-full justify-start overflow-x-auto">
+          <TabsList variant="underline" className="w-full justify-start">
             <TabsTrigger value="members">
-              <Users className="size-3" aria-hidden="true" />
+              <Users className="size-3.5" aria-hidden="true" />
               <span>成员</span>
-              <span className="font-mono text-[11px]">
+              <span className="font-mono text-xs text-faint">
                 ({ctrl.members.length})
               </span>
             </TabsTrigger>
             <TabsTrigger value="board">
-              <MessageSquare className="size-3" aria-hidden="true" />
+              <MessageSquare className="size-3.5" aria-hidden="true" />
               <span>留言板</span>
-              <span className="font-mono text-[11px]">
+              <span className="font-mono text-xs text-faint">
                 ({ctrl.messages.length})
               </span>
             </TabsTrigger>
             <TabsTrigger value="decisions">
-              <ShieldAlert className="size-3" aria-hidden="true" />
+              <ShieldAlert className="size-3.5" aria-hidden="true" />
               <span>待审批</span>
               {ctrl.pendingDecisions.length > 0 && (
-                <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                <Badge variant="default" className="px-1.5 py-0 text-xs">
                   <AnimatedNumber value={ctrl.pendingDecisions.length} />
                 </Badge>
               )}
@@ -308,10 +312,10 @@ export const SwarmDetailView = memo(function SwarmDetailView({
           {ctrl.activeSwarm && (
             <div
               data-slot="active-swarm-header"
-              className="flex flex-col gap-1.5 rounded-[11px] border border-border bg-background px-3 py-2.5 text-xs"
+              className="flex flex-col gap-1.5 rounded-md border border-border bg-background px-3 py-2.5 text-xs"
             >
               <div className="flex flex-wrap items-center gap-1.5">
-                <h3 className="m-0 text-[13.5px] font-semibold text-foreground">
+                <h3 className="m-0 text-sm font-semibold text-foreground">
                   {ctrl.activeSwarm.title}
                 </h3>
                 <Badge
@@ -326,13 +330,13 @@ export const SwarmDetailView = memo(function SwarmDetailView({
                   {ctrl.activeSwarm.status === 'active' &&
                     bridge.finishSwarm && (
                       <Button
-                        size="xs"
-                        variant="soft"
+                        size="sm"
+                        variant="secondary"
                         disabled={ctrl.finishingSwarm || ctrl.stoppingSwarm}
                         data-testid="swarm-finish-btn"
                         onClick={() => void ctrl.handleFinishSwarm()}
                       >
-                        <CheckCircle2 className="size-3" aria-hidden="true" />
+                        <CheckCircle2 className="size-3.5" aria-hidden="true" />
                         <span>
                           {ctrl.finishingSwarm ? '结束中…' : '结束蜂群'}
                         </span>
@@ -340,8 +344,8 @@ export const SwarmDetailView = memo(function SwarmDetailView({
                     )}
                   {ctrl.activeSwarm.status === 'active' && bridge.stopSwarm && (
                     <Button
-                      size="xs"
-                      variant="outline"
+                      size="sm"
+                      variant="destructive"
                       disabled={ctrl.stoppingSwarm || ctrl.finishingSwarm}
                       onClick={() => void ctrl.handleStopSwarm()}
                     >
@@ -351,18 +355,16 @@ export const SwarmDetailView = memo(function SwarmDetailView({
                   )}
                   {bridge.deleteSwarm && (
                     <Button
-                      size="xs"
+                      size="sm"
                       variant="ghost"
+                      className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                       aria-label="删除蜂群"
                       onClick={() => {
                         ctrl.setForceDeleteWorktrees(false);
                         ctrl.setDeleteDialogOpen(true);
                       }}
                     >
-                      <Trash2
-                        className="size-3.5 text-destructive"
-                        aria-hidden="true"
-                      />
+                      <Trash2 className="size-3.5" aria-hidden="true" />
                       <span>删除</span>
                     </Button>
                   )}
@@ -371,7 +373,7 @@ export const SwarmDetailView = memo(function SwarmDetailView({
               <p className="m-0 whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">
                 {ctrl.activeSwarm.goal}
               </p>
-              <span className="break-all font-mono text-[11px] text-muted-foreground">
+              <span className="break-all font-mono text-xs text-faint">
                 工作区：{ctrl.activeSwarm.rootWorkspacePath}
               </span>
             </div>
@@ -470,7 +472,7 @@ export const SwarmDetailView = memo(function SwarmDetailView({
         }
         body={
           ctrl.shareWorktreeMembers.length > 0 ? (
-            <div className="flex flex-col gap-1.5 rounded-[9px] border border-warning/40 bg-secondary/75 p-2 text-xs text-foreground">
+            <div className="flex flex-col gap-1.5 rounded-sm border border-warning/40 bg-secondary/75 p-2 text-xs text-foreground">
               <strong className="text-warning">
                 Worktree 安全保护（共 {ctrl.shareWorktreeMembers.length}{' '}
                 个独立工作树）
@@ -479,7 +481,7 @@ export const SwarmDetailView = memo(function SwarmDetailView({
                 默认仅清理干净的 Worktree；存在未提交修改或未合并提交的脏
                 Worktree 将被安全保留在磁盘上。
               </span>
-              <div className="flex flex-col gap-1 font-mono text-[11px] break-all whitespace-pre-wrap">
+              <div className="flex flex-col gap-1 font-mono text-xs break-all whitespace-pre-wrap">
                 {ctrl.shareWorktreeMembers.map((mem) => (
                   <span key={mem.id}>
                     • @{mem.name}: {mem.branch ?? 'detached'}

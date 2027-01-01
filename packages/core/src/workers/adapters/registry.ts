@@ -4,7 +4,10 @@ import type { WindowsSafeProcessManager } from '../process-manager.js';
 import { type AcpBackendId, AcpWorkerAdapter } from './acp-adapter.js';
 import { ClaudeBareAdapter } from './claude-bare-adapter.js';
 import { CodexAppServerAdapter } from './codex-app-server-adapter.js';
-import type { ExternalCommandOverride } from './common.js';
+import {
+  type ExternalCommandOverride,
+  validateOptionalMaxBudgetUsd,
+} from './common.js';
 
 export const DEFAULT_ACP_BACKEND_IDS: readonly AcpBackendId[] = [
   'acp:agy',
@@ -19,6 +22,11 @@ export interface DefaultExternalAdaptersOptions {
   >;
   readonly getPoolMaxProcesses?: () => number;
   readonly getPoolIdleTtlMs?: () => number;
+  /**
+   * Optional default per-turn USD budget cap forwarded to `ClaudeBareAdapter` (`--max-budget-usd`).
+   * Defaults to `undefined` (unlimited unless configured here or via profile `budgetCapUsdPerTask`).
+   */
+  readonly claudeDefaultMaxBudgetUsd?: number;
   readonly dataDir?: string;
   readonly extraSecrets?: () => readonly string[];
 }
@@ -61,10 +69,18 @@ export function createDefaultExternalAdapters(
     }),
   );
 
+  const claudeDefaultMaxBudgetUsd = validateOptionalMaxBudgetUsd(
+    options.claudeDefaultMaxBudgetUsd,
+    'claudeDefaultMaxBudgetUsd',
+  );
+
   adapters.push(
     new ClaudeBareAdapter({
       processManager: options.processManager,
       commandOverride: overrides['native:claude-sdk'],
+      ...(claudeDefaultMaxBudgetUsd !== undefined
+        ? { defaultMaxBudgetUsd: claudeDefaultMaxBudgetUsd }
+        : {}),
       dataDir: options.dataDir,
       extraSecrets: options.extraSecrets,
     }),

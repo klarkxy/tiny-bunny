@@ -171,23 +171,395 @@ const RESERVED_BUILTIN_PROFILE_IDS = new Set([
 ]);
 const WORKER_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,23}$/u;
 const RESERVED_WORKER_NAMES = new Set(['all', 'coordinator', 'user', 'system']);
-const EFFORT_TOKEN_PATTERN = /^[a-z0-9_-]{1,32}$/iu;
+
+const VALID_REASONING_EFFORTS = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+] as const;
+const VALID_REASONING_EFFORT_SET = new Set<string>(VALID_REASONING_EFFORTS);
+const EXTERNAL_BACKEND_SUPPORTED_EFFORTS: Readonly<
+  Record<ExternalBackendId, ReadonlySet<string>>
+> = {
+  'acp:agy': new Set(['minimal', 'low', 'medium', 'high', 'xhigh']),
+  'acp:gemini': new Set(['minimal', 'low', 'medium', 'high']),
+  'acp:opencode': new Set(['minimal', 'low', 'medium', 'high', 'xhigh']),
+  'native:claude-sdk': new Set(['low', 'medium', 'high']),
+  'native:codex-app-server': new Set([
+    'minimal',
+    'low',
+    'medium',
+    'high',
+    'xhigh',
+  ]),
+};
+
+const SAFE_PROVIDER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+const SAFE_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,159}$/u;
+const STRICT_POSITIVE_DECIMAL_RE = /^(?:\d+(?:\.\d+)?|\.\d+)$/u;
+const CODEX_CANONICAL_CONFIG_KEY_RE = /^[a-z0-9_]+(?:\.[a-z0-9_]+)*$/u;
+const SAFE_EXACT_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+const CLAUDE_ALLOWED_BOOLEAN_FLAGS = new Set<string>([
+  '--strict-mcp-config',
+  '--no-session-persistence',
+  '--disable-slash-commands',
+]);
+const GEMINI_ALLOWED_BOOLEAN_FLAGS = new Set<string>(['--sandbox']);
+const CODEX_ALLOWED_REASONING_SUMMARIES = new Set<string>([
+  'auto',
+  'concise',
+  'detailed',
+  'none',
+]);
+const CODEX_ALLOWED_VERBOSITIES = new Set<string>(['low', 'medium', 'high']);
+
+function assertSafeProviderId(value: unknown, field: string): string {
+  const trimmed = assertNonEmptyTrimmedString(value, field, 128);
+  if (!SAFE_PROVIDER_ID_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid ${field}: must not start with "-" and must contain only safe identifier characters.`,
+    );
+  }
+  return trimmed;
+}
+
+function assertOptionalSafeProviderId(
+  value: unknown,
+  field: string,
+): string | undefined {
+  if (value === undefined) return undefined;
+  return assertSafeProviderId(value, field);
+}
+
+function assertSafeModelId(value: unknown, field: string): string {
+  const trimmed = assertNonEmptyTrimmedString(value, field, 160);
+  if (!SAFE_MODEL_ID_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid ${field}: must not start with "-" and must contain only safe identifier characters.`,
+    );
+  }
+  return trimmed;
+}
+
+function hasWhitespaceOrControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return /\s/u.test(value);
+}
+
+function assertOptionalQualifiedModelSpec(
+  value: unknown,
+  field: string,
+): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = assertNonEmptyTrimmedString(value, field, 256);
+  if (trimmed.startsWith('-') || hasWhitespaceOrControlChar(trimmed)) {
+    throw new Error(
+      `Invalid ${field}: must not start with "-" or contain whitespace/control characters.`,
+    );
+  }
+  const slash = trimmed.indexOf('/');
+  if (slash >= 0) {
+    const providerPart = trimmed.slice(0, slash);
+    const modelPart = trimmed.slice(slash + 1);
+    if (
+      !SAFE_PROVIDER_ID_RE.test(providerPart) ||
+      !SAFE_MODEL_ID_RE.test(modelPart)
+    ) {
+      throw new Error(
+        `Invalid ${field}: expected safe "<providerId>/<modelId>" without leading "-".`,
+      );
+    }
+  } else if (!SAFE_MODEL_ID_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid ${field}: must not start with "-" and must contain only safe identifier characters.`,
+    );
+  }
+  return trimmed;
+}
 
 function assertOptionalEffortToken(
   value: unknown,
   field: string,
+  backendId?: ExternalBackendId,
 ): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== 'string') {
     throw new Error(`Invalid ${field}: expected string.`);
   }
-  const trimmed = value.trim();
-  if (!trimmed || !EFFORT_TOKEN_PATTERN.test(trimmed)) {
+  const normalized = value.trim().toLowerCase();
+  if (
+    !normalized ||
+    normalized.startsWith('-') ||
+    !VALID_REASONING_EFFORT_SET.has(normalized)
+  ) {
     throw new Error(
-      `Invalid ${field}: expected alphanumeric/hyphen/underscore token (1..32 chars).`,
+      `Invalid ${field}: expected one of ${VALID_REASONING_EFFORTS.join(', ')}.`,
     );
   }
-  return trimmed;
+  if (
+    backendId &&
+    !EXTERNAL_BACKEND_SUPPORTED_EFFORTS[backendId].has(normalized)
+  ) {
+    throw new Error(
+      `Invalid ${field}: "${normalized}" is not supported by backend "${backendId}".`,
+    );
+  }
+  return normalized;
+}
+
+function parsePositiveBudgetString(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!STRICT_POSITIVE_DECIMAL_RE.test(trimmed)) return undefined;
+  const val = Number(trimmed);
+  return Number.isFinite(val) && val > 0 && val <= 10_000 ? val : undefined;
+}
+
+function parseTomlStringArrayLiteral(
+  rawVal: string,
+): readonly string[] | undefined {
+  const trimmed = rawVal.trim();
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) {
+    return undefined;
+  }
+  const inner = trimmed.slice(1, -1).trim();
+  if (inner.length === 0) return [];
+  const items: string[] = [];
+  let i = 0;
+  while (i < inner.length) {
+    while (i < inner.length && /\s/u.test(inner[i] ?? '')) i += 1;
+    if (i >= inner.length) break;
+    const quote = inner[i];
+    if (quote !== '"' && quote !== "'") return undefined;
+    i += 1;
+    let value = '';
+    let closed = false;
+    while (i < inner.length) {
+      const ch = inner[i];
+      if (quote === '"' && ch === '\\') {
+        if (i + 1 >= inner.length) return undefined;
+        value += inner[i + 1] ?? '';
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        closed = true;
+        i += 1;
+        break;
+      }
+      value += ch;
+      i += 1;
+    }
+    if (!closed) return undefined;
+    items.push(value);
+    while (i < inner.length && /\s/u.test(inner[i] ?? '')) i += 1;
+    if (i < inner.length) {
+      if (inner[i] !== ',') return undefined;
+      i += 1;
+    }
+  }
+  return items;
+}
+
+function parseTomlSimpleScalar(rawVal: string): string | undefined {
+  const trimmed = rawVal.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
+    const quote = trimmed[0];
+    if (trimmed.length < 2 || trimmed[trimmed.length - 1] !== quote) {
+      return undefined;
+    }
+    const inner = trimmed.slice(1, -1);
+    if (inner.includes(quote) || (quote === '"' && inner.includes('\\'))) {
+      return undefined;
+    }
+    return inner;
+  }
+  if (/^[a-z0-9_-]+$/iu.test(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function isAllowedCodexConfigOverride(rawValue: string): boolean {
+  const trimmed = rawValue.trim();
+  const eqIdx = trimmed.indexOf('=');
+  if (eqIdx <= 0) return false;
+  const rawKey = trimmed.slice(0, eqIdx).trim();
+  const rawVal = trimmed.slice(eqIdx + 1).trim();
+  if (!rawKey || !rawVal) return false;
+  if (
+    /["'[\]{}\\\s]/u.test(rawKey) ||
+    !CODEX_CANONICAL_CONFIG_KEY_RE.test(rawKey)
+  ) {
+    return false;
+  }
+  switch (rawKey) {
+    case 'shell_environment_policy.inherit': {
+      const scalar = parseTomlSimpleScalar(rawVal)?.toLowerCase();
+      return scalar === 'none' || scalar === 'core';
+    }
+    case 'shell_environment_policy.ignore_default_excludes':
+      return rawVal.toLowerCase() === 'false';
+    case 'shell_environment_policy.exclude': {
+      const items = parseTomlStringArrayLiteral(rawVal);
+      return Boolean(
+        items && items.length > 0 && items.every((s) => s.trim().length > 0),
+      );
+    }
+    case 'shell_environment_policy.include_only': {
+      const items = parseTomlStringArrayLiteral(rawVal);
+      return Boolean(
+        items &&
+          items.length > 0 &&
+          items.every((s) => SAFE_EXACT_ENV_NAME_RE.test(s)),
+      );
+    }
+    case 'model_reasoning_effort': {
+      const scalar = parseTomlSimpleScalar(rawVal)?.toLowerCase();
+      return scalar !== undefined && VALID_REASONING_EFFORT_SET.has(scalar);
+    }
+    case 'model_reasoning_summary': {
+      const scalar = parseTomlSimpleScalar(rawVal)?.toLowerCase();
+      return (
+        scalar !== undefined && CODEX_ALLOWED_REASONING_SUMMARIES.has(scalar)
+      );
+    }
+    case 'model_verbosity': {
+      const scalar = parseTomlSimpleScalar(rawVal)?.toLowerCase();
+      return scalar !== undefined && CODEX_ALLOWED_VERBOSITIES.has(scalar);
+    }
+    case 'hide_agent_reasoning':
+    case 'show_raw_agent_reasoning': {
+      const lower = rawVal.toLowerCase();
+      return lower === 'true' || lower === 'false';
+    }
+    default:
+      return false;
+  }
+}
+
+function assertAllowedExtraArgsForBackend(
+  backendId: ExternalBackendId,
+  extraArgs: readonly string[],
+  field: string,
+): readonly string[] {
+  if (extraArgs.length === 0) return extraArgs;
+  switch (backendId) {
+    case 'native:codex-app-server': {
+      for (let i = 0; i < extraArgs.length; i += 1) {
+        const arg = extraArgs[i] ?? '';
+        if (arg === '-c' || arg === '--config') {
+          const nextVal = extraArgs[i + 1];
+          if (nextVal === undefined || !isAllowedCodexConfigOverride(nextVal)) {
+            throw new Error(
+              `Invalid ${field}: "${arg}${nextVal !== undefined ? ` ${nextVal}` : ''}" is not permitted by the "${backendId}" allowlist.`,
+            );
+          }
+          i += 1;
+          continue;
+        }
+        if (arg.startsWith('-c=') || arg.startsWith('--config=')) {
+          const val = arg.slice(arg.indexOf('=') + 1);
+          if (!isAllowedCodexConfigOverride(val)) {
+            throw new Error(
+              `Invalid ${field}: "${arg}" is not permitted by the "${backendId}" allowlist.`,
+            );
+          }
+          continue;
+        }
+        if (arg.startsWith('-c') && arg.length > 2) {
+          const val = arg.slice(2);
+          if (!isAllowedCodexConfigOverride(val)) {
+            throw new Error(
+              `Invalid ${field}: "${arg}" is not permitted by the "${backendId}" allowlist.`,
+            );
+          }
+          continue;
+        }
+        throw new Error(
+          `Invalid ${field}: "${arg}" is not permitted by the "${backendId}" allowlist.`,
+        );
+      }
+      return extraArgs;
+    }
+    case 'native:claude-sdk': {
+      for (let i = 0; i < extraArgs.length; i += 1) {
+        const arg = extraArgs[i] ?? '';
+        if (CLAUDE_ALLOWED_BOOLEAN_FLAGS.has(arg)) continue;
+        if (arg === '--max-budget-usd') {
+          const nextVal = extraArgs[i + 1];
+          if (
+            nextVal === undefined ||
+            parsePositiveBudgetString(nextVal) === undefined
+          ) {
+            throw new Error(
+              `Invalid ${field}: "${arg}" requires a positive budget <= 10000.`,
+            );
+          }
+          i += 1;
+          continue;
+        }
+        if (arg.startsWith('--max-budget-usd=')) {
+          if (
+            parsePositiveBudgetString(arg.slice('--max-budget-usd='.length)) ===
+            undefined
+          ) {
+            throw new Error(
+              `Invalid ${field}: "${arg}" requires a positive budget <= 10000.`,
+            );
+          }
+          continue;
+        }
+        if (arg === '--fallback-model') {
+          const nextVal = extraArgs[i + 1];
+          if (nextVal === undefined || !SAFE_MODEL_ID_RE.test(nextVal)) {
+            throw new Error(
+              `Invalid ${field}: "${arg}" requires a safe model ID.`,
+            );
+          }
+          i += 1;
+          continue;
+        }
+        if (arg.startsWith('--fallback-model=')) {
+          const val = arg.slice('--fallback-model='.length);
+          if (!SAFE_MODEL_ID_RE.test(val)) {
+            throw new Error(
+              `Invalid ${field}: "${arg}" requires a safe model ID.`,
+            );
+          }
+          continue;
+        }
+        throw new Error(
+          `Invalid ${field}: "${arg}" is not permitted by the "${backendId}" allowlist.`,
+        );
+      }
+      return extraArgs;
+    }
+    case 'acp:gemini': {
+      for (const arg of extraArgs) {
+        if (!GEMINI_ALLOWED_BOOLEAN_FLAGS.has(arg)) {
+          throw new Error(
+            `Invalid ${field}: "${arg}" is not permitted by the "${backendId}" allowlist.`,
+          );
+        }
+      }
+      return extraArgs;
+    }
+    case 'acp:agy':
+    case 'acp:opencode':
+      throw new Error(
+        `Invalid ${field}: "${extraArgs[0] ?? ''}" is not permitted by the "${backendId}" allowlist.`,
+      );
+    default:
+      throw new Error(
+        `Invalid ${field}: "${extraArgs[0] ?? ''}" is not permitted by the "${backendId}" allowlist.`,
+      );
+  }
 }
 
 function assertOptionalWorkerName(
@@ -499,6 +871,7 @@ function assertWorkerRoutingPolicy(raw: unknown): WorkerRoutingPolicy {
 function assertExternalWorkerModelSpec(
   raw: unknown,
   field: string,
+  backendId: ExternalBackendId,
 ): ExternalWorkerModelSpec {
   if (!isPlainRecord(raw)) {
     throw new Error(`Invalid ${field}: expected plain object.`);
@@ -508,15 +881,10 @@ function assertExternalWorkerModelSpec(
     new Set(['providerId', 'modelId', 'variant', 'effort']),
     field,
   );
-  const modelId = assertNonEmptyTrimmedString(
-    raw.modelId,
-    `${field}.modelId`,
-    160,
-  );
-  const providerId = assertOptionalTrimmedString(
+  const modelId = assertSafeModelId(raw.modelId, `${field}.modelId`);
+  const providerId = assertOptionalSafeProviderId(
     raw.providerId,
     `${field}.providerId`,
-    160,
   );
   let variant: string | undefined;
   if (raw.variant !== undefined) {
@@ -525,7 +893,11 @@ function assertExternalWorkerModelSpec(
     }
     variant = raw.variant;
   }
-  const effort = assertOptionalEffortToken(raw.effort, `${field}.effort`);
+  const effort = assertOptionalEffortToken(
+    raw.effort,
+    `${field}.effort`,
+    backendId,
+  );
   return {
     ...(providerId ? { providerId } : {}),
     modelId,
@@ -553,16 +925,11 @@ function assertWorkerTargetSpec(raw: unknown, field: string): WorkerTargetSpec {
       ]),
       field,
     );
-    const providerId = assertNonEmptyTrimmedString(
+    const providerId = assertSafeProviderId(
       raw.providerId,
       `${field}.providerId`,
-      160,
     );
-    const modelId = assertNonEmptyTrimmedString(
-      raw.modelId,
-      `${field}.modelId`,
-      160,
-    );
+    const modelId = assertSafeModelId(raw.modelId, `${field}.modelId`);
     let variant: string | undefined;
     if (raw.variant !== undefined) {
       if (typeof raw.variant !== 'string' || raw.variant.length > 64) {
@@ -654,17 +1021,22 @@ function assertWorkerTargetSpec(raw: unknown, field: string): WorkerTargetSpec {
     ) {
       throw new Error(`Invalid ${field}.approvalPolicy.`);
     }
+    const backendId = raw.backendId as ExternalBackendId;
     const model =
       raw.model !== undefined
-        ? assertExternalWorkerModelSpec(raw.model, `${field}.model`)
+        ? assertExternalWorkerModelSpec(raw.model, `${field}.model`, backendId)
         : undefined;
     const extraArgs =
       raw.extraArgs !== undefined
-        ? assertSafeStringList(raw.extraArgs, `${field}.extraArgs`, 32, 256)
+        ? assertAllowedExtraArgsForBackend(
+            backendId,
+            assertSafeStringList(raw.extraArgs, `${field}.extraArgs`, 32, 256),
+            `${field}.extraArgs`,
+          )
         : undefined;
     const spec: ExternalWorkerTargetSpec = {
       kind: 'external',
-      backendId: raw.backendId as ExternalBackendId,
+      backendId,
       authMode: raw.authMode as AuthMode,
       ...(model ? { model } : {}),
       access: raw.access as WorkerAccessMode,
@@ -963,7 +1335,7 @@ export function assertSwarmStartInput(raw: unknown): SwarmStartInput {
     'profileId',
     128,
   );
-  const model = assertOptionalTrimmedString(raw.model, 'model', 256);
+  const model = assertOptionalQualifiedModelSpec(raw.model, 'model');
   const reasoningEffort = assertOptionalEffortToken(
     raw.reasoningEffort,
     'reasoningEffort',

@@ -1,4 +1,5 @@
 import type { MouseEvent, ReactNode } from 'react';
+import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 
 export interface ListRowProps {
@@ -25,9 +26,12 @@ export function ListRow({
   'aria-label': ariaLabel,
 }: ListRowProps) {
   return (
-    <button
-      type="button"
-      className={cn('row', className)}
+    <Button
+      variant="ghost"
+      className={cn(
+        'tb-list-row h-auto min-h-11 w-full justify-start rounded-md px-3 py-2.5 font-normal',
+        className,
+      )}
       data-testid={testId}
       aria-label={ariaLabel}
       onClick={onClick}
@@ -35,12 +39,18 @@ export function ListRow({
       {leading}
       <div className="min-w-0 flex-1 text-left">
         <div className="flex items-center gap-2">
-          <strong className="truncate">{title}</strong>
+          <strong className="truncate text-sm font-medium text-foreground">
+            {title}
+          </strong>
           {badges}
         </div>
-        {subtitle && <p className="truncate">{subtitle}</p>}
+        {subtitle && (
+          <p className="m-0 truncate text-xs text-muted-foreground">
+            {subtitle}
+          </p>
+        )}
       </div>
       {trailing}
-    </button>
+    </Button>
   );
 }

@@ -72,7 +72,7 @@ export function SwarmDecisionsTab({
                 data-member-scope-id={decisionRecord.swarmMeta.memberId}
                 className="flex flex-col gap-1.5"
               >
-                <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1 text-xs">
                   <Badge variant="outline">
                     蜂群 {decisionRecord.swarmMeta.swarmId}
                   </Badge>
@@ -99,13 +99,13 @@ export function SwarmDecisionsTab({
 
       {resolvedDecisions.length > 0 && (
         <div className="flex flex-col gap-1.5 border-t border-border pt-2">
-          <span className="text-[11px] font-medium text-muted-foreground">
+          <span className="text-xs font-medium text-faint">
             已处理审批记录（{resolvedDecisions.length}）
           </span>
           {resolvedDecisions.map((item) => (
             <div
               key={item.id}
-              className="flex flex-col gap-1 rounded-[9px] border border-border bg-background px-2.5 py-2 text-xs"
+              className="flex flex-col gap-1 rounded-sm border border-border bg-background px-2.5 py-2 text-xs"
             >
               <div className="flex flex-wrap items-center gap-1.5">
                 <strong className="text-foreground">@{item.memberName}</strong>
@@ -123,7 +123,7 @@ export function SwarmDecisionsTab({
                   {DECISION_STATE_LABELS[item.state]}
                 </Badge>
               </div>
-              <code className="break-all whitespace-pre-wrap font-mono text-[11px] text-muted-foreground">
+              <code className="break-all whitespace-pre-wrap font-mono text-xs text-muted-foreground">
                 {item.target}
               </code>
             </div>

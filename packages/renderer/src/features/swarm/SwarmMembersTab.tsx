@@ -99,10 +99,10 @@ export function SwarmMembersTab({
                 animate={MOTION_CARD_ANIMATE}
                 exit={MOTION_CARD_EXIT}
                 transition={resolveTransition(MOTION_CARD_TRANSITION)}
-                className="flex flex-col gap-1.5 rounded-[11px] border border-border bg-background p-2.5 text-xs"
+                className="flex flex-col gap-1.5 rounded-md border border-border bg-background p-3 text-xs"
               >
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <h4 className="m-0 text-[13px] font-semibold text-foreground">
+                  <h4 className="m-0 text-sm font-semibold text-foreground">
                     @{member.name}
                   </h4>
                   <Badge variant="outline">
@@ -124,8 +124,8 @@ export function SwarmMembersTab({
                     <div className="ml-auto flex items-center gap-1">
                       {showStop && (
                         <Button
-                          size="xs"
-                          variant="outline"
+                          size="sm"
+                          variant="secondary"
                           disabled={memberBusy}
                           aria-label={`停止成员 @${member.name}`}
                           data-testid={`swarm-member-stop-${member.id}`}
@@ -137,15 +137,15 @@ export function SwarmMembersTab({
                       )}
                       {showKill && (
                         <Button
-                          size="xs"
+                          size="sm"
                           variant="ghost"
                           disabled={memberBusy}
                           aria-label={`终止成员 @${member.name}`}
                           data-testid={`swarm-member-kill-${member.id}`}
-                          className="text-destructive hover:text-destructive"
+                          className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                           onClick={() => onRequestKillMember(member)}
                         >
-                          <OctagonX className="size-3" aria-hidden="true" />
+                          <OctagonX className="size-3.5" aria-hidden="true" />
                           <span>终止</span>
                         </Button>
                       )}
@@ -153,7 +153,7 @@ export function SwarmMembersTab({
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-muted-foreground">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
                   <span>
                     配置档：
                     <code className="font-mono text-foreground">
@@ -175,10 +175,10 @@ export function SwarmMembersTab({
                 {(member.branch || member.worktreePath) && (
                   <div
                     data-slot="member-worktree-badge"
-                    className="flex items-start gap-1.5 rounded-[8px] border border-border bg-card px-2 py-1.5 font-mono text-[11px] leading-relaxed text-foreground"
+                    className="flex items-start gap-1.5 rounded-sm border border-border bg-card px-2 py-1.5 font-mono text-xs leading-relaxed text-foreground"
                   >
                     <GitBranch
-                      className="mt-0.5 size-3.5 shrink-0 text-primary"
+                      className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
                       aria-hidden="true"
                     />
                     <div className="min-w-0 flex-1 break-all whitespace-pre-wrap">
@@ -195,7 +195,7 @@ export function SwarmMembersTab({
                 {isQueued && (
                   <div
                     data-slot="member-queue-badge"
-                    className="flex flex-wrap items-center gap-1.5 rounded-[8px] border border-warning/40 bg-secondary/75 px-2 py-1.5 text-[11.5px]"
+                    className="flex flex-wrap items-center gap-1.5 rounded-sm border border-warning/40 bg-warning-soft px-2 py-1.5 text-xs"
                   >
                     <Clock
                       className="size-3.5 shrink-0 text-warning"
@@ -215,7 +215,7 @@ export function SwarmMembersTab({
                           <Badge
                             key={bucket}
                             variant="outline"
-                            className="break-all font-mono text-[10.5px]"
+                            className="break-all font-mono text-xs"
                           >
                             {bucket}
                           </Badge>
@@ -228,7 +228,7 @@ export function SwarmMembersTab({
                 {member.lastError && (
                   <div
                     role="alert"
-                    className="flex items-start gap-1.5 rounded-[8px] border border-destructive/40 bg-accent px-2 py-1.5 text-[11.5px] text-destructive"
+                    className="flex items-start gap-1.5 rounded-sm border border-destructive/40 bg-destructive/10 px-2 py-1.5 text-xs text-destructive"
                   >
                     <AlertTriangle
                       className="mt-0.5 size-3.5 shrink-0"

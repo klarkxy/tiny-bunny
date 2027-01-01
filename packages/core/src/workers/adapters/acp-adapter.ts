@@ -48,6 +48,7 @@ import type {
 import { resolveWindowsSafeCommand } from '../process-manager.js';
 import {
   assertSafeExtraArgsForBackend,
+  assertValidModelSpecForBackend,
   buildChildEnvHygienePatch,
   buildTimeoutAbortSignal,
   createJsonRpcStdioBridge,
@@ -104,7 +105,7 @@ export const ACP_BACKEND_DESCRIPTORS: Readonly<
     waitingSlotPolicy: 'release-llm-keep-process',
     supportsDynamicModel: true,
     supportsEffort: true,
-    cliModelFlag: '-m',
+    cliModelFlag: '--model',
   },
   'acp:opencode': {
     backendId: 'acp:opencode',
@@ -508,6 +509,10 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
       this.backendId,
       request.target.extraArgs,
     );
+    const validatedModel = assertValidModelSpecForBackend(
+      this.backendId,
+      request.target.model,
+    );
 
     const rawCommand = this.commandOverride?.command ?? this.descriptor.command;
     const command =
@@ -550,12 +555,11 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
     const baseArgs = this.commandOverride?.baseArgs ?? this.descriptor.baseArgs;
     const spawnArgs: string[] = [...baseArgs];
 
-    // Pass initial model via CLI flag where the ACP backend supports startup flags
+    // Pass initial model via `--flag=value` CLI flag where the ACP backend supports startup flags
     // (critical defense for fragmented `session/set_config_option` / `-32601` adapters like `gemini --acp`).
-    if (this.descriptor.cliModelFlag && request.target.model?.modelId) {
+    if (this.descriptor.cliModelFlag && validatedModel?.modelId) {
       spawnArgs.push(
-        this.descriptor.cliModelFlag,
-        request.target.model.modelId,
+        `${this.descriptor.cliModelFlag}=${validatedModel.modelId}`,
       );
     }
 
@@ -680,8 +684,8 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
     // Only report `effectiveModel` when advertised by the agent, confirmed applied via
     // `set_config_option`/`set_model`, or passed via startup CLI flag (#355 #9).
     let latestModelValue: string | undefined =
-      this.descriptor.cliModelFlag && request.target.model?.modelId
-        ? request.target.model.modelId
+      this.descriptor.cliModelFlag && validatedModel?.modelId
+        ? validatedModel.modelId
         : undefined;
     let latestEffortValue: string | undefined;
     let latestUsage: WorkerRunResult['usage'];
@@ -1350,25 +1354,20 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
           }
         };
 
-        if (request.target.model?.modelId && activeSessionId) {
+        if (validatedModel?.modelId && activeSessionId) {
           const modelOpt = findConfigOption(
             sessionConfigOptions,
             ['model'],
             ['model', 'model_id'],
           );
           if (modelOpt && modelOpt.type === 'select') {
-            const targetVal = resolveModelConfigValue(
-              modelOpt,
-              request.target.model,
-            );
+            const targetVal = resolveModelConfigValue(modelOpt, validatedModel);
             if (modelOpt.currentValue !== targetVal) {
               const status = await trySetConfigOption(modelOpt.id, targetVal);
               if (status === 'applied') {
                 latestModelValue = targetVal;
               } else if (status === 'method_not_found') {
-                await tryLegacySetModelIfAdvertised(
-                  request.target.model.modelId,
-                );
+                await tryLegacySetModelIfAdvertised(validatedModel.modelId);
               }
             }
           } else if (
@@ -1377,40 +1376,37 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
           ) {
             const status = await trySetConfigOption(
               'model',
-              request.target.model.modelId,
+              validatedModel.modelId,
             );
             if (status === 'applied') {
-              latestModelValue = request.target.model.modelId;
+              latestModelValue = validatedModel.modelId;
             } else if (status === 'method_not_found') {
-              await tryLegacySetModelIfAdvertised(request.target.model.modelId);
+              await tryLegacySetModelIfAdvertised(validatedModel.modelId);
             }
           }
         }
 
-        if (request.target.model?.effort && activeSessionId) {
+        if (validatedModel?.effort && activeSessionId) {
           const effortOpt = findConfigOption(
             sessionConfigOptions,
             ['thought_level'],
             ['thought_level', 'effort', 'reasoning_effort', 'reasoning'],
           );
           if (effortOpt && effortOpt.type === 'select') {
-            if (effortOpt.currentValue !== request.target.model.effort) {
+            if (effortOpt.currentValue !== validatedModel.effort) {
               const status = await trySetConfigOption(
                 effortOpt.id,
-                request.target.model.effort,
+                validatedModel.effort,
               );
               if (status === 'applied') {
-                latestEffortValue = request.target.model.effort;
+                latestEffortValue = validatedModel.effort;
               }
             }
           } else if (
             !sessionConfigOptions ||
             sessionConfigOptions.length === 0
           ) {
-            await trySetConfigOption(
-              'thought_level',
-              request.target.model.effort,
-            );
+            await trySetConfigOption('thought_level', validatedModel.effort);
           }
         }
 

@@ -31,9 +31,9 @@ export function SwarmReportNotice({
       <div className="swarm-report-notice-head">
         <Users size={14} aria-hidden="true" />
         <Badge variant="outline">蜂群协作汇报</Badge>
-        <small className="ml-auto text-muted-foreground">
+        <span className="ml-auto text-xs text-faint">
           {message.at.slice(11, 16)}
-        </small>
+        </span>
       </div>
       <div className="swarm-report-notice-body">
         <MarkdownReply text={message.text} />

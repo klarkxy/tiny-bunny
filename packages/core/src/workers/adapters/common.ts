@@ -4,6 +4,7 @@ import path from 'node:path';
 import type {
   AuthMode,
   ExternalBackendId,
+  ExternalWorkerModelSpec,
   ExternalWorkerProbePublic,
   WorkerAccessMode,
 } from '@tiny-bunny/shared-contract';
@@ -11,15 +12,23 @@ import { redactSensitiveText } from '../../server/session-access.js';
 import { HttpError } from '../../server/validation.js';
 import {
   classifyPublicProbeErrorReason,
+  EXTERNAL_BACKEND_SUPPORTED_EFFORTS,
   type ExternalWorkerProbe,
+  isEffortSupportedByExternalBackend,
   isMutatingToolRequest,
+  isValidModelId,
+  isValidProviderId,
+  normalizeReasoningEffort,
   sanitizePublicProbeReason,
+  VALID_WORKER_REASONING_EFFORTS,
+  type WorkerReasoningEffort,
 } from '../contracts.js';
 
 export { isMutatingToolRequest };
 
 import {
   BoundedByteRingBuffer,
+  isAbsolutePathEntryForPlatform,
   type ManagedProcessHandle,
   resolveWindowsSafeCommand,
   type WindowsSafeProcessManager,
@@ -430,7 +439,9 @@ export function detectAgyIdeShimCandidate(
   const delim = process.platform === 'win32' ? ';' : ':';
   for (const dir of pathVar.split(delim)) {
     const clean = dir.trim().replace(/^"|"$/gu, '');
-    if (!clean) continue;
+    if (!clean || !isAbsolutePathEntryForPlatform(clean, process.platform)) {
+      continue;
+    }
     const hit = checkBase(path.join(clean, trimmed));
     if (hit) return hit;
   }
@@ -511,7 +522,13 @@ export async function probeExternalCommand(
       options.cwd,
     );
     resolvedExecutable = resolved.resolvedExecutable;
-    if (!isExistingFile(resolved.resolvedExecutable)) {
+    if (
+      !isAbsolutePathEntryForPlatform(
+        resolved.resolvedExecutable,
+        process.platform,
+      ) ||
+      !isExistingFile(resolved.resolvedExecutable)
+    ) {
       return {
         backendId: options.backendId,
         available: false,
@@ -1422,40 +1439,126 @@ export function resolveEffectiveAccess(
     : 'read-write';
 }
 
-const CLAUDE_FORBIDDEN_EXTRA_FLAGS = new Set([
-  '--no-bare',
-  '--dangerously-skip-permissions',
-  '--allow-dangerously-skip-permissions',
-  '--permission-mode',
-  '--permission-prompt-tool',
-  '--allowedtools',
-  '--allowed-tools',
-  '--disallowedtools',
-  '--disallowed-tools',
-  '--tools',
+const CLAUDE_ALLOWED_BOOLEAN_FLAGS = new Set<string>([
+  '--strict-mcp-config',
+  '--no-session-persistence',
+  '--disable-slash-commands',
 ]);
 
-const CODEX_FORBIDDEN_EXTRA_FLAGS = new Set([
-  '--dangerously-bypass-approvals-and-sandbox',
-  '--yolo',
-  '--full-auto',
-  '--sandbox',
-  '-s',
-  '--ask-for-approval',
-  '-a',
-]);
+const GEMINI_ALLOWED_BOOLEAN_FLAGS = new Set<string>(['--sandbox']);
 
-const CODEX_FORBIDDEN_CONFIG_PREFIXES = [
-  'sandbox_mode',
-  'approval_policy',
-  'windows.sandbox',
-] as const;
-
-const GEMINI_FORBIDDEN_EXTRA_FLAGS = new Set([
-  '--yolo',
-  '-y',
-  '--approval-mode',
+const STRICT_POSITIVE_DECIMAL_RE = /^(?:\d+(?:\.\d+)?|\.\d+)$/u;
+const CODEX_CANONICAL_CONFIG_KEY_RE = /^[a-z0-9_]+(?:\.[a-z0-9_]+)*$/u;
+const CODEX_ALLOWED_REASONING_SUMMARIES = new Set<string>([
+  'auto',
+  'concise',
+  'detailed',
+  'none',
 ]);
+const CODEX_ALLOWED_VERBOSITIES = new Set<string>(['low', 'medium', 'high']);
+
+function parsePositiveBudgetString(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!STRICT_POSITIVE_DECIMAL_RE.test(trimmed)) return undefined;
+  const val = Number(trimmed);
+  return Number.isFinite(val) && val > 0 && val <= 10_000 ? val : undefined;
+}
+
+/**
+ * Validates an optional USD max-budget cap (e.g. `claudeDefaultMaxBudgetUsd` / `defaultMaxBudgetUsd`).
+ * Rejects non-finite, zero, negative, or oversized (`> 10000`) values while allowing `undefined`.
+ */
+export function validateOptionalMaxBudgetUsd(
+  value: number | undefined,
+  field = 'defaultMaxBudgetUsd',
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value <= 0 ||
+    value > 10_000
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${field} must be a finite positive number <= 10000.`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Defense-in-depth validator for external adapter `target.model` (`modelId`, `providerId`, `effort`).
+ * Ensures neither model nor effort can start with `-` or smuggle whitespace/control chars,
+ * and enforces the strict effort enum trimmed to the backend's supported subset.
+ */
+export function assertValidModelSpecForBackend(
+  backendId: ExternalBackendId,
+  model: ExternalWorkerModelSpec | undefined,
+):
+  | {
+      readonly providerId?: string;
+      readonly modelId: string;
+      readonly variant?: string;
+      readonly effort?: WorkerReasoningEffort;
+    }
+  | undefined {
+  if (!model) return undefined;
+  const modelId = typeof model.modelId === 'string' ? model.modelId.trim() : '';
+  if (!modelId || !isValidModelId(modelId)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `Invalid target.model.modelId "${String(model.modelId)}": must not start with "-" and must contain only safe identifier characters.`,
+    );
+  }
+  let providerId: string | undefined;
+  if (model.providerId !== undefined) {
+    const trimmedProvider =
+      typeof model.providerId === 'string' ? model.providerId.trim() : '';
+    if (!trimmedProvider || !isValidProviderId(trimmedProvider)) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Invalid target.model.providerId "${String(model.providerId)}": must not start with "-" and must contain only safe identifier characters.`,
+      );
+    }
+    providerId = trimmedProvider;
+  }
+  let effort: WorkerReasoningEffort | undefined;
+  if (model.effort !== undefined) {
+    if (typeof model.effort !== 'string') {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Invalid target.model.effort: expected one of ${VALID_WORKER_REASONING_EFFORTS.join(', ')}.`,
+      );
+    }
+    const normalized = normalizeReasoningEffort(model.effort);
+    if (!normalized) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Invalid target.model.effort "${model.effort}": expected one of ${VALID_WORKER_REASONING_EFFORTS.join(', ')}.`,
+      );
+    }
+    if (!isEffortSupportedByExternalBackend(backendId, normalized)) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Unsupported target.model.effort "${normalized}" for backend "${backendId}": supported values are ${EXTERNAL_BACKEND_SUPPORTED_EFFORTS[backendId].join(', ')}.`,
+      );
+    }
+    effort = normalized;
+  }
+  return {
+    ...(providerId ? { providerId } : {}),
+    modelId,
+    ...(model.variant !== undefined ? { variant: model.variant } : {}),
+    ...(effort ? { effort } : {}),
+  };
+}
 
 function parseTomlStringArrayLiteral(
   rawVal: string,
@@ -1506,151 +1609,256 @@ function parseTomlStringArrayLiteral(
   return items;
 }
 
+/**
+ * Strictly parses a simple TOML string literal (`"..."` / `'...'`) or bare identifier token.
+ * Rejects mismatched quotes, embedded quotes/escapes, inline tables, or extra trailing tokens.
+ */
+function parseTomlSimpleScalar(rawVal: string): string | undefined {
+  const trimmed = rawVal.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
+    const quote = trimmed[0];
+    if (trimmed.length < 2 || trimmed[trimmed.length - 1] !== quote) {
+      return undefined;
+    }
+    const inner = trimmed.slice(1, -1);
+    if (inner.includes(quote) || (quote === '"' && inner.includes('\\'))) {
+      return undefined;
+    }
+    return inner;
+  }
+  if (/^[a-z0-9_-]+$/iu.test(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
+
 const SAFE_EXACT_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 
 /**
- * Allows strictly tightening `shell_environment_policy.*` overrides while rejecting any
- * weakening, wildcard widening, quoted/bracketed key syntax bypasses, or unverifiable table overrides.
+ * Strict allowlist validator for Codex `-c` / `--config` TOML overrides (WP-A3).
+ * Rejects quoted/bracketed/spaced TOML key paths and permits ONLY explicitly allowlisted
+ * canonical keys with strictly validated values (including tightening-only `shell_environment_policy.*`).
  */
-function isForbiddenShellEnvironmentPolicyOverride(
-  normalizedKey: string,
-  rawVal: string | undefined,
-): boolean {
-  if (normalizedKey === 'shell_environment_policy') {
-    return true;
-  }
-  // Catch any variant targeting `shell_environment_policy` (including bracketed/quoted forms like
-  // `shell_environment_policy["inherit"]` or `shell_environment_policy."inherit"`).
-  if (
-    normalizedKey.startsWith('shell_environment_policy') &&
-    !/^[a-z0-9_]/u.test(
-      normalizedKey.slice(
-        'shell_environment_policy'.length,
-        'shell_environment_policy'.length + 1,
-      ),
-    )
-  ) {
-    if (!normalizedKey.startsWith('shell_environment_policy.')) {
-      return true;
-    }
-  } else {
-    return false;
-  }
-  if (rawVal === undefined) {
-    return true;
-  }
-  const subKey = normalizedKey.slice('shell_environment_policy.'.length);
-  const unquotedLower = rawVal
-    .trim()
-    .replace(/^["']|["']$/gu, '')
-    .trim()
-    .toLowerCase();
-
-  if (subKey === 'inherit') {
-    return unquotedLower !== 'none' && unquotedLower !== 'core';
-  }
-  if (subKey === 'ignore_default_excludes') {
-    return unquotedLower !== 'false';
-  }
-  if (subKey === 'exclude') {
-    const items = parseTomlStringArrayLiteral(rawVal);
-    return !items || items.length === 0 || items.some((s) => !s.trim());
-  }
-  if (subKey === 'include_only') {
-    // Require explicit non-empty exact env var names (reject `[]`, `["*"]`, or wildcard widening).
-    const items = parseTomlStringArrayLiteral(rawVal);
-    return (
-      !items ||
-      items.length === 0 ||
-      items.some((s) => !SAFE_EXACT_ENV_NAME_RE.test(s))
-    );
-  }
-  // Fail closed on `set.*`, `experimental_use_profile`, quoted subkeys, or any unknown subkey.
-  return true;
-}
-
-function isForbiddenCodexConfigOverride(rawValue: string): boolean {
+function isAllowedCodexConfigOverride(rawValue: string): boolean {
   const trimmed = rawValue.trim();
   const eqIdx = trimmed.indexOf('=');
-  const rawKey = eqIdx >= 0 ? trimmed.slice(0, eqIdx) : trimmed;
-  const rawVal = eqIdx >= 0 ? trimmed.slice(eqIdx + 1) : undefined;
-  const normalizedKey = rawKey.trim().toLowerCase().replace(/\s+/gu, '');
+  if (eqIdx <= 0) return false;
 
+  const rawKey = trimmed.slice(0, eqIdx).trim();
+  const rawVal = trimmed.slice(eqIdx + 1).trim();
+  if (!rawKey || !rawVal) return false;
+
+  // Reject any quotes, brackets, braces, backslashes, or internal whitespace in TOML key paths.
   if (
-    CODEX_FORBIDDEN_CONFIG_PREFIXES.some(
-      (prefix) =>
-        normalizedKey === prefix || normalizedKey.startsWith(`${prefix}.`),
-    )
+    /["'[\]{}\\\s]/u.test(rawKey) ||
+    !CODEX_CANONICAL_CONFIG_KEY_RE.test(rawKey)
   ) {
-    return true;
+    return false;
   }
 
-  return isForbiddenShellEnvironmentPolicyOverride(normalizedKey, rawVal);
+  switch (rawKey) {
+    case 'shell_environment_policy.inherit': {
+      const scalar = parseTomlSimpleScalar(rawVal)?.toLowerCase();
+      return scalar === 'none' || scalar === 'core';
+    }
+    case 'shell_environment_policy.ignore_default_excludes': {
+      return rawVal.toLowerCase() === 'false';
+    }
+    case 'shell_environment_policy.exclude': {
+      const items = parseTomlStringArrayLiteral(rawVal);
+      return Boolean(
+        items && items.length > 0 && items.every((s) => s.trim().length > 0),
+      );
+    }
+    case 'shell_environment_policy.include_only': {
+      const items = parseTomlStringArrayLiteral(rawVal);
+      return Boolean(
+        items &&
+          items.length > 0 &&
+          items.every((s) => SAFE_EXACT_ENV_NAME_RE.test(s)),
+      );
+    }
+    case 'model_reasoning_effort': {
+      const scalar = parseTomlSimpleScalar(rawVal);
+      return (
+        scalar !== undefined && normalizeReasoningEffort(scalar) !== undefined
+      );
+    }
+    case 'model_reasoning_summary': {
+      const scalar = parseTomlSimpleScalar(rawVal)?.toLowerCase();
+      return (
+        scalar !== undefined && CODEX_ALLOWED_REASONING_SUMMARIES.has(scalar)
+      );
+    }
+    case 'model_verbosity': {
+      const scalar = parseTomlSimpleScalar(rawVal)?.toLowerCase();
+      return scalar !== undefined && CODEX_ALLOWED_VERBOSITIES.has(scalar);
+    }
+    case 'hide_agent_reasoning':
+    case 'show_raw_agent_reasoning': {
+      const lower = rawVal.toLowerCase();
+      return lower === 'true' || lower === 'false';
+    }
+    default:
+      return false;
+  }
+}
+
+function throwForbiddenExtraArg(
+  backendId: ExternalBackendId,
+  detail: string,
+): never {
+  throw new HttpError(
+    403,
+    'FORBIDDEN_EXTRA_ARG',
+    `External worker extraArg ${detail} is not permitted by the "${backendId}" allowlist.`,
+  );
+}
+
+function assertSafeExtraArgString(arg: unknown): string {
+  if (
+    typeof arg !== 'string' ||
+    arg.length === 0 ||
+    arg.includes('\0') ||
+    arg.includes('\r') ||
+    arg.includes('\n')
+  ) {
+    throw new HttpError(
+      400,
+      'INVALID_EXTRA_ARG',
+      'External worker extraArgs must contain safe single-line strings.',
+    );
+  }
+  return arg;
 }
 
 /**
- * Validates user-configured `extraArgs` and blocks privilege/sandbox/approval bypass flags
- * per backend family so `access="read"` and host approval policies cannot be overridden.
+ * Validates user-configured `extraArgs` against a strict per-backend allowlist for the
+ * 5 retained external adapters (`acp:agy`, `acp:gemini`, `acp:opencode`,
+ * `native:codex-app-server`, `native:claude-sdk`) so privilege/sandbox/profile/MCP/config
+ * bypass flags and unknown options are always rejected fail-closed (WP-A3).
  */
 export function assertSafeExtraArgsForBackend(
   backendId: ExternalBackendId,
   extraArgs: readonly string[] | undefined,
 ): readonly string[] {
-  const isClaude = isClaudeBackendId(backendId);
-  const isCodex = backendId === 'native:codex-app-server';
-  const isGemini = backendId === 'acp:gemini';
-
-  const forbiddenFlags = isClaude
-    ? CLAUDE_FORBIDDEN_EXTRA_FLAGS
-    : isCodex
-      ? CODEX_FORBIDDEN_EXTRA_FLAGS
-      : isGemini
-        ? GEMINI_FORBIDDEN_EXTRA_FLAGS
-        : undefined;
-
-  const validated = assertValidExtraArgs(extraArgs, forbiddenFlags);
-  if (!isCodex || validated.length === 0) {
-    return validated;
+  if (!extraArgs || extraArgs.length === 0) {
+    return [];
   }
+  const out: string[] = [];
 
-  for (let i = 0; i < validated.length; i += 1) {
-    const arg = validated[i] ?? '';
-    const lower = arg.toLowerCase();
-    if (lower === '-c' || lower === '--config') {
-      const nextVal = validated[i + 1] ?? '';
-      if (isForbiddenCodexConfigOverride(nextVal)) {
-        throw new HttpError(
-          403,
-          'FORBIDDEN_EXTRA_ARG',
-          `External worker config override "${arg} ${nextVal}" is forbidden by sandbox/approval policy.`,
-        );
+  switch (backendId) {
+    case 'native:codex-app-server': {
+      for (let i = 0; i < extraArgs.length; i += 1) {
+        const arg = assertSafeExtraArgString(extraArgs[i]);
+        if (arg === '-c' || arg === '--config') {
+          if (i + 1 >= extraArgs.length) {
+            throwForbiddenExtraArg(backendId, `"${arg}" (missing value)`);
+          }
+          const nextVal = assertSafeExtraArgString(extraArgs[i + 1]);
+          if (!isAllowedCodexConfigOverride(nextVal)) {
+            throwForbiddenExtraArg(backendId, `"${arg} ${nextVal}"`);
+          }
+          out.push(arg, nextVal);
+          i += 1;
+          continue;
+        }
+        if (arg.startsWith('-c=') || arg.startsWith('--config=')) {
+          const val = arg.slice(arg.indexOf('=') + 1);
+          if (!isAllowedCodexConfigOverride(val)) {
+            throwForbiddenExtraArg(backendId, `"${arg}"`);
+          }
+          out.push(arg);
+          continue;
+        }
+        if (arg.startsWith('-c') && arg.length > 2) {
+          const val = arg.slice(2);
+          if (!isAllowedCodexConfigOverride(val)) {
+            throwForbiddenExtraArg(backendId, `"${arg}"`);
+          }
+          out.push(arg);
+          continue;
+        }
+        throwForbiddenExtraArg(backendId, `"${arg}"`);
       }
-      continue;
+      return out;
     }
-    if (lower.startsWith('-c=') || lower.startsWith('--config=')) {
-      const val = arg.slice(arg.indexOf('=') + 1);
-      if (isForbiddenCodexConfigOverride(val)) {
-        throw new HttpError(
-          403,
-          'FORBIDDEN_EXTRA_ARG',
-          `External worker config override "${arg}" is forbidden by sandbox/approval policy.`,
-        );
+
+    case 'native:claude-sdk': {
+      for (let i = 0; i < extraArgs.length; i += 1) {
+        const arg = assertSafeExtraArgString(extraArgs[i]);
+        if (CLAUDE_ALLOWED_BOOLEAN_FLAGS.has(arg)) {
+          out.push(arg);
+          continue;
+        }
+        if (arg === '--max-budget-usd') {
+          if (i + 1 >= extraArgs.length) {
+            throwForbiddenExtraArg(backendId, `"${arg}" (missing value)`);
+          }
+          const nextVal = assertSafeExtraArgString(extraArgs[i + 1]);
+          if (parsePositiveBudgetString(nextVal) === undefined) {
+            throwForbiddenExtraArg(backendId, `"${arg} ${nextVal}"`);
+          }
+          out.push(arg, nextVal);
+          i += 1;
+          continue;
+        }
+        if (arg.startsWith('--max-budget-usd=')) {
+          const val = arg.slice('--max-budget-usd='.length);
+          if (parsePositiveBudgetString(val) === undefined) {
+            throwForbiddenExtraArg(backendId, `"${arg}"`);
+          }
+          out.push(arg);
+          continue;
+        }
+        if (arg === '--fallback-model') {
+          if (i + 1 >= extraArgs.length) {
+            throwForbiddenExtraArg(backendId, `"${arg}" (missing value)`);
+          }
+          const nextVal = assertSafeExtraArgString(extraArgs[i + 1]);
+          if (!isValidModelId(nextVal)) {
+            throwForbiddenExtraArg(backendId, `"${arg} ${nextVal}"`);
+          }
+          out.push(arg, nextVal);
+          i += 1;
+          continue;
+        }
+        if (arg.startsWith('--fallback-model=')) {
+          const val = arg.slice('--fallback-model='.length);
+          if (!isValidModelId(val)) {
+            throwForbiddenExtraArg(backendId, `"${arg}"`);
+          }
+          out.push(arg);
+          continue;
+        }
+        throwForbiddenExtraArg(backendId, `"${arg}"`);
       }
-      continue;
+      return out;
     }
-    if (lower.startsWith('-c') && arg.length > 2) {
-      const val = arg.slice(2);
-      if (isForbiddenCodexConfigOverride(val)) {
-        throw new HttpError(
-          403,
-          'FORBIDDEN_EXTRA_ARG',
-          `External worker config override "${arg}" is forbidden by sandbox/approval policy.`,
-        );
+
+    case 'acp:gemini': {
+      for (const rawArg of extraArgs) {
+        const arg = assertSafeExtraArgString(rawArg);
+        if (!GEMINI_ALLOWED_BOOLEAN_FLAGS.has(arg)) {
+          throwForbiddenExtraArg(backendId, `"${arg}"`);
+        }
+        out.push(arg);
       }
+      return out;
+    }
+
+    case 'acp:agy':
+    case 'acp:opencode': {
+      const first = assertSafeExtraArgString(extraArgs[0]);
+      return throwForbiddenExtraArg(backendId, `"${first}"`);
+    }
+
+    default: {
+      const first = assertSafeExtraArgString(extraArgs[0]);
+      return throwForbiddenExtraArg(backendId, `"${first}"`);
     }
   }
-
-  return validated;
 }
 
 export function assertValidExtraArgs(
@@ -1659,20 +1867,8 @@ export function assertValidExtraArgs(
 ): readonly string[] {
   if (!extraArgs || extraArgs.length === 0) return [];
   const out: string[] = [];
-  for (const arg of extraArgs) {
-    if (
-      typeof arg !== 'string' ||
-      arg.length === 0 ||
-      arg.includes('\0') ||
-      arg.includes('\r') ||
-      arg.includes('\n')
-    ) {
-      throw new HttpError(
-        400,
-        'INVALID_EXTRA_ARG',
-        'External worker extraArgs must contain safe single-line strings.',
-      );
-    }
+  for (const rawArg of extraArgs) {
+    const arg = assertSafeExtraArgString(rawArg);
     if (forbiddenFlags) {
       const flagHead = arg.split('=')[0]?.toLowerCase() ?? '';
       if (forbiddenFlags.has(flagHead)) {

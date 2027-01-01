@@ -989,24 +989,24 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       {/* 1. 8-Dim Concurrency Occupancy Watermarks & Editable Limits */}
       <section
         data-section="occupancy-concurrency"
-        className="flex flex-col gap-2.5 rounded-[12px] border border-border bg-background p-3"
+        className="flex flex-col gap-3 rounded-md border border-border bg-background p-3"
       >
         <div className="flex items-center gap-2">
           <Activity
-            className="size-4 shrink-0 text-primary"
+            className="size-4 shrink-0 text-muted-foreground"
             aria-hidden="true"
           />
-          <h3 className="m-0 text-[13px] font-semibold text-foreground">
+          <h3 className="m-0 text-sm font-semibold text-foreground">
             8 维并发水位与配额
           </h3>
           <Button
-            size="xs"
+            size="sm"
             variant="ghost"
             className="ml-auto"
             onClick={() => void refreshAll()}
           >
             <RefreshCw
-              className={cn('size-3', loading && 'animate-spin')}
+              className={cn('size-3.5', loading && 'animate-spin')}
               aria-hidden="true"
             />
             <span>刷新</span>
@@ -1016,11 +1016,11 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
         {/* Global Watermark Strip */}
         <div
           data-slot="global-occupancy"
-          className="flex flex-col gap-1.5 rounded-[10px] border border-border bg-card p-2.5"
+          className="flex flex-col gap-1.5 rounded-sm border border-border bg-card p-2.5"
         >
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="font-medium text-foreground">全局并发</span>
-            <span className="font-mono text-xs font-semibold text-primary">
+            <span className="font-mono text-xs font-semibold text-foreground">
               <AnimatedNumber value={globalEffectiveActive} /> /{' '}
               <AnimatedNumber value={globalLimit} />
             </span>
@@ -1030,7 +1030,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 <AnimatedNumber value={occupancy?.globalMirroredActive ?? 0} />
               </Badge>
             )}
-            <span className="ml-auto flex items-center gap-2 text-[11.5px] text-muted-foreground">
+            <span className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
               <span>
                 排队 <AnimatedNumber value={occupancy?.queuedCount ?? 0} />
               </span>
@@ -1053,7 +1053,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
           {DIMENSION_ORDER.map((dim) => (
             <Badge
               key={dim}
-              variant={presentDimensions.has(dim) ? 'default' : 'secondary'}
+              variant={presentDimensions.has(dim) ? 'outline' : 'secondary'}
               data-concurrency-dim={dim}
             >
               {DIMENSION_LABELS[dim]}
@@ -1078,16 +1078,16 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                   key={bucket.bucketKey}
                   data-bucket-key={bucket.bucketKey}
                   data-bucket-dimension={bucket.dimension}
-                  className="flex flex-col gap-1 rounded-[9px] border border-border bg-card px-2.5 py-2 text-xs"
+                  className="flex flex-col gap-1 rounded-sm border border-border bg-card px-2.5 py-2 text-xs"
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Badge variant="outline">
                       {DIMENSION_LABELS[bucket.dimension]}
                     </Badge>
-                    <code className="min-w-0 flex-1 break-all font-mono text-[11.5px] text-foreground">
+                    <code className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">
                       {bucket.bucketKey}
                     </code>
-                    <span className="shrink-0 font-mono text-[11.5px] font-medium">
+                    <span className="shrink-0 font-mono text-xs font-medium">
                       <AnimatedNumber value={effActive} /> /{' '}
                       <AnimatedNumber value={bucket.limit} />
                     </span>
@@ -1123,13 +1123,13 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
             <div
               data-slot="concurrency-load-required"
               role="status"
-              className="rounded-[8px] border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-[11.5px] text-foreground"
+              className="rounded-sm border border-warning/40 bg-warning-soft px-2.5 py-1.5 text-xs text-foreground"
             >
               当前并发配置尚未加载成功，已锁定保存操作以防覆盖既有配额，请先点击「刷新」重试。
             </div>
           )}
           <div className="grid grid-cols-3 gap-2">
-            <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+            <label className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
               <span>全局并发 (1–32)</span>
               <input
                 type="number"
@@ -1137,7 +1137,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 max={32}
                 aria-label="全局并发上限"
                 disabled={!concurrencyReady}
-                className="w-full rounded-[8px] border border-border bg-card px-2 py-1 text-xs text-foreground disabled:opacity-50"
+                className="tb-input h-7 text-xs"
                 value={globalMaxDraft}
                 onChange={(e) => {
                   concurrencyDirtyRef.current = true;
@@ -1145,7 +1145,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 }}
               />
             </label>
-            <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+            <label className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
               <span>外部进程池 (1–32)</span>
               <input
                 type="number"
@@ -1153,7 +1153,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 max={32}
                 aria-label="外部进程池上限"
                 disabled={!concurrencyReady}
-                className="w-full rounded-[8px] border border-border bg-card px-2 py-1 text-xs text-foreground disabled:opacity-50"
+                className="tb-input h-7 text-xs"
                 value={externalPoolMaxDraft}
                 onChange={(e) => {
                   concurrencyDirtyRef.current = true;
@@ -1161,7 +1161,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 }}
               />
             </label>
-            <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+            <label className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
               <span>空闲回收 (秒)</span>
               <input
                 type="number"
@@ -1169,7 +1169,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 max={3600}
                 aria-label="外部进程空闲回收秒数"
                 disabled={!concurrencyReady}
-                className="w-full rounded-[8px] border border-border bg-card px-2 py-1 text-xs text-foreground disabled:opacity-50"
+                className="tb-input h-7 text-xs"
                 value={externalIdleSecDraft}
                 onChange={(e) => {
                   concurrencyDirtyRef.current = true;
@@ -1180,30 +1180,35 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
           </div>
 
           <Collapsible open={capsOpen} onOpenChange={setCapsOpen}>
-            <CollapsibleTrigger
-              type="button"
-              className="flex h-7 min-h-7 w-full items-center justify-start gap-1.5 rounded-[8px] bg-secondary/70 px-2 text-xs text-muted-foreground hover:bg-secondary hover:text-foreground"
-            >
-              <ChevronRight
-                className={cn(
-                  'size-3.5 shrink-0 transition-transform',
-                  capsOpen && 'rotate-90',
-                )}
-                aria-hidden="true"
-              />
-              <span>
-                细粒度分桶上限（backend / adapter / provider / model / profile）
-              </span>
+            <CollapsibleTrigger asChild>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="w-full justify-start bg-secondary/70 px-2 text-muted-foreground hover:bg-secondary hover:text-foreground"
+              >
+                <ChevronRight
+                  className={cn(
+                    'size-3.5 shrink-0 transition-transform',
+                    capsOpen && 'rotate-90',
+                  )}
+                  aria-hidden="true"
+                />
+                <span>
+                  细粒度分桶上限（backend / adapter / provider / model /
+                  profile）
+                </span>
+              </Button>
             </CollapsibleTrigger>
-            <CollapsibleContent className="mt-2 flex flex-col gap-2 rounded-[9px] border border-border bg-card p-2.5">
+            <CollapsibleContent className="mt-2 flex flex-col gap-2 rounded-sm border border-border bg-card p-2.5">
               <div className="flex flex-wrap items-center gap-1.5">
                 <Select
                   value={capCategory}
                   onValueChange={(v) => setCapCategory(v as CapCategoryKey)}
                 >
                   <SelectTrigger
+                    size="sm"
                     aria-label="选择分桶维度"
-                    className="h-7 min-w-[155px] text-xs"
+                    className="min-w-40"
                   >
                     <SelectValue />
                   </SelectTrigger>
@@ -1223,7 +1228,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                   type="text"
                   aria-label="分桶键名"
                   placeholder="如 native:claude-sdk 或 *:local-cli-session"
-                  className="min-w-[140px] flex-1 rounded-[8px] border border-border bg-background px-2 py-1 text-xs text-foreground"
+                  className="tb-input h-7 min-w-36 flex-1 text-xs"
                   value={capKeyInput}
                   onChange={(e) => setCapKeyInput(e.target.value)}
                 />
@@ -1232,17 +1237,17 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                   min={1}
                   max={32}
                   aria-label="分桶上限值"
-                  className="w-14 rounded-[8px] border border-border bg-background px-2 py-1 text-xs text-foreground"
+                  className="tb-input h-7 w-14 text-xs"
                   value={capLimitInput}
                   onChange={(e) => setCapLimitInput(e.target.value)}
                 />
                 <Button
-                  size="xs"
+                  size="sm"
                   variant="secondary"
                   disabled={!concurrencyReady || savingConcurrency}
                   onClick={handleAddBucketCap}
                 >
-                  <Plus className="size-3" aria-hidden="true" />
+                  <Plus className="size-3.5" aria-hidden="true" />
                   <span>设置</span>
                 </Button>
               </div>
@@ -1254,19 +1259,22 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                     if (entries.length === 0) return null;
                     return (
                       <div key={cat} className="flex flex-col gap-1">
-                        <span className="text-[11px] font-medium text-muted-foreground">
+                        <span className="text-xs font-medium text-faint">
                           {CAP_CATEGORY_LABELS[cat]}
                         </span>
                         <div className="flex flex-wrap gap-1.5">
                           {entries.map(([key, limit]) => (
                             <span
                               key={`${cat}:${key}`}
-                              className="inline-flex items-center gap-1 rounded-full border border-border bg-background py-0.5 pr-0.5 pl-2 text-[11px]"
+                              className="inline-flex items-center gap-1 rounded-full border border-border bg-background py-0.5 pr-0.5 pl-2 text-xs"
                             >
                               <code className="font-mono">{key}</code>
-                              <strong className="text-primary">{limit}</strong>
-                              <button
-                                type="button"
+                              <strong className="text-foreground">
+                                {limit}
+                              </strong>
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
                                 aria-label={`移除上限 ${key}`}
                                 disabled={
                                   !concurrencyReady || savingConcurrency
@@ -1275,7 +1283,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                                 onClick={() => handleRemoveBucketCap(cat, key)}
                               >
                                 ×
-                              </button>
+                              </Button>
                             </span>
                           ))}
                         </div>
@@ -1290,7 +1298,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <Button
               size="sm"
-              variant="default"
+              variant="secondary"
               disabled={concurrencySaveDisabled}
               onClick={() => void handleSaveConcurrency()}
             >
@@ -1309,9 +1317,10 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 }}
               >
                 <SelectTrigger
+                  size="sm"
                   aria-label="路由策略模式"
                   disabled={routingControlsDisabled}
-                  className="h-7 min-w-[140px] text-xs"
+                  className="min-w-36"
                 >
                   <SelectValue />
                 </SelectTrigger>
@@ -1353,18 +1362,21 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       {/* 2. Worker Profiles (Auto-projected Built-in + Custom Multi-Model / External ACP) */}
       <section
         data-section="worker-profiles"
-        className="flex flex-col gap-2 rounded-[12px] border border-border bg-background p-3"
+        className="flex flex-col gap-2 rounded-md border border-border bg-background p-3"
       >
         <div className="flex items-center gap-2">
-          <Cpu className="size-4 shrink-0 text-primary" aria-hidden="true" />
-          <h3 className="m-0 text-[13px] font-semibold text-foreground">
+          <Cpu
+            className="size-4 shrink-0 text-muted-foreground"
+            aria-hidden="true"
+          />
+          <h3 className="m-0 text-sm font-semibold text-foreground">
             工作器配置档
           </h3>
           {bridge.updateWorkerProfiles && (
             <Button
               ref={newProfileTriggerRef}
-              size="xs"
-              variant="soft"
+              size="sm"
+              variant="secondary"
               className="ml-auto"
               disabled={savingProfiles || !profilesReady}
               onClick={(event) => {
@@ -1376,7 +1388,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 setEditorOpen((prev) => !prev);
               }}
             >
-              <Plus className="size-3" aria-hidden="true" />
+              <Plus className="size-3.5" aria-hidden="true" />
               <span>新建配置档</span>
             </Button>
           )}
@@ -1386,7 +1398,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
           <div
             data-slot="profiles-load-required"
             role="status"
-            className="rounded-[8px] border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-[11.5px] text-foreground"
+            className="rounded-sm border border-warning/40 bg-warning-soft px-2.5 py-1.5 text-xs text-foreground"
           >
             当前工作器配置档尚未加载成功，已锁定新建与路由策略修改以防覆盖既有配置，请先点击「刷新」重试。
           </div>
@@ -1395,10 +1407,10 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
         {editorOpen && (
           <div
             data-slot="profile-editor"
-            className="flex flex-col gap-2 rounded-[10px] border border-primary/50 bg-card p-2.5 text-xs"
+            className="flex flex-col gap-2 rounded-md border border-line-strong bg-card p-3 text-xs"
           >
             <div className="grid grid-cols-2 gap-2">
-              <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+              <label className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
                 <span>配置档 ID</span>
                 <input
                   ref={
@@ -1408,14 +1420,14 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                   aria-label="配置档 ID"
                   placeholder="如 gemini-pro-reviewer"
                   disabled={profileDraft.isEditing}
-                  className="w-full rounded-[8px] border border-border bg-background px-2 py-1 text-xs text-foreground"
+                  className="tb-input h-7 text-xs"
                   value={profileDraft.id}
                   onChange={(e) =>
                     setProfileDraft((p) => ({ ...p, id: e.target.value }))
                   }
                 />
               </label>
-              <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+              <label className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
                 <span>显示名称</span>
                 <input
                   ref={
@@ -1424,7 +1436,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                   type="text"
                   aria-label="配置档名称"
                   placeholder="如 Gemini 审查专员"
-                  className="w-full rounded-[8px] border border-border bg-background px-2 py-1 text-xs text-foreground"
+                  className="tb-input h-7 text-xs"
                   value={profileDraft.name}
                   onChange={(e) =>
                     setProfileDraft((p) => ({ ...p, name: e.target.value }))
@@ -1433,13 +1445,13 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
               </label>
             </div>
 
-            <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+            <label className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
               <span>说明（可选，最多 280 字）</span>
               <input
                 type="text"
                 aria-label="配置档描述"
                 placeholder="如 专用于只读安全与性能审查"
-                className="w-full rounded-[8px] border border-border bg-background px-2 py-1 text-xs text-foreground"
+                className="tb-input h-7 text-xs"
                 value={profileDraft.description}
                 onChange={(e) =>
                   setProfileDraft((p) => ({
@@ -1451,14 +1463,12 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
             </label>
 
             <div className="grid grid-cols-3 gap-2">
-              <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+              <div className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
                 <span>目标类型</span>
-                <select
-                  aria-label="目标类型"
-                  className="ml-0 w-full max-w-none text-xs"
+                <Select
                   value={profileDraft.targetKind}
-                  onChange={(e) => {
-                    const nextKind = e.target.value as 'builtin' | 'external';
+                  onValueChange={(next) => {
+                    const nextKind = next as 'builtin' | 'external';
                     setProfileDraft((p) => ({
                       ...p,
                       targetKind: nextKind,
@@ -1466,65 +1476,88 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                     }));
                   }}
                 >
-                  <option value="builtin">内置模型</option>
-                  <option value="external">外部 ACP/CLI</option>
-                </select>
-              </label>
-              <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+                  <SelectTrigger
+                    size="sm"
+                    aria-label="目标类型"
+                    className="w-full"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="builtin">内置模型</SelectItem>
+                    <SelectItem value="external">外部 ACP/CLI</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
                 <span>角色偏好</span>
-                <select
-                  aria-label="角色偏好"
-                  className="ml-0 w-full max-w-none text-xs"
+                <Select
                   value={profileDraft.roleHint}
-                  onChange={(e) =>
+                  onValueChange={(next) =>
                     setProfileDraft((p) => ({
                       ...p,
-                      roleHint: e.target.value as WorkerRoleHint,
+                      roleHint: next as WorkerRoleHint,
                     }))
                   }
                 >
-                  {(Object.keys(ROLE_HINT_LABELS) as WorkerRoleHint[]).map(
-                    (hint) => (
-                      <option key={hint} value={hint}>
-                        {ROLE_HINT_LABELS[hint]}
-                      </option>
-                    ),
-                  )}
-                </select>
-              </label>
-              <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+                  <SelectTrigger
+                    size="sm"
+                    aria-label="角色偏好"
+                    className="w-full"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {(Object.keys(ROLE_HINT_LABELS) as WorkerRoleHint[]).map(
+                      (hint) => (
+                        <SelectItem key={hint} value={hint}>
+                          {ROLE_HINT_LABELS[hint]}
+                        </SelectItem>
+                      ),
+                    )}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
                 <span>成本等级</span>
-                <select
-                  aria-label="成本等级"
-                  className="ml-0 w-full max-w-none text-xs"
+                <Select
                   value={profileDraft.costTier}
-                  onChange={(e) =>
+                  onValueChange={(next) =>
                     setProfileDraft((p) => ({
                       ...p,
-                      costTier: e.target.value as WorkerCostTier,
+                      costTier: next as WorkerCostTier,
                     }))
                   }
                 >
-                  {(Object.keys(COST_TIER_LABELS) as WorkerCostTier[]).map(
-                    (tier) => (
-                      <option key={tier} value={tier}>
-                        {COST_TIER_LABELS[tier]}
-                      </option>
-                    ),
-                  )}
-                </select>
-              </label>
+                  <SelectTrigger
+                    size="sm"
+                    aria-label="成本等级"
+                    className="w-full"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {(Object.keys(COST_TIER_LABELS) as WorkerCostTier[]).map(
+                      (tier) => (
+                        <SelectItem key={tier} value={tier}>
+                          {COST_TIER_LABELS[tier]}
+                        </SelectItem>
+                      ),
+                    )}
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
 
             {profileDraft.targetKind === 'builtin' ? (
               <div className="grid grid-cols-2 gap-2">
-                <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+                <label className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
                   <span>Provider ID</span>
                   <input
                     type="text"
                     aria-label="Provider ID"
                     placeholder="如 minimax 或 openai"
-                    className="w-full rounded-[8px] border border-border bg-background px-2 py-1 text-xs text-foreground"
+                    className="tb-input h-7 text-xs"
                     value={profileDraft.providerId}
                     onChange={(e) =>
                       setProfileDraft((p) => ({
@@ -1534,13 +1567,13 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                     }
                   />
                 </label>
-                <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+                <label className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
                   <span>Model ID</span>
                   <input
                     type="text"
                     aria-label="Model ID"
                     placeholder="已配置的模型 ID"
-                    className="w-full rounded-[8px] border border-border bg-background px-2 py-1 text-xs text-foreground"
+                    className="tb-input h-7 text-xs"
                     value={profileDraft.modelId}
                     onChange={(e) =>
                       setProfileDraft((p) => ({
@@ -1550,52 +1583,68 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                     }
                   />
                 </label>
-                <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+                <div className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
                   <span>认证模式</span>
-                  <select
-                    aria-label="内置认证模式"
-                    className="ml-0 w-full max-w-none text-xs"
+                  <Select
                     value={profileDraft.authMode}
-                    onChange={(e) =>
+                    onValueChange={(next) =>
                       setProfileDraft((p) => ({
                         ...p,
-                        authMode: e.target.value as AuthMode,
+                        authMode: next as AuthMode,
                       }))
                     }
                   >
-                    <option value="api-key">api-key</option>
-                    <option value="cloud-iam">cloud-iam</option>
-                    <option value="local-cli-session">local-cli-session</option>
-                  </select>
-                </label>
-                <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+                    <SelectTrigger
+                      size="sm"
+                      aria-label="内置认证模式"
+                      className="w-full"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="api-key">api-key</SelectItem>
+                      <SelectItem value="cloud-iam">cloud-iam</SelectItem>
+                      <SelectItem value="local-cli-session">
+                        local-cli-session
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
                   <span>权限访问</span>
-                  <select
-                    aria-label="内置权限访问"
-                    className="ml-0 w-full max-w-none text-xs"
+                  <Select
                     value={profileDraft.access}
-                    onChange={(e) =>
+                    onValueChange={(next) =>
                       setProfileDraft((p) => ({
                         ...p,
-                        access: e.target.value as WorkerAccessMode,
+                        access: next as WorkerAccessMode,
                       }))
                     }
                   >
-                    <option value="read-write">读写 (read-write)</option>
-                    <option value="read">只读 (read)</option>
-                  </select>
-                </label>
+                    <SelectTrigger
+                      size="sm"
+                      aria-label="内置权限访问"
+                      className="w-full"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="read-write">
+                        读写 (read-write)
+                      </SelectItem>
+                      <SelectItem value="read">只读 (read)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-2">
-                <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+                <div className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
                   <span>外部适配器</span>
-                  <select
-                    aria-label="外部适配器"
-                    className="ml-0 w-full max-w-none text-xs"
+                  <Select
                     value={profileDraft.backendId}
-                    onChange={(e) => {
-                      const nextBackend = e.target.value as ExternalBackendId;
+                    onValueChange={(next) => {
+                      const nextBackend = next as ExternalBackendId;
                       setProfileDraft((p) => ({
                         ...p,
                         backendId: nextBackend,
@@ -1605,38 +1654,56 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                       }));
                     }}
                   >
-                    {EXTERNAL_BACKENDS.map((bid) => (
-                      <option key={bid} value={bid}>
-                        {bid}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+                    <SelectTrigger
+                      size="sm"
+                      aria-label="外部适配器"
+                      className="w-full"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {EXTERNAL_BACKENDS.map((bid) => (
+                        <SelectItem key={bid} value={bid}>
+                          {bid}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
                   <span>认证模式</span>
-                  <select
-                    aria-label="认证模式"
-                    className="ml-0 w-full max-w-none text-xs"
+                  <Select
                     value={profileDraft.authMode}
-                    onChange={(e) =>
+                    onValueChange={(next) =>
                       setProfileDraft((p) => ({
                         ...p,
-                        authMode: e.target.value as AuthMode,
+                        authMode: next as AuthMode,
                       }))
                     }
                   >
-                    <option value="local-cli-session">local-cli-session</option>
-                    <option value="api-key">api-key</option>
-                    <option value="cloud-iam">cloud-iam</option>
-                  </select>
-                </label>
-                <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+                    <SelectTrigger
+                      size="sm"
+                      aria-label="认证模式"
+                      className="w-full"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="local-cli-session">
+                        local-cli-session
+                      </SelectItem>
+                      <SelectItem value="api-key">api-key</SelectItem>
+                      <SelectItem value="cloud-iam">cloud-iam</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <label className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
                   <span>模型覆盖（可选）</span>
                   <input
                     type="text"
                     aria-label="外部模型 ID"
                     placeholder="留空使用适配器默认模型"
-                    className="w-full rounded-[8px] border border-border bg-background px-2 py-1 text-xs text-foreground"
+                    className="tb-input h-7 text-xs"
                     value={profileDraft.modelId}
                     onChange={(e) =>
                       setProfileDraft((p) => ({
@@ -1646,37 +1713,46 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                     }
                   />
                 </label>
-                <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+                <div className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
                   <span>权限访问</span>
-                  <select
-                    aria-label="权限访问"
-                    className="ml-0 w-full max-w-none text-xs"
+                  <Select
                     value={profileDraft.access}
-                    onChange={(e) =>
+                    onValueChange={(next) =>
                       setProfileDraft((p) => ({
                         ...p,
-                        access: e.target.value as WorkerAccessMode,
+                        access: next as WorkerAccessMode,
                       }))
                     }
                   >
-                    <option value="read-write">读写 (read-write)</option>
-                    <option value="read">只读 (read)</option>
-                  </select>
-                </label>
+                    <SelectTrigger
+                      size="sm"
+                      aria-label="权限访问"
+                      className="w-full"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="read-write">
+                        读写 (read-write)
+                      </SelectItem>
+                      <SelectItem value="read">只读 (read)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
             )}
 
             <div className="flex items-center justify-end gap-2 pt-1">
               <Button
-                size="xs"
+                size="sm"
                 variant="ghost"
                 onClick={() => setEditorOpen(false)}
               >
                 取消
               </Button>
               <Button
-                size="xs"
-                variant="default"
+                size="sm"
+                variant="primary"
                 disabled={savingProfiles || !profilesReady}
                 onClick={() => void handleSaveCustomProfile()}
               >
@@ -1689,26 +1765,26 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
         {/* Built-in auto-projected profiles */}
         {builtinProfiles.length > 0 && (
           <div className="flex flex-col gap-1.5">
-            <span className="text-[11px] font-medium text-muted-foreground">
+            <span className="text-xs font-medium text-faint">
               内置四角色自动映射
             </span>
             {builtinProfiles.map((profile) => (
               <div
                 key={profile.id}
                 data-profile-id={profile.id}
-                className="flex flex-wrap items-center gap-2 rounded-[9px] border border-border bg-card px-2.5 py-2 text-xs"
+                className="flex flex-wrap items-center gap-2 rounded-sm border border-border bg-card px-3 py-2 text-xs"
               >
                 <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <strong className="text-foreground">{profile.name}</strong>
-                    <code className="font-mono text-[11px] text-muted-foreground">
+                    <code className="font-mono text-xs text-faint">
                       {profile.id}
                     </code>
                     <Badge variant="secondary">
                       {COST_TIER_LABELS[profile.costTier]}
                     </Badge>
                   </div>
-                  <span className="break-all font-mono text-[11px] text-muted-foreground">
+                  <span className="break-all font-mono text-xs text-muted-foreground">
                     {formatTargetBadge(profile)}
                   </span>
                 </div>
@@ -1727,7 +1803,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
 
         {/* Custom profiles */}
         <div className="flex flex-col gap-1.5">
-          <span className="text-[11px] font-medium text-muted-foreground">
+          <span className="text-xs font-medium text-faint">
             自定义多模型 / 外部配置档（{customProfiles.length}）
           </span>
           {customProfiles.length === 0 ? (
@@ -1740,12 +1816,12 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
               <div
                 key={profile.id}
                 data-profile-id={profile.id}
-                className="flex flex-wrap items-center gap-2 rounded-[9px] border border-border bg-card px-2.5 py-2 text-xs"
+                className="flex flex-wrap items-center gap-2 rounded-sm border border-border bg-card px-3 py-2 text-xs"
               >
                 <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <strong className="text-foreground">{profile.name}</strong>
-                    <code className="font-mono text-[11px] text-muted-foreground">
+                    <code className="font-mono text-xs text-faint">
                       {profile.id}
                     </code>
                     <Badge variant="outline">
@@ -1755,7 +1831,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                       {COST_TIER_LABELS[profile.costTier]}
                     </Badge>
                   </div>
-                  <span className="break-all font-mono text-[11px] text-muted-foreground">
+                  <span className="break-all font-mono text-xs text-muted-foreground">
                     {formatTargetBadge(profile)}
                   </span>
                 </div>
@@ -1769,7 +1845,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                     }
                   />
                   <Button
-                    size="xs"
+                    size="sm"
                     variant="ghost"
                     aria-label={`编辑 ${profile.name}`}
                     disabled={savingProfiles || !profilesReady}
@@ -1785,14 +1861,12 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                   <Button
                     size="icon-xs"
                     variant="ghost"
+                    className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                     aria-label={`删除 ${profile.name}`}
                     disabled={savingProfiles || !profilesReady}
                     onClick={() => setDeleteTargetProfile(profile)}
                   >
-                    <Trash2
-                      className="size-3.5 text-destructive"
-                      aria-hidden="true"
-                    />
+                    <Trash2 className="size-3.5" aria-hidden="true" />
                   </Button>
                 </div>
               </div>
@@ -1804,22 +1878,25 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       {/* 3. External Adapter Probes (Strictly Public Sanitized DTOs) */}
       <section
         data-section="external-adapters"
-        className="flex flex-col gap-2 rounded-[12px] border border-border bg-background p-3"
+        className="flex flex-col gap-2 rounded-md border border-border bg-background p-3"
       >
         <div className="flex items-center gap-2">
-          <Server className="size-4 shrink-0 text-primary" aria-hidden="true" />
-          <h3 className="m-0 text-[13px] font-semibold text-foreground">
+          <Server
+            className="size-4 shrink-0 text-muted-foreground"
+            aria-hidden="true"
+          />
+          <h3 className="m-0 text-sm font-semibold text-foreground">
             外部适配器探测
           </h3>
           <Button
-            size="xs"
+            size="sm"
             variant="ghost"
             className="ml-auto"
             disabled={probingAdapters || !bridge.listWorkerAdapters}
             onClick={() => void loadAdapters()}
           >
             <RefreshCw
-              className={cn('size-3', probingAdapters && 'animate-spin')}
+              className={cn('size-3.5', probingAdapters && 'animate-spin')}
               aria-hidden="true"
             />
             <span>{probingAdapters ? '探测中…' : '重新探测'}</span>
@@ -1861,16 +1938,16 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 <div
                   key={probe.backendId}
                   data-adapter-id={probe.backendId}
-                  className="flex flex-col gap-1 rounded-[9px] border border-border bg-card px-2.5 py-2 text-xs"
+                  className="flex flex-col gap-1 rounded-sm border border-border bg-card px-3 py-2 text-xs"
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <code className="font-mono text-[11.5px] font-semibold text-foreground">
+                    <code className="font-mono text-xs font-semibold text-foreground">
                       {probe.backendId}
                     </code>
                     <Badge variant={statusVariant}>{statusText}</Badge>
                     <Badge variant={authMeta.variant}>{authMeta.label}</Badge>
                     {probe.version && (
-                      <span className="font-mono text-[11px] text-muted-foreground">
+                      <span className="font-mono text-xs text-faint">
                         v{probe.version}
                       </span>
                     )}
@@ -1884,7 +1961,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                     </div>
                   </div>
                   {probe.reason && (
-                    <p className="break-words text-[11.5px] text-muted-foreground">
+                    <p className="m-0 break-words text-xs text-muted-foreground">
                       {probe.reason}
                     </p>
                   )}
