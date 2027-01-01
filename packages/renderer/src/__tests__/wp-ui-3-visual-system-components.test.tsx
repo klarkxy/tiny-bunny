@@ -14,7 +14,7 @@ import {
 } from '../../../../scripts/check-renderer-ui-hygiene.mjs';
 import { Composer, Feed } from '../Chat';
 import { Button } from '../components/ui/button';
-import { ChatHeader } from '../features/chat/ChatHeader';
+import { ChatHeader, deriveBunnyMood } from '../features/chat/ChatHeader';
 import {
   DispatchNoteCard,
   resolveArtifactFileBadge,
@@ -862,7 +862,20 @@ describe('WP-UI-3: Visual System, Tokens, Unified shadcn Controls, Dispatch Stic
     act(() => root.unmount());
   });
 
-  it('renders ChatHeader SVG BunnyAvatar mood states, Composer neutral disabled send button, and unified shadcn Button/Select/Segmented controls', () => {
+  it('distinguishes background work and failures while prioritizing pending decisions', () => {
+    expect(deriveBunnyMood({ state: 'background', label: '后台运行' })).toBe(
+      'background',
+    );
+    expect(deriveBunnyMood({ state: 'failed', label: '执行失败' })).toBe(
+      'failed',
+    );
+    expect(deriveBunnyMood({ state: 'failed', label: '执行失败' }, true)).toBe(
+      'waiting',
+    );
+    expect(deriveBunnyMood({ state: 'stopped', label: '已停止' })).toBe('idle');
+  });
+
+  it('renders ChatHeader BunnyAvatar mood states, Composer neutral disabled send button, and unified shadcn Button/Select/Segmented controls', () => {
     const onUpdatePreferences = vi.fn();
     const root = createRoot(container as unknown as Element);
 

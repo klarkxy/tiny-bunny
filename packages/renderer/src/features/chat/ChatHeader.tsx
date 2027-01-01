@@ -32,7 +32,7 @@ import { Switch } from '@/components/ui/switch';
 import { formatShortcut } from '@/lib/platform';
 import type { Route } from '@/stores';
 
-export type BunnyMood = 'idle' | 'busy' | 'waiting';
+export type BunnyMood = 'idle' | 'busy' | 'waiting' | 'background' | 'failed';
 
 export function deriveBunnyMood(
   status: AgentStatus,
@@ -40,6 +40,8 @@ export function deriveBunnyMood(
 ): BunnyMood {
   if (hasPendingDecision || status.state === 'waiting') return 'waiting';
   if (status.state === 'working') return 'busy';
+  if (status.state === 'background' || status.state === 'failed')
+    return status.state;
   return 'idle';
 }
 
@@ -50,42 +52,7 @@ export function BunnyAvatar({ mood }: { readonly mood: BunnyMood }) {
       data-testid="bunny-avatar"
       data-mood={mood}
       aria-hidden="true"
-    >
-      <svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
-        <path
-          className="tb-bunny-ear-l"
-          d="M12.5 14C10.5 8 10.5 3.5 13 2c2.2 1.6 2.5 7 1.8 12z"
-          fill="var(--bubble)"
-          stroke="var(--highlight-color)"
-          strokeWidth="1.4"
-          strokeLinejoin="round"
-        />
-        <path
-          className="tb-bunny-ear-r"
-          d="M23.5 14c2-6 2-10.5-.5-12-2.2 1.6-2.5 7-1.8 12z"
-          fill="var(--bubble)"
-          stroke="var(--highlight-color)"
-          strokeWidth="1.4"
-          strokeLinejoin="round"
-        />
-        <circle
-          cx="18"
-          cy="22"
-          r="11"
-          fill="var(--bubble)"
-          stroke="var(--highlight-color)"
-          strokeWidth="1.4"
-        />
-        <circle cx="14.2" cy="21" r="1.4" fill="var(--ink)" />
-        <circle cx="21.8" cy="21" r="1.4" fill="var(--ink)" />
-        <path
-          d="M16.7 23.6c.5.7 2.1.7 2.6 0"
-          stroke="var(--highlight-color)"
-          strokeWidth="1.4"
-          strokeLinecap="round"
-        />
-      </svg>
-    </span>
+    />
   );
 }
 

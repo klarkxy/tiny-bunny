@@ -318,52 +318,45 @@
     font-weight: 500;
   }
 
-  /* Formal SVG Bunny Avatar with state-reactive ears */
+  /* Three columns by two rows. Keep the expression change instantaneous. */
   .tb-bunny-avatar {
-    position: relative;
-    width: 36px;
-    height: 36px;
+    width: 44px;
+    height: 44px;
     flex: none;
-    display: grid;
-    place-items: center;
+    background:
+      url("./assets/bunny-expressions.webp") 0 0 / 300% 200% no-repeat;
   }
 
-  .tb-bunny-avatar svg {
-    width: 36px;
-    height: 36px;
-    overflow: visible;
+  .tb-bunny-avatar[data-mood="busy"] {
+    background-position: 50% 0;
   }
 
-  .tb-bunny-ear-l,
-  .tb-bunny-ear-r {
-    transform-box: fill-box;
-    transform-origin: 50% 100%;
-    transition: transform 0.24s var(--ease);
+  .tb-bunny-avatar[data-mood="waiting"] {
+    background-position: 100% 0;
   }
 
-  [data-mood="busy"] .tb-bunny-ear-r {
-    animation: tb-ear-twitch 2.4s var(--ease) infinite;
+  .tb-bunny-avatar[data-mood="background"] {
+    background-position: 0 100%;
   }
 
-  [data-mood="waiting"] .tb-bunny-ear-l {
-    transform: rotate(-18deg);
+  .tb-bunny-avatar[data-mood="idle"]:hover {
+    background-position: 50% 100%;
   }
 
-  [data-mood="waiting"] .tb-bunny-ear-r {
-    transform: rotate(18deg);
+  .tb-bunny-avatar[data-mood="failed"] {
+    background-position: 100% 100%;
   }
 
-  @keyframes tb-ear-twitch {
-    0%,
-    70%,
-    100% {
-      transform: rotate(0deg);
-    }
-    78% {
-      transform: rotate(14deg);
-    }
-    86% {
-      transform: rotate(-4deg);
+  .tb-bunny-welcome {
+    width: clamp(92px, 20dvh, 164px);
+    aspect-ratio: 1;
+    margin: 0 auto var(--s4);
+    background: url("./assets/bunny-welcome.webp") center / contain no-repeat;
+  }
+
+  @media (max-height: 620px) {
+    .tb-welcome .tb-bunny-welcome {
+      display: none;
     }
   }
 
@@ -2388,8 +2381,6 @@
 
   /* Respect user motion preferences — placed last with matching specificity */
   @media (prefers-reduced-motion: reduce) {
-    .tb-bunny-ear-l,
-    .tb-bunny-ear-r,
     .tb-note,
     .tb-chip,
     .tb-seg-btn,
@@ -2402,7 +2393,6 @@
       transition: none;
     }
 
-    [data-mood="busy"] .tb-bunny-ear-r,
     .tb-step[data-step-state="now"] .tb-step-tick,
     .tb-text-shimmer {
       animation: none;
