@@ -223,7 +223,7 @@ POST   /v1/miniapps/:id/agent/{create,open,reply,cancel,run,answer}         M4 A
 
 # 设置与原生 CLI 桥接
 GET|PUT /v1/settings | POST /v1/folders/grants        四级模型、工作器设置、外观与目录授权
-/v1/cli/account/* | /v1/cli/security/* | /v1/cli/extensions/* | /v1/cli/bridges/*  原生运行时账号/安全/扩展/窄桥接口
+/v1/cli/account/* | /v1/cli/security/* | /v1/cli/chat/* | /v1/cli/extensions/* | /v1/cli/bridges/*  原生运行时账号/安全/会话命令/扩展/窄桥接口
 
 # Workers（8 路由，packages/core/src/workers/routes.ts）
 GET|PUT /v1/workers/profiles | /v1/workers/concurrency                      工作器 Profile 目录、路由策略与 8 维并发配额
@@ -259,7 +259,7 @@ POST     /v1/swarms/:id/members/:memberId/stop|kill|model                   成�
 
 | 阶段 | 状态 | 交付摘要 |
 | --- | --- | --- |
-| **M0 无头跑通与底牌实测** | 已完成 | 接入 `vendor/minimax-code` submodule + pnpm workspace + esbuild + `ELECTRON_RUN_AS_NODE=1`；无头探针跑通 `createLocalRuntimeHostV2` → `getBunnyRoot` 并实测第 7 节四项底牌结论（见 [m0-runtime-findings.md](../reports/m0-runtime-findings.md)）。 |
+| **M0 无头跑通与底牌实测** | 已完成 | 接入 `vendor/minimax-code` submodule + pnpm workspace + esbuild + `ELECTRON_RUN_AS_NODE=1`；无头探针跑通 `createLocalRuntimeHostV2` → `getBunnyRoot` 并实测第 7 节三组底牌结论（见 [m0-runtime-findings.md](../reports/m0-runtime-findings.md)）。 |
 | **M1 Core + 窄竖条 Electron 壳 + 纯净归档** | 已完成 | Core HTTP/SSE（主进程代理）、托盘常驻关窗续跑（H5）、窄竖条对话、看板/抽屉/小程序入口、权限与问卷内嵌卡、逐轮自动纯净归档 + 手动两步确认翻篇与检索（H1）。 |
 | **M2 能力分级 + Planner + 按次选择 MCP** | 已完成（离线）；在线对照待扩展 | 引入 `Planner`、`worker-lite` 和能力目录；U5 支持按角色配置模型与按次冻结 `mcpServers`（H2、H3 离线验证与首批 BYOK 实测已完成，多模型成本基准待持续补测）。 |
 | **M3 MiniApp 一期（施工态 + 隔离与安全）** | 已完成 | 落地 U1–U3、`MiniAppPresenter`、两栏施工态、`WebContentsView` 分区隔离、preload 桥（`message`/`window`）、回环鉴权（HTTP+WS+Host）与逐次确认写草稿；13 个非 Agent 样本全过。 |

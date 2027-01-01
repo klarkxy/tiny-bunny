@@ -221,7 +221,9 @@ flowchart TB
 | Bunny 主线根会话（严格要求 `context.sessionId === bunnyRootSessionId`） | `swarm` | 绑定 `bunny-main` 作用域；支持全部 11 个动作（`profiles`、`start`、`status`、`add`、`post`、`read`、`model`、`stop`、`kill`、`title`、`finish`）；仅凭 `agentName` 不再授予主线权限 |
 | 活跃 `team` 的 `coordinator`（`builtin`） | `swarm` | 严格绑定 `{ kind: 'member', swarmId, memberId, role: 'coordinator' }`，自动限定于所属蜂群 |
 | 活跃 `team` 的**内置**叶子成员（`worker` / `verifier` / `readonly`） | 仅 `swarm_board` | 仅限 `read` / `post`，**严禁递归派生子蜂群或操作他人生命周期** |
-| **外部代理成员**（`external-acp` / `external-native`）、`direct-worker` 成员、已 `killed` / 墓碑会话、非根 `bunny` 会话与非 Swarm 子代理 | `[]`（无工具） | **外部成员无 `swarm_board` 工具**（由 Core 驱动代为读写留言板）；`member_session_tombstones` 确保僵尸会话绝不回退获得顶层权限 |
+| `direct-worker` 成员、已 `killed` / 墓碑会话、非根 `bunny` 会话与非 Swarm 子代理 | `[]`（无工具） | `member_session_tombstones` 确保僵尸会话绝不回退获得顶层权限 |
+
+> **外部代理成员无 `swarm_board` 工具**：U8 `hostToolContributor` 仅运行在本地 `local-runtime-v2` 宿主进程内（仅服务 `builtin` 会话）；外部代理成员（`external-acp` / `external-native`）作为独立外部 CLI 子进程运行在宿主之外，不经过 `hostToolContributor`，因此**不持有 `swarm_board` 或 `swarm` 工具**，其留言板上下文注入与最终汇报均由 Core 的 `SwarmScheduler` 代为投递和发帖。
 
 ### 4.4 蜂群上限与安全护栏（Limits，WP-C2）
 
