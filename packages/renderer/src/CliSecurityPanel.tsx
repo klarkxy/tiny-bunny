@@ -400,8 +400,8 @@ export function CliSecurityPanel({
           cliSecurity.getSandbox(),
         ]);
         if (!token.isCurrent()) return;
-        setOfflineRuntime(false);
         if (modeToken.isCurrent()) {
+          setOfflineRuntime(false);
           setModeState(nextMode);
           setModeLoadError(null);
         }

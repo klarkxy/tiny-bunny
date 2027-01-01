@@ -408,6 +408,7 @@ export function CliExtensionsPanel({
           );
         }
 
+        setOfflineRuntime(false);
         if (
           override &&
           readSeq === sessionMcpReadSeqRef.current &&
@@ -437,7 +438,6 @@ export function CliExtensionsPanel({
           }
           setSessionDraftReady(true);
           setSessionDraftLoadFailed(false);
-          setOfflineRuntime(false);
         } else if (
           convId &&
           !overrideResult.ok &&
@@ -1466,7 +1466,7 @@ export function CliExtensionsPanel({
           </div>
         )}
 
-      {offlineRuntime && !banner && (
+      {offlineRuntime && (
         <div
           className="account-banner"
           role="status"

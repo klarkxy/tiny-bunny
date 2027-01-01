@@ -2207,7 +2207,7 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
     const profileSelect = must(
       findElements(
         container,
-        (el) => el.getAttribute('aria-label') === '选择工作器配置档',
+        (el) => el.getAttribute('aria-label') === '选择助手配置',
       )[0],
       'profileSelect',
     );

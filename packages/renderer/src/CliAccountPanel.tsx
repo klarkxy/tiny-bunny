@@ -267,9 +267,11 @@ export function CliAccountPanel({
   const [providers, setProviders] = useState<readonly CliProviderView[]>([]);
   const [models, setModels] = useState<readonly CliModelOption[]>([]);
   const [advisor, setAdvisor] = useState<CliAdvisorState>({ enabled: false });
-  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(
-    null,
-  );
+  const [banner, setBanner] = useState<{
+    readonly ok: boolean;
+    readonly text: string;
+    readonly tone?: 'ok' | 'error' | 'info';
+  } | null>(null);
 
   // MiniMax login controls
   const [mmRegion, setMmRegion] = useState<'cn' | 'global'>('cn');
@@ -301,6 +303,8 @@ export function CliAccountPanel({
     'global',
   );
   const [loadedScopeKey, setLoadedScopeKey] = useState<string | null>(null);
+  const loadedScopeKeyRef = useRef<string | null>(loadedScopeKey);
+  loadedScopeKeyRef.current = loadedScopeKey;
   const [modelsLoadError, setModelsLoadError] = useState<string | null>(null);
   const [selectedModelKey, setSelectedModelKey] = useState('');
   const [variantChoice, setVariantChoice] = useState<
@@ -410,6 +414,8 @@ export function CliAccountPanel({
         )
           return;
         applyModelsCatalog(nextModels, targetScopeKey, options);
+        setOfflineRuntime(false);
+        setBanner((prev) => (prev?.tone === 'info' ? null : prev));
       } catch (err) {
         if (
           seq !== modelsLoadSeqRef.current ||
@@ -418,8 +424,16 @@ export function CliAccountPanel({
           return;
         if (isOfflineRuntimeUnavailableError(err)) {
           setOfflineRuntime(true);
-          if (options?.preserveDraft && modelDraftDirtyRef.current) {
-            setBanner({ ok: true, text: COPY_GLOSSARY.offlineRuntimeCalmHint });
+          if (
+            options?.preserveDraft &&
+            modelDraftDirtyRef.current &&
+            loadedScopeKeyRef.current === targetScopeKey
+          ) {
+            setBanner({
+              ok: true,
+              tone: 'info',
+              text: COPY_GLOSSARY.offlineRuntimeCalmHint,
+            });
             return;
           }
           applyModelsCatalog([], targetScopeKey, { preserveDraft: false });
@@ -466,6 +480,7 @@ export function CliAccountPanel({
         ]);
         if (seq !== refreshSeqRef.current) return;
         setOfflineRuntime(false);
+        setBanner((prev) => (prev?.tone === 'info' ? null : prev));
         setStatus(nextStatus);
         setPresets(nextPresets);
         setProviders(nextProviders);
@@ -484,8 +499,16 @@ export function CliAccountPanel({
         if (seq !== refreshSeqRef.current) return;
         if (isOfflineRuntimeUnavailableError(err)) {
           setOfflineRuntime(true);
-          if (options?.preserveModelDraft && modelDraftDirtyRef.current) {
-            setBanner({ ok: true, text: COPY_GLOSSARY.offlineRuntimeCalmHint });
+          if (
+            options?.preserveModelDraft &&
+            modelDraftDirtyRef.current &&
+            loadedScopeKeyRef.current === targetScopeKey
+          ) {
+            setBanner({
+              ok: true,
+              tone: 'info',
+              text: COPY_GLOSSARY.offlineRuntimeCalmHint,
+            });
             return;
           }
           setBanner(null);
@@ -1331,7 +1354,7 @@ export function CliAccountPanel({
         <div
           className="account-banner"
           role="status"
-          data-tone={banner.ok ? 'ok' : 'error'}
+          data-tone={banner.tone ?? (banner.ok ? 'ok' : 'error')}
         >
           <span>{banner.text}</span>
           <Button

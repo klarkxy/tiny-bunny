@@ -138,7 +138,7 @@ export function SwarmStartForm({
           >
             <SelectTrigger
               size="sm"
-              aria-label="选择工作器配置档"
+              aria-label="选择助手配置"
               className="w-full"
             >
               <SelectValue placeholder="暂无已启用助手配置" />

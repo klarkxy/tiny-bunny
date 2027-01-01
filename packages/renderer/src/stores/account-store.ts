@@ -79,10 +79,7 @@ export function createAccountStore(): AccountStore {
       ) {
         shellStore.updateSettings(updated);
         store.setState((prev) => ({ ...prev, lastSyncedAt: Date.now() }));
-      } else if (
-        inFlightWrites > 0 ||
-        !settingsWriteGuard.isCurrent(startWriteId)
-      ) {
+      } else if (inFlightWrites > 0) {
         needsReconcile = true;
       }
       refreshSegmentProjectIds(bridge, shellStore);
