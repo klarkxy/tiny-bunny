@@ -49,6 +49,23 @@ function result(payload: Record<string, unknown>): LocalRuntimeToolResult {
   };
 }
 
+// Search uses normalized text, while offsets and quotes refer to the original.
+function originalMatchOffset(text: string, term: string): number {
+  const normalized = text.normalize('NFKC').toLowerCase();
+  const hit = normalized.indexOf(term);
+  if (hit <= 0 || normalized === text) return Math.max(0, hit);
+  // Find the original character containing the hit, including ligature expansions.
+  let lo = 0;
+  let hi = text.length;
+  while (lo + 1 < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (text.slice(0, mid).normalize('NFKC').toLowerCase().length <= hit)
+      lo = mid;
+    else hi = mid;
+  }
+  return lo;
+}
+
 function excerpt(entry: HistoryEntry, offset = 0, size = 512) {
   const { id, role, at, segmentId, text } = entry;
   let end = offset + size;
@@ -166,7 +183,7 @@ export function createOwnChatContributor(
                 ...page,
                 items: page.items.map((entry) => {
                   if (!term || entry.text.length <= 512) return excerpt(entry);
-                  const match = entry.text.toLowerCase().indexOf(term);
+                  const match = originalMatchOffset(entry.text, term);
                   let start = Math.max(
                     0,
                     Math.min(match - 128, entry.text.length - 512),

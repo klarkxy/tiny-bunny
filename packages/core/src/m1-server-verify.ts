@@ -180,6 +180,16 @@ async function verifyOwnChatAfterReset(engine: TinyBunnyCoreEngine) {
   assert.equal(await engine.deleteHistoryEntry(around), 1);
   assert.equal((await call({ around })).isError, true);
   assert.doesNotMatch((await call({ query })).text, /archived-reply|PRIVATE/);
+  const original = `${'ﬃ'.repeat(600)}ＡＢＣ${'y'.repeat(800)}`;
+  await engine.history.appendEntries([
+    { ...user, id: 'normalized-match', text: original },
+  ]);
+  const normalized = JSON.parse((await call({ query: 'ABC' })).text);
+  const hit = normalized.items.find(
+    (item: HistoryEntry) => item.id === 'normalized-match',
+  );
+  assert.match(hit.text, /ＡＢＣ/);
+  assert.equal(hit.text, original.slice(hit.offset, hit.nextOffset));
   internal.bunnyMainSessionId = 'rotated';
   assert.equal((await call({ query })).isError, true);
 }
