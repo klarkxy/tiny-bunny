@@ -4,16 +4,19 @@ import type {
   SettingsChange,
   Settings as SettingsData,
 } from '@tiny-bunny/shared-contract';
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
+import { SettingRow } from '@/components/blocks';
+import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { UsageStatsSection } from './UsageStatsSection';
+
+const THEME_OPTIONS: readonly {
+  readonly value: SettingsData['preferences']['theme'];
+  readonly label: string;
+}[] = [
+  { value: 'light', label: '浅色' },
+  { value: 'dark', label: '深色' },
+  { value: 'system', label: '跟随系统' },
+];
 
 export interface SettingsLookSectionProps {
   readonly visible: boolean;
@@ -38,72 +41,81 @@ export function SettingsLookSection({
   onUpdatePreferences,
   onNotify,
 }: SettingsLookSectionProps) {
+  const handleSelectTheme = (
+    nextTheme: SettingsData['preferences']['theme'],
+  ) => {
+    if (onUpdatePreferences) {
+      void onUpdatePreferences({ theme: nextTheme });
+    } else {
+      void onChange?.({
+        kind: 'preferences',
+        preferences: {
+          theme: nextTheme,
+          keepInTray: settings.preferences.keepInTray,
+        },
+      });
+    }
+  };
+
   return (
     <section data-testid="settings-section-look">
-      <h3>外观与数据</h3>
-      <p className="account-hint" style={{ marginTop: 4 }}>
-        所有数据均仅保存在本机，无遥测上报。
-      </p>
+      <h4 className="tb-page-title">外观与数据</h4>
+      <p className="tb-page-lead">所有数据均仅保存在本机，无遥测上报。</p>
 
-      <div className="setting-action justify-between" style={{ marginTop: 10 }}>
-        <span>外观</span>
-        <Select
-          value={theme}
-          onValueChange={(next) => {
-            const nextTheme = next as SettingsData['preferences']['theme'];
-            if (onUpdatePreferences) {
-              void onUpdatePreferences({ theme: nextTheme });
-            } else {
-              void onChange?.({
-                kind: 'preferences',
-                preferences: {
-                  theme: nextTheme,
-                  keepInTray: settings.preferences.keepInTray,
-                },
-              });
-            }
-          }}
-        >
-          <SelectTrigger aria-label="外观" className="min-w-[128px]">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent align="end">
-            <SelectGroup>
-              <SelectItem value="system">跟随系统</SelectItem>
-              <SelectItem value="light">暖白</SelectItem>
-              <SelectItem value="dark">夜梅</SelectItem>
-            </SelectGroup>
-          </SelectContent>
-        </Select>
-      </div>
+      <div className="tb-rows">
+        <SettingRow
+          label="外观"
+          control={
+            <fieldset className="tb-seg" aria-label="外观">
+              {THEME_OPTIONS.map((opt) => (
+                <Button
+                  key={opt.value}
+                  variant="ghost"
+                  size="sm"
+                  className="tb-seg-btn h-7 min-h-7 rounded-sm border-0 px-3 text-xs aria-[pressed=true]:bg-card aria-[pressed=true]:font-semibold aria-[pressed=true]:text-foreground aria-[pressed=true]:shadow-xs"
+                  aria-pressed={theme === opt.value}
+                  data-testid={`theme-option-${opt.value}`}
+                  onClick={() => handleSelectTheme(opt.value)}
+                >
+                  {opt.label}
+                </Button>
+              ))}
+            </fieldset>
+          }
+        />
 
-      <div className="setting-action justify-between">
-        <label htmlFor="settings-keep-in-tray">关窗后常驻托盘</label>
-        <Switch
-          id="settings-keep-in-tray"
-          checked={settings.preferences.keepInTray}
-          aria-label="关窗后常驻托盘"
-          onCheckedChange={(checked) => {
-            if (onUpdatePreferences) {
-              void onUpdatePreferences({ keepInTray: checked });
-            } else {
-              void onChange?.({
-                kind: 'preferences',
-                preferences: {
-                  theme: settings.preferences.theme,
-                  keepInTray: checked,
-                },
-              });
-            }
-          }}
+        <SettingRow
+          label="关窗后常驻托盘"
+          htmlFor="settings-keep-in-tray"
+          description="关闭主窗口后后台任务会继续完成"
+          control={
+            <Switch
+              id="settings-keep-in-tray"
+              checked={settings.preferences.keepInTray}
+              aria-label="关窗后常驻托盘"
+              onCheckedChange={(checked) => {
+                if (onUpdatePreferences) {
+                  void onUpdatePreferences({ keepInTray: checked });
+                } else {
+                  void onChange?.({
+                    kind: 'preferences',
+                    preferences: {
+                      theme: settings.preferences.theme,
+                      keepInTray: checked,
+                    },
+                  });
+                }
+              }}
+            />
+          }
         />
       </div>
 
-      <p className="account-hint" style={{ marginTop: 6 }}>
+      <p className="account-hint mt-2 text-faint">
         无遥测。纯净历史仅保留你的原话与最终答复；项目约定与纯净历史独立生效，不受记忆开关影响。
       </p>
 
-      <div style={{ marginTop: 16 }}>
+      <div className="mt-5">
         <UsageStatsSection
           conversationId={activeConversationId}
           visible={visible}

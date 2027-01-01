@@ -7,6 +7,16 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CliAccountPanel } from '@/CliAccountPanel';
+import { SettingRow } from '@/components/blocks';
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
 
 const MODEL_ROLES = {
   bunny: 'Bunny · 主对话',
@@ -14,6 +24,13 @@ const MODEL_ROLES = {
   planner: 'Planner · 规划',
   detail: 'MiniApp · 专属 Agent',
 } as const;
+
+const MODEL_ROLE_DESCRIPTIONS: Record<keyof typeof MODEL_ROLES, string> = {
+  bunny: '理解需求、分派任务与汇报',
+  worker: '后台动手执行具体任务',
+  planner: '复杂任务先调研、拆方案（只读）',
+  detail: '陪你在小程序中细磨与施工',
+};
 
 const ALL_MODEL_ROLES: readonly (keyof typeof MODEL_ROLES)[] = [
   'bunny',
@@ -201,7 +218,7 @@ export function SettingsAccountSection({
     [onChange, onAccountUpdated, onNotify],
   );
 
-  function renderRoleModelSelect(k: keyof typeof MODEL_ROLES) {
+  function renderRoleModelRow(k: keyof typeof MODEL_ROLES) {
     const currentRef =
       k === 'detail'
         ? effectiveRoles.detail.inheritWorker
@@ -213,125 +230,139 @@ export function SettingsAccountSection({
       currentRef && !knownModelKeys.has(currentValue),
     );
     return (
-      <div key={k} data-role-model={k}>
-        <label>
-          {MODEL_ROLES[k]}
-          <select
-            aria-label={MODEL_ROLES[k]}
-            value={currentValue}
-            onChange={(e) => {
-              const next = e.target.value;
-              if (k === 'detail') {
-                if (next === 'inherit') {
-                  enqueueRoleModelPatch('detail', (prev) => ({
-                    ...prev,
-                    detail: { inheritWorker: true },
-                  }));
-                } else {
-                  const decoded = decodeModelRef(next);
-                  if (decoded) {
+      <div
+        key={k}
+        data-role-model={k}
+        className="border-b border-border last:border-b-0"
+      >
+        <SettingRow
+          label={MODEL_ROLES[k]}
+          description={
+            isInvalidRef ? (
+              <span className="text-destructive">
+                当前模型不可用或来源已移除，请重新选择可用模型。
+              </span>
+            ) : (
+              MODEL_ROLE_DESCRIPTIONS[k]
+            )
+          }
+          className="border-b-0"
+          control={
+            <Select
+              value={currentValue}
+              onValueChange={(next) => {
+                if (k === 'detail') {
+                  if (next === 'inherit') {
                     enqueueRoleModelPatch('detail', (prev) => ({
                       ...prev,
-                      detail: { inheritWorker: false, model: decoded },
+                      detail: { inheritWorker: true },
                     }));
+                  } else {
+                    const decoded = decodeModelRef(next);
+                    if (decoded) {
+                      enqueueRoleModelPatch('detail', (prev) => ({
+                        ...prev,
+                        detail: { inheritWorker: false, model: decoded },
+                      }));
+                    }
                   }
+                  return;
                 }
-                return;
-              }
-              const decoded = decodeModelRef(next);
-              if (!decoded) return;
-              enqueueRoleModelPatch(k, (prev) => ({ ...prev, [k]: decoded }));
-            }}
-          >
-            {k === 'detail' && (
-              <option value="inherit">
-                跟随 Worker{workerModel ? `（${workerModel}）` : ''}
-              </option>
-            )}
-            {isInvalidRef && currentRef && (
-              <option value={currentValue}>
-                已失效：{currentRef.modelId}（{currentRef.providerId}）
-              </option>
-            )}
-            {runnableProviders.length > 1
-              ? runnableProviders.map((p) => (
-                  <optgroup key={p.id} label={p.name}>
-                    {p.models.map((modelId) => (
-                      <option
-                        key={encodeModelRef({ providerId: p.id, modelId })}
-                        value={encodeModelRef({ providerId: p.id, modelId })}
-                      >
-                        {modelId}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))
-              : (() => {
-                  const onlyProvider = runnableProviders[0];
-                  return onlyProvider?.models.map((modelId) => (
-                    <option
-                      key={encodeModelRef({
-                        providerId: onlyProvider.id,
-                        modelId,
-                      })}
-                      value={encodeModelRef({
-                        providerId: onlyProvider.id,
-                        modelId,
-                      })}
-                    >
-                      {modelId}
-                    </option>
-                  ));
-                })()}
-          </select>
-        </label>
-        {isInvalidRef && (
-          <small
-            style={{ display: 'block', color: 'var(--rose)', marginTop: 2 }}
-          >
-            当前模型不可用或来源已移除，请重新选择可用模型。
-          </small>
-        )}
+                const decoded = decodeModelRef(next);
+                if (!decoded) return;
+                enqueueRoleModelPatch(k, (prev) => ({ ...prev, [k]: decoded }));
+              }}
+            >
+              <SelectTrigger
+                aria-label={MODEL_ROLES[k]}
+                className="w-48 max-w-56"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent align="end">
+                {k === 'detail' && (
+                  <SelectItem value="inherit">
+                    跟随 Worker{workerModel ? `（${workerModel}）` : ''}
+                  </SelectItem>
+                )}
+                {isInvalidRef && currentRef && (
+                  <SelectItem value={currentValue}>
+                    已失效：{currentRef.modelId}（{currentRef.providerId}）
+                  </SelectItem>
+                )}
+                {runnableProviders.length > 1
+                  ? runnableProviders.map((p) => (
+                      <SelectGroup key={p.id}>
+                        <SelectLabel>{p.name}</SelectLabel>
+                        {p.models.map((modelId) => {
+                          const encoded = encodeModelRef({
+                            providerId: p.id,
+                            modelId,
+                          });
+                          return (
+                            <SelectItem key={encoded} value={encoded}>
+                              {modelId}
+                            </SelectItem>
+                          );
+                        })}
+                      </SelectGroup>
+                    ))
+                  : (() => {
+                      const onlyProvider = runnableProviders[0];
+                      return onlyProvider?.models.map((modelId) => {
+                        const encoded = encodeModelRef({
+                          providerId: onlyProvider.id,
+                          modelId,
+                        });
+                        return (
+                          <SelectItem key={encoded} value={encoded}>
+                            {modelId}
+                          </SelectItem>
+                        );
+                      });
+                    })()}
+              </SelectContent>
+            </Select>
+          }
+        />
       </div>
     );
   }
 
   return (
     <section data-testid="settings-section-account">
-      <h3>账号与模型</h3>
-      <p className="account-hint" style={{ marginTop: 4 }}>
+      <h4 className="tb-page-title">账号与模型</h4>
+      <p className="tb-page-lead">
         模型来源与各角色分工（包括规划模型 Planner）统一在这里配置。
       </p>
 
       {cliAccount ? (
-        <div style={{ marginTop: 10 }}>
-          <CliAccountPanel
-            cliAccount={cliAccount}
-            visible={visible}
-            activeConversationId={activeConversationId}
-            showAdvisor={false}
-            modelsRefreshSeq={accountModelsRefreshSeq}
-            onNotify={onNotify}
-            onAccountUpdated={handleAccountUpdated}
-          />
-        </div>
+        <CliAccountPanel
+          cliAccount={cliAccount}
+          visible={visible}
+          activeConversationId={activeConversationId}
+          showAdvisor={false}
+          modelsRefreshSeq={accountModelsRefreshSeq}
+          onNotify={onNotify}
+          onAccountUpdated={handleAccountUpdated}
+        />
       ) : (
-        <p className="account-hint" style={{ marginTop: 8 }}>
-          账号与模型来源服务暂不可用，请确认 Core 处于在线运行状态。
-        </p>
+        <div className="tb-card">
+          <p className="account-hint">
+            账号与模型来源服务暂不可用，请确认 Core 处于在线运行状态。
+          </p>
+        </div>
       )}
 
-      <div style={{ marginTop: 14 }}>
-        <small style={{ display: 'block', marginBottom: 6 }}>
-          角色分工模型
-        </small>
-        {runnableProviders.length === 0 && (
-          <p className="account-hint" style={{ marginBottom: 6 }}>
-            当前尚无可用模型来源，请先在上方登录 MiniMax/Codex、填入 API
-            密钥或添加自定义端点。
-          </p>
-        )}
-        {ALL_MODEL_ROLES.map((role) => renderRoleModelSelect(role))}
+      <div className="tb-section-label">角色分工模型</div>
+      {runnableProviders.length === 0 && (
+        <p className="account-hint mb-2">
+          当前尚无可用模型来源，请先在上方登录 MiniMax/Codex、填入 API
+          密钥或添加自定义端点。
+        </p>
+      )}
+      <div className="tb-rows">
+        {ALL_MODEL_ROLES.map((role) => renderRoleModelRow(role))}
       </div>
     </section>
   );

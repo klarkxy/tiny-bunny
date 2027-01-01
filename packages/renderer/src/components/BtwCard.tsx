@@ -10,6 +10,7 @@ import {
 } from '../lib/motion';
 import { TextShimmer } from './agent/TextShimmer';
 import { MarkdownReply } from './MarkdownReply';
+import { Button } from './ui/button';
 
 const BTW_STATE_LABELS: Record<CliBtwResult['state'], string> = {
   accepted: '已收到…',
@@ -50,14 +51,15 @@ export function BtwCard({ card, onDismiss }: BtwCardProps) {
         <span className="btw-state" data-state={card.state}>
           {BTW_STATE_LABELS[card.state]}
         </span>
-        <button
-          type="button"
-          className="icon-xs ml-auto"
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          className="ml-auto"
           aria-label="关闭旁问卡片"
           onClick={onDismiss}
         >
-          <X size={13} />
-        </button>
+          <X className="size-3.5" aria-hidden="true" />
+        </Button>
       </div>
       <p className="btw-question">{card.question}</p>
       {card.text ? (

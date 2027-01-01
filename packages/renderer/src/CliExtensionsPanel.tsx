@@ -41,6 +41,8 @@ import {
   useState,
 } from 'react';
 import { ConfirmAlertDialog } from './components/ConfirmAlertDialog';
+import { Badge } from './components/ui/badge';
+import { Button } from './components/ui/button';
 import { MotionSwitchPill } from './lib/motion';
 
 export type ExtensionsTab = 'mcp' | 'plugins' | 'skills';
@@ -1328,22 +1330,20 @@ export function CliExtensionsPanel({
 
   return (
     <div className="account-center">
-      {mode === 'all' && (
-        <div className="setting-action" style={{ marginTop: 0 }}>
-          <h3>扩展中心</h3>
-        </div>
-      )}
+      {mode === 'all' && <div className="tb-section-label">扩展中心</div>}
       {mode === 'apps' && (
         <div className="account-actions">
           <div
-            className="delivery-switch"
+            className="tb-seg"
             role="tablist"
             aria-label="小程序与插件分类"
             data-testid="extensions-apps-tabs"
           >
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="sm"
               role="tab"
+              className="tb-seg-btn"
               aria-selected={tab === 'plugins' && pluginSubTab === 'installed'}
               data-testid="extensions-tab-installed"
               onClick={() => {
@@ -1357,10 +1357,12 @@ export function CliExtensionsPanel({
               <span className="motion-switch-label">
                 已安装（{installedPlugins.length}）
               </span>
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
               role="tab"
+              className="tb-seg-btn"
               aria-selected={tab === 'plugins' && pluginSubTab !== 'installed'}
               data-testid="extensions-tab-discover"
               onClick={() => {
@@ -1374,10 +1376,12 @@ export function CliExtensionsPanel({
                 <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
               )}
               <span className="motion-switch-label">发现</span>
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
               role="tab"
+              className="tb-seg-btn"
               aria-selected={tab === 'mcp'}
               data-testid="extensions-tab-mcp"
               onClick={() => setTab('mcp')}
@@ -1386,7 +1390,7 @@ export function CliExtensionsPanel({
                 <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
               )}
               <span className="motion-switch-label">外部工具·MCP</span>
-            </button>
+            </Button>
           </div>
         </div>
       )}
@@ -1395,14 +1399,12 @@ export function CliExtensionsPanel({
         mode !== 'apps' &&
         mode !== 'skills' && (
           <div className="account-actions">
-            <div
-              className="delivery-switch"
-              role="tablist"
-              aria-label="扩展分类"
-            >
-              <button
-                type="button"
+            <div className="tb-seg" role="tablist" aria-label="扩展分类">
+              <Button
+                variant="ghost"
+                size="sm"
                 role="tab"
+                className="tb-seg-btn"
                 aria-selected={tab === 'mcp'}
                 onClick={() => setTab('mcp')}
               >
@@ -1410,11 +1412,13 @@ export function CliExtensionsPanel({
                   <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
                 )}
                 <span className="motion-switch-label">外部工具（MCP）</span>
-              </button>
+              </Button>
               {mode === 'all' && (
-                <button
-                  type="button"
+                <Button
+                  variant="ghost"
+                  size="sm"
                   role="tab"
+                  className="tb-seg-btn"
                   aria-selected={tab === 'plugins'}
                   onClick={() => setTab('plugins')}
                 >
@@ -1422,11 +1426,13 @@ export function CliExtensionsPanel({
                     <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
                   )}
                   <span className="motion-switch-label">插件与小程序</span>
-                </button>
+                </Button>
               )}
-              <button
-                type="button"
+              <Button
+                variant="ghost"
+                size="sm"
                 role="tab"
+                className="tb-seg-btn"
                 aria-selected={tab === 'skills'}
                 onClick={() => setTab('skills')}
               >
@@ -1434,7 +1440,7 @@ export function CliExtensionsPanel({
                   <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
                 )}
                 <span className="motion-switch-label">技能与技能库</span>
-              </button>
+              </Button>
             </div>
           </div>
         )}
@@ -1446,48 +1452,53 @@ export function CliExtensionsPanel({
           data-tone={banner.ok ? 'ok' : 'error'}
         >
           <span>{banner.text}</span>
-          <button
-            type="button"
-            className="icon-xs"
+          <Button
+            variant="ghost"
+            size="icon-xs"
             aria-label="关闭提示"
             onClick={() => setBanner(null)}
           >
-            <X size={12} />
-          </button>
+            <X className="size-3.5" aria-hidden="true" />
+          </Button>
         </div>
       )}
 
       {/* ---------------- TAB 1: EXTERNAL TOOLS (MCP) ---------------- */}
       {tab === 'mcp' && (
         <>
-          <div className="account-card">
+          <div className="tb-card">
             <div className="account-card-head">
               <strong>
-                <Wrench size={14} /> 外部工具服务
+                <Wrench className="size-3.5" aria-hidden="true" /> 外部工具服务
               </strong>
-              <button
-                type="button"
-                className="mini-btn ml-auto"
+              <Button
+                variant="ghost"
+                size="sm"
+                className="ml-auto"
                 disabled={mcpLoading}
                 onClick={() => void loadMcp()}
               >
-                <RefreshCw size={12} /> {mcpLoading ? '刷新中…' : '刷新'}
-              </button>
-              <button
-                type="button"
-                className="mini-btn primary-soft"
+                <RefreshCw className="size-3.5" aria-hidden="true" />
+                <span>{mcpLoading ? '刷新中…' : '刷新'}</span>
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
                 disabled={Boolean(mcpBusyId)}
                 onClick={() => void handleCreateMcp()}
               >
-                <Plus size={12} /> 新增工具
-              </button>
+                <Plus className="size-3.5" aria-hidden="true" />
+                <span>新增工具</span>
+              </Button>
             </div>
             <p className="account-hint">
               支持连接本机工具程序与远程工具服务；仅个人配置支持编辑或删除，敏感参数在独立安全窗口中录入。
             </p>
 
             {mcpServers.length === 0 ? (
-              <p className="account-hint">尚未接入任何外部工具服务。</p>
+              <p className="account-hint text-faint">
+                尚未接入任何外部工具服务。
+              </p>
             ) : (
               <div className="provider-list">
                 {mcpServers.map((server) => {
@@ -1502,18 +1513,20 @@ export function CliExtensionsPanel({
                   return (
                     <div key={server.id} className="provider-item">
                       <div className="provider-item-head">
-                        <strong className="truncate">{server.name}</strong>
-                        <span className="provider-badge">
+                        <strong className="truncate text-sm text-foreground">
+                          {server.name}
+                        </strong>
+                        <Badge variant="secondary">
                           {MCP_ORIGIN_LABELS[server.origin]}
-                        </span>
-                        <small className="ml-auto">
+                        </Badge>
+                        <span className="ml-auto text-xs text-faint">
                           {MCP_TRANSPORT_LABELS[server.transport]}
-                        </small>
+                        </span>
                       </div>
                       <div className="account-row">
-                        <small>
+                        <span className="text-xs text-muted-foreground">
                           授权状态：{MCP_AUTH_LABELS[effectiveAuth]}
-                        </small>
+                        </span>
                         <label className="account-check ml-auto">
                           <input
                             type="checkbox"
@@ -1545,65 +1558,73 @@ export function CliExtensionsPanel({
                       )}
 
                       <div className="account-actions">
-                        <button
-                          type="button"
-                          className="mini-btn"
+                        <Button
+                          variant="secondary"
+                          size="sm"
                           disabled={anyMcpBusy}
                           onClick={() => void handleProbeMcp(server)}
                         >
-                          <Plug size={12} /> 检查连接
-                        </button>
+                          <Plug className="size-3.5" aria-hidden="true" />
+                          <span>检查连接</span>
+                        </Button>
 
                         {effectiveAuth !== 'not-required' &&
                           effectiveAuth !== 'unavailable' &&
                           (effectiveAuth === 'authorizing' &&
                           attempt?.attemptId ? (
-                            <button
-                              type="button"
-                              className="mini-btn"
+                            <Button
+                              variant="secondary"
+                              size="sm"
                               disabled={anyMcpBusy}
                               onClick={() => void handleCancelMcpAuth(server)}
                             >
                               取消授权
-                            </button>
+                            </Button>
                           ) : effectiveAuth === 'connected' ? (
-                            <button
-                              type="button"
-                              className="mini-btn"
+                            <Button
+                              variant="ghost"
+                              size="sm"
                               disabled={anyMcpBusy}
                               onClick={() => void handleClearMcpAuth(server)}
                             >
                               清除授权
-                            </button>
+                            </Button>
                           ) : (
-                            <button
-                              type="button"
-                              className="mini-btn primary-soft"
+                            <Button
+                              variant="secondary"
+                              size="sm"
                               disabled={anyMcpBusy}
                               onClick={() => void handleStartMcpAuth(server)}
                             >
-                              <KeyRound size={12} /> 前往授权
-                            </button>
+                              <KeyRound
+                                className="size-3.5"
+                                aria-hidden="true"
+                              />
+                              <span>前往授权</span>
+                            </Button>
                           ))}
 
                         {server.editable && (
                           <>
-                            <button
-                              type="button"
-                              className="mini-btn"
+                            <Button
+                              variant="ghost"
+                              size="sm"
                               disabled={Boolean(mcpBusyId)}
                               onClick={() => void handleEditMcp(server)}
                             >
-                              <Pencil size={12} /> 编辑
-                            </button>
-                            <button
-                              type="button"
-                              className="mini-btn"
+                              <Pencil className="size-3.5" aria-hidden="true" />
+                              <span>编辑</span>
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                               disabled={Boolean(mcpBusyId)}
                               onClick={() => setConfirmDeleteMcpId(server.id)}
                             >
-                              <Trash2 size={12} /> 删除
-                            </button>
+                              <Trash2 className="size-3.5" aria-hidden="true" />
+                              <span>删除</span>
+                            </Button>
                           </>
                         )}
                       </div>
@@ -1615,22 +1636,21 @@ export function CliExtensionsPanel({
           </div>
 
           {activeConversationId && (
-            <div className="account-card">
+            <div className="tb-card">
               <div className="account-card-head">
                 <strong>当前对话外部工具范围</strong>
-                <small className="ml-auto">
+                <span className="ml-auto text-xs text-faint">
                   {sessionOverride.kind === 'inherit'
                     ? '跟随默认'
                     : `仅用所选（${sessionOverride.serverIds.length}）`}
-                </small>
+                </span>
               </div>
               <div className="account-actions">
-                <fieldset
-                  className="delivery-switch"
-                  aria-label="对话外部工具范围"
-                >
-                  <button
-                    type="button"
+                <fieldset className="tb-seg" aria-label="对话外部工具范围">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="tb-seg-btn"
                     aria-pressed={sessionDraftMode === 'inherit'}
                     disabled={sessionSaving}
                     onClick={() => selectSessionDraftMode('inherit')}
@@ -1639,9 +1659,11 @@ export function CliExtensionsPanel({
                       <MotionSwitchPill layoutId={`${mcpScopePillId}-pill`} />
                     )}
                     <span className="motion-switch-label">跟随默认</span>
-                  </button>
-                  <button
-                    type="button"
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="tb-seg-btn"
                     aria-pressed={sessionDraftMode === 'replace'}
                     disabled={sessionSaving}
                     onClick={() => selectSessionDraftMode('replace')}
@@ -1650,11 +1672,12 @@ export function CliExtensionsPanel({
                       <MotionSwitchPill layoutId={`${mcpScopePillId}-pill`} />
                     )}
                     <span className="motion-switch-label">仅用所选</span>
-                  </button>
+                  </Button>
                 </fieldset>
-                <button
-                  type="button"
-                  className="mini-btn primary-soft ml-auto"
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="ml-auto"
                   disabled={sessionSaving || !sessionDraftReady}
                   title={
                     sessionDraftLoadFailed
@@ -1672,7 +1695,7 @@ export function CliExtensionsPanel({
                       : !sessionDraftReady
                         ? '读取中…'
                         : '保存范围'}
-                </button>
+                </Button>
               </div>
               {sessionDraftMode === 'replace' &&
                 (mcpServers.length === 0 ? (
@@ -1702,18 +1725,19 @@ export function CliExtensionsPanel({
 
       {/* ---------------- TAB 2: PLUGINS & MINIAPPS ---------------- */}
       {tab === 'plugins' && (
-        <div className="account-card">
+        <div className="tb-card">
           <div className="account-card-head">
             <strong>
-              <Blocks size={14} />{' '}
+              <Blocks className="size-3.5" aria-hidden="true" />{' '}
               {mode === 'discover' ||
               (mode === 'apps' && pluginSubTab !== 'installed')
                 ? '插件市场与本地导入'
                 : '已安装的小程序与插件'}
             </strong>
-            <button
-              type="button"
-              className="mini-btn ml-auto"
+            <Button
+              variant="ghost"
+              size="sm"
+              className="ml-auto"
               disabled={
                 pluginsLoading || discoveryLoading || Boolean(pluginBusyId)
               }
@@ -1726,29 +1750,34 @@ export function CliExtensionsPanel({
                 })
               }
             >
-              <RefreshCw size={12} />{' '}
-              {pluginsLoading || discoveryLoading ? '刷新中…' : '刷新'}
-            </button>
+              <RefreshCw className="size-3.5" aria-hidden="true" />
+              <span>
+                {pluginsLoading || discoveryLoading ? '刷新中…' : '刷新'}
+              </span>
+            </Button>
             {mode !== 'installed' &&
               !(mode === 'apps' && pluginSubTab === 'installed') && (
-                <button
-                  type="button"
-                  className="mini-btn primary-soft"
+                <Button
+                  variant="secondary"
+                  size="sm"
                   disabled={Boolean(pluginBusyId)}
                   onClick={() => void handleImportLocalPlugin()}
                 >
-                  <FolderInput size={12} /> 导入本地插件
-                </button>
+                  <FolderInput className="size-3.5" aria-hidden="true" />
+                  <span>导入本地插件</span>
+                </Button>
               )}
           </div>
 
           {mode !== 'installed' &&
             !(mode === 'apps' && pluginSubTab === 'installed') && (
               <div className="account-actions">
-                <fieldset className="delivery-switch" aria-label="插件分类">
+                <fieldset className="tb-seg" aria-label="插件分类">
                   {mode === 'all' && (
-                    <button
-                      type="button"
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="tb-seg-btn"
                       aria-pressed={pluginSubTab === 'installed'}
                       onClick={() => setPluginSubTab('installed')}
                     >
@@ -1760,10 +1789,12 @@ export function CliExtensionsPanel({
                       <span className="motion-switch-label">
                         已安装（{installedPlugins.length}）
                       </span>
-                    </button>
+                    </Button>
                   )}
-                  <button
-                    type="button"
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="tb-seg-btn"
                     aria-pressed={pluginSubTab === 'marketplace'}
                     onClick={() => setPluginSubTab('marketplace')}
                   >
@@ -1778,9 +1809,11 @@ export function CliExtensionsPanel({
                         ? `（${marketplacePlugins.length}）`
                         : ''}
                     </span>
-                  </button>
-                  <button
-                    type="button"
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="tb-seg-btn"
                     aria-pressed={pluginSubTab === 'local'}
                     onClick={() => setPluginSubTab('local')}
                   >
@@ -1793,7 +1826,7 @@ export function CliExtensionsPanel({
                       本地发现
                       {localPluginsLoaded ? `（${localPlugins.length}）` : ''}
                     </span>
-                  </button>
+                  </Button>
                 </fieldset>
               </div>
             )}
@@ -1807,22 +1840,24 @@ export function CliExtensionsPanel({
                   尚未安装任何小程序或插件。可切换到「发现」安装官方市场或本地目录插件。
                 </p>
                 {mode === 'apps' ? (
-                  <button
-                    type="button"
-                    className="mini-btn primary-soft"
+                  <Button
+                    variant="secondary"
+                    size="sm"
                     onClick={() => setPluginSubTab('marketplace')}
                   >
-                    <Download size={12} /> 去发现与安装
-                  </button>
+                    <Download className="size-3.5" aria-hidden="true" />
+                    <span>去发现与安装</span>
+                  </Button>
                 ) : (
                   onOpenPluginDiscover && (
-                    <button
-                      type="button"
-                      className="mini-btn primary-soft"
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       onClick={onOpenPluginDiscover}
                     >
-                      <Download size={12} /> 去安装插件或小程序
-                    </button>
+                      <Download className="size-3.5" aria-hidden="true" />
+                      <span>去安装插件或小程序</span>
+                    </Button>
                   )
                 )}
               </div>
@@ -1839,28 +1874,36 @@ export function CliExtensionsPanel({
                         className="provider-item"
                       >
                         <div className="provider-item-head">
-                          <strong className="truncate">{plugin.name}</strong>
-                          {plugin.version && <small>v{plugin.version}</small>}
-                          {plugin.hasMiniApp && (
-                            <span className="provider-badge">小程序</span>
+                          <strong className="truncate text-sm text-foreground">
+                            {plugin.name}
+                          </strong>
+                          {plugin.version && (
+                            <span className="text-xs text-faint">
+                              v{plugin.version}
+                            </span>
                           )}
-                          <span className="provider-badge">
+                          {plugin.hasMiniApp && (
+                            <Badge variant="secondary">小程序</Badge>
+                          )}
+                          <Badge variant="outline">
                             {plugin.source === 'marketplace' ? '市场' : '本地'}
-                          </span>
+                          </Badge>
                         </div>
                         {plugin.description && (
-                          <small>{plugin.description}</small>
+                          <span className="text-xs text-muted-foreground">
+                            {plugin.description}
+                          </span>
                         )}
                         <div className="account-actions">
                           {plugin.hasMiniApp && enabled && onOpenMiniApp && (
-                            <button
-                              type="button"
-                              className="mini-btn primary-soft"
+                            <Button
+                              variant="secondary"
+                              size="sm"
                               disabled={anyPluginBusy}
                               onClick={() => onOpenMiniApp(plugin.id)}
                             >
                               打开小程序
-                            </button>
+                            </Button>
                           )}
                           <label className="account-check">
                             <input
@@ -1883,14 +1926,16 @@ export function CliExtensionsPanel({
                             </span>
                           </label>
                           <div className="account-actions ml-auto">
-                            <button
-                              type="button"
-                              className="mini-btn"
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                               disabled={anyPluginBusy}
                               onClick={() => setConfirmUninstallId(plugin.id)}
                             >
-                              <Trash2 size={12} /> 卸载
-                            </button>
+                              <Trash2 className="size-3.5" aria-hidden="true" />
+                              <span>卸载</span>
+                            </Button>
                           </div>
                         </div>
                       </div>
@@ -1898,13 +1943,13 @@ export function CliExtensionsPanel({
                   })}
                 {onOpenPluginDiscover && (
                   <div className="account-actions">
-                    <button
-                      type="button"
-                      className="link"
+                    <Button
+                      variant="link"
+                      size="sm"
                       onClick={onOpenPluginDiscover}
                     >
                       在高级区浏览插件市场或导入本地插件…
-                    </button>
+                    </Button>
                   </div>
                 )}
               </div>
@@ -1931,11 +1976,18 @@ export function CliExtensionsPanel({
                       className="provider-item"
                     >
                       <div className="provider-item-head">
-                        <strong className="truncate">{item.name}</strong>
-                        {item.version && <small>v{item.version}</small>}
-                        <button
-                          type="button"
-                          className="mini-btn primary-soft ml-auto"
+                        <strong className="truncate text-sm text-foreground">
+                          {item.name}
+                        </strong>
+                        {item.version && (
+                          <span className="text-xs text-faint">
+                            v{item.version}
+                          </span>
+                        )}
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          className="ml-auto"
                           disabled={
                             !effectiveInstalledReady ||
                             sameSourceInstalled ||
@@ -1955,18 +2007,30 @@ export function CliExtensionsPanel({
                             '确认状态中…'
                           ) : sameSourceInstalled ? (
                             <>
-                              <CheckCircle2 size={12} /> 已安装
+                              <CheckCircle2
+                                className="size-3.5"
+                                aria-hidden="true"
+                              />
+                              <span>已安装</span>
                             </>
                           ) : conflictSource ? (
                             '同名冲突（已装本地版）'
                           ) : (
                             <>
-                              <Download size={12} /> 安装
+                              <Download
+                                className="size-3.5"
+                                aria-hidden="true"
+                              />
+                              <span>安装</span>
                             </>
                           )}
-                        </button>
+                        </Button>
                       </div>
-                      {item.description && <small>{item.description}</small>}
+                      {item.description && (
+                        <span className="text-xs text-muted-foreground">
+                          {item.description}
+                        </span>
+                      )}
                     </div>
                   );
                 })}
@@ -1994,11 +2058,18 @@ export function CliExtensionsPanel({
                       className="provider-item"
                     >
                       <div className="provider-item-head">
-                        <strong className="truncate">{item.name}</strong>
-                        {item.version && <small>v{item.version}</small>}
-                        <button
-                          type="button"
-                          className="mini-btn primary-soft ml-auto"
+                        <strong className="truncate text-sm text-foreground">
+                          {item.name}
+                        </strong>
+                        {item.version && (
+                          <span className="text-xs text-faint">
+                            v{item.version}
+                          </span>
+                        )}
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          className="ml-auto"
                           disabled={
                             !effectiveInstalledReady ||
                             sameSourceInstalled ||
@@ -2021,9 +2092,13 @@ export function CliExtensionsPanel({
                               : conflictSource
                                 ? '同名冲突（已装市场版）'
                                 : '安装'}
-                        </button>
+                        </Button>
                       </div>
-                      {item.description && <small>{item.description}</small>}
+                      {item.description && (
+                        <span className="text-xs text-muted-foreground">
+                          {item.description}
+                        </span>
+                      )}
                     </div>
                   );
                 })}
@@ -2035,35 +2110,39 @@ export function CliExtensionsPanel({
       {/* ---------------- TAB 3: SKILLS & SKILLHUB ---------------- */}
       {tab === 'skills' && (
         <>
-          <div className="account-card">
+          <div className="tb-card">
             <div className="account-card-head">
               <strong>
-                <Sparkles size={14} /> 已加载技能
+                <Sparkles className="size-3.5" aria-hidden="true" /> 已加载技能
               </strong>
-              <button
-                type="button"
-                className="mini-btn ml-auto"
+              <Button
+                variant="ghost"
+                size="sm"
+                className="ml-auto"
                 disabled={skillsLoading}
                 onClick={() => void loadSkills()}
               >
-                <RefreshCw size={12} /> {skillsLoading ? '刷新中…' : '刷新'}
-              </button>
+                <RefreshCw className="size-3.5" aria-hidden="true" />
+                <span>{skillsLoading ? '刷新中…' : '刷新'}</span>
+              </Button>
             </div>
             <p className="account-hint">
               启用的技能会自动加入输入框的 /
               快捷命令；系统内置与插件技能为只读。
             </p>
             {skills.length === 0 ? (
-              <p className="account-hint">当前没有已加载的技能。</p>
+              <p className="account-hint text-faint">当前没有已加载的技能。</p>
             ) : (
               <div className="provider-list">
                 {skills.map((skill) => (
                   <div key={skill.id} className="provider-item">
                     <div className="provider-item-head">
-                      <strong className="truncate">{skill.name}</strong>
-                      <span className="provider-badge">
+                      <strong className="truncate text-sm text-foreground">
+                        {skill.name}
+                      </strong>
+                      <Badge variant="secondary">
                         {SKILL_ORIGIN_LABELS[skill.origin]}
-                      </span>
+                      </Badge>
                       <label className="account-check ml-auto">
                         <input
                           type="checkbox"
@@ -2082,32 +2161,40 @@ export function CliExtensionsPanel({
                         </span>
                       </label>
                     </div>
-                    <small>{skill.description}</small>
+                    <span className="text-xs text-muted-foreground">
+                      {skill.description}
+                    </span>
                   </div>
                 ))}
               </div>
             )}
           </div>
 
-          <div className="account-card">
+          <div className="tb-card">
             <div className="account-card-head">
               <strong>技能库</strong>
-              <button
-                type="button"
-                className="mini-btn ml-auto"
+              <Button
+                variant="ghost"
+                size="sm"
+                className="ml-auto"
                 disabled={hubLoading}
                 onClick={() => void loadSkillHub()}
               >
-                <RefreshCw size={12} />{' '}
-                {hubLoading ? '读取中…' : hubCatalog ? '刷新' : '浏览技能库'}
-              </button>
+                <RefreshCw className="size-3.5" aria-hidden="true" />
+                <span>
+                  {hubLoading ? '读取中…' : hubCatalog ? '刷新' : '浏览技能库'}
+                </span>
+              </Button>
             </div>
 
             <div className="inline-panel-row">
-              <Search size={14} />
+              <Search
+                className="size-4 shrink-0 text-faint"
+                aria-hidden="true"
+              />
               <input
                 type="search"
-                className="composer-input"
+                className="tb-input h-8 text-xs"
                 placeholder="搜索技能库名称或用途…"
                 value={hubQuery}
                 onChange={(e) => setHubQuery(e.target.value)}
@@ -2115,14 +2202,14 @@ export function CliExtensionsPanel({
                   if (e.key === 'Enter') void loadSkillHub(hubQuery);
                 }}
               />
-              <button
-                type="button"
-                className="mini-btn"
+              <Button
+                variant="secondary"
+                size="sm"
                 disabled={hubLoading}
                 onClick={() => void loadSkillHub(hubQuery)}
               >
                 搜索
-              </button>
+              </Button>
             </div>
 
             {!hubCatalog && !hubLoading ? (
@@ -2145,17 +2232,22 @@ export function CliExtensionsPanel({
                 {hubCatalog.items.map((item) => (
                   <div key={item.id} className="provider-item">
                     <div className="provider-item-head">
-                      <strong className="truncate">{item.name}</strong>
-                      <button
-                        type="button"
-                        className="mini-btn primary-soft ml-auto"
+                      <strong className="truncate text-sm text-foreground">
+                        {item.name}
+                      </strong>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        className="ml-auto"
                         disabled={skillInstalling}
                         onClick={() => void handlePreviewCatalogSkill(item.id)}
                       >
                         预览安装
-                      </button>
+                      </Button>
                     </div>
-                    <small>{item.description}</small>
+                    <span className="text-xs text-muted-foreground">
+                      {item.description}
+                    </span>
                   </div>
                 ))}
               </div>
@@ -2167,10 +2259,13 @@ export function CliExtensionsPanel({
               也可通过远端安全链接预览并安装技能（仅支持 https:// 链接）：
             </p>
             <div className="inline-panel-row">
-              <Link2 size={14} />
+              <Link2
+                className="size-4 shrink-0 text-faint"
+                aria-hidden="true"
+              />
               <input
                 type="text"
-                className="composer-input"
+                className="tb-input h-8 text-xs"
                 aria-label="远端技能链接"
                 placeholder="https://example.com/skills/demo"
                 value={remoteSkillUrl}
@@ -2180,49 +2275,56 @@ export function CliExtensionsPanel({
                   if (e.key === 'Enter') void handlePreviewRemoteUrl();
                 }}
               />
-              <button
-                type="button"
-                className="mini-btn"
+              <Button
+                variant="secondary"
+                size="sm"
                 disabled={skillInstalling || !remoteSkillUrl.trim()}
                 onClick={() => void handlePreviewRemoteUrl()}
               >
                 预览
-              </button>
+              </Button>
             </div>
 
             {skillPreview && (
               <div className="provider-editor">
                 <div className="account-card-head">
                   <strong>安装前预览确认</strong>
-                  <button
-                    type="button"
-                    className="icon-xs ml-auto"
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    className="ml-auto"
                     aria-label="取消安装预览"
                     onClick={() => setSkillPreview(null)}
                   >
-                    <X size={13} />
-                  </button>
+                    <X className="size-3.5" aria-hidden="true" />
+                  </Button>
                 </div>
-                <strong>{skillPreview.name}</strong>
-                <small>{skillPreview.description}</small>
-                <small>来源：{skillPreview.sourceLabel}</small>
+                <strong className="text-sm text-foreground">
+                  {skillPreview.name}
+                </strong>
+                <span className="text-xs text-muted-foreground">
+                  {skillPreview.description}
+                </span>
+                <span className="text-xs text-faint">
+                  来源：{skillPreview.sourceLabel}
+                </span>
                 <div className="account-actions justify-end">
-                  <button
-                    type="button"
-                    className="mini-btn"
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     disabled={skillInstalling}
                     onClick={() => setSkillPreview(null)}
                   >
                     取消
-                  </button>
-                  <button
-                    type="button"
-                    className="mini-btn primary-soft"
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
                     disabled={skillInstalling}
                     onClick={() => void handleConfirmInstallSkill()}
                   >
                     {skillInstalling ? '安装中…' : '确认安装'}
-                  </button>
+                  </Button>
                 </div>
               </div>
             )}
