@@ -82,8 +82,8 @@ export function connectDrafts(
               : status === 'limit'
                 ? '草稿超过本地保存上限，请缩短内容或另存副本。'
                 : status === 'unavailable'
-                  ? '系统加密不可用，草稿仅保留到本次关闭。'
-                  : '草稿未能写入磁盘，关闭前请另存副本。';
+                  ? '本次无法使用本地草稿存储，关闭前请另存副本。'
+                  : '草稿未能写入磁盘，重启后可能显示旧版本。关闭前请另存副本。';
           store.setState((state) => {
             const current = state.byKey[key];
             if (!current || current.draftSaveWarning === draftSaveWarning)

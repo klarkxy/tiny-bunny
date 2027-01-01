@@ -201,8 +201,8 @@ export function createDraftStore(
   }
 
   function rejectOverflow(key: string): SaveResult {
-    // Never restore an earlier edit after rejecting a replacement. Other keys
-    // retain their full snapshots, even when the aggregate limit was reached.
+    // Remove only this stale entry. If the replacement cannot be written,
+    // report the disk failure first because the old snapshot may survive.
     if (entries.delete(key)) dirty = true;
     if (!dirty) return 'limit';
     const result = flush(key);
