@@ -200,7 +200,7 @@ export function ChatHeader({
           <Button
             variant="secondary"
             size="sm"
-            className="mobile"
+            className="mobile hidden max-[756px]:inline-flex"
             onClick={onOpenMiniAppPreview}
           >
             预览

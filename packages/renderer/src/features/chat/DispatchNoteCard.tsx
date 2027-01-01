@@ -35,18 +35,27 @@ function mapStepState(state: string): StepVisualState {
 export function resolveArtifactFileBadge(
   title: string,
   kind?: LibraryItem['kind'] | Task['artifacts'][number]['kind'],
+  extension?: string,
 ): string {
-  const extMatch = /\.([a-zA-Z0-9]{1,5})$/u.exec(title.trim());
-  if (extMatch?.[1]) {
-    return extMatch[1].toUpperCase().slice(0, 4);
+  if (kind === 'link') return 'LINK';
+  const normalizedExt = extension?.trim().replace(/^\.+/u, '');
+  if (normalizedExt && /^[a-zA-Z][a-zA-Z0-9]{0,4}$/u.test(normalizedExt)) {
+    return normalizedExt.toUpperCase().slice(0, 4);
+  }
+  const trimmedTitle = title.trim();
+  if (!/^https?:\/\//iu.test(trimmedTitle)) {
+    const extMatch = /\.([a-zA-Z][a-zA-Z0-9]{0,4})$/u.exec(trimmedTitle);
+    if (extMatch?.[1]) {
+      return extMatch[1].toUpperCase().slice(0, 4);
+    }
   }
   switch (kind) {
     case 'document':
       return 'DOC';
     case 'table':
       return 'TBL';
-    case 'link':
-      return 'LINK';
+    case 'image':
+      return 'IMG';
     case 'file':
       return 'FILE';
     default:
@@ -150,7 +159,11 @@ export const DispatchNoteCard = memo(function DispatchNoteCard({
             data-testid="dispatch-note-deliverable"
           >
             <div className="tb-file-ico" aria-hidden="true">
-              {resolveArtifactFileBadge(primaryTitle, primaryKind)}
+              {resolveArtifactFileBadge(
+                primaryTitle,
+                primaryKind,
+                primaryLib?.extension,
+              )}
             </div>
             <div className="min-w-0 flex-1">
               <div className="truncate text-sm font-medium text-foreground">

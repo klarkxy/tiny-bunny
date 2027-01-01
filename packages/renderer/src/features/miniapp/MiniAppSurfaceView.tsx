@@ -37,7 +37,12 @@ export const MiniAppSurface = memo(function MiniAppSurface({
   return (
     <aside className="tb-side paper" aria-label={app.name}>
       <header className="tb-side-head">
-        <Button variant="ghost" size="sm" className="mobile" onClick={back}>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="mobile hidden max-[756px]:inline-flex"
+          onClick={back}
+        >
           返回对话
         </Button>
         <strong className="truncate text-sm text-foreground">

@@ -47,15 +47,86 @@ const RULES = [
 ];
 
 /**
- * Strip single-line and multi-line comments while preserving newline counts so
- * line numbers remain exact for violation reporting.
+ * Strip JS/TS single-line (`//`) and block (`/* ... *\/`) comments while
+ * preserving string/template literals and exact newline counts so line numbers
+ * remain accurate and comment-like tokens inside strings (`'a//b'`, `'src/**\/*'`)
+ * never mask real hygiene violations.
  */
 function stripCommentsPreservingLines(source) {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//gu, (match) => match.replace(/[^\n]/gu, ' '))
-    .replace(/(^|[^:\\])\/\/[^\n]*/gu, (match, prefix) => {
-      return prefix + ' '.repeat(match.length - prefix.length);
-    });
+  const out = [];
+  const len = source.length;
+  let i = 0;
+  let quote = null;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  while (i < len) {
+    const ch = source[i];
+    const next = i + 1 < len ? source[i + 1] : '';
+
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false;
+        out.push('\n');
+      } else {
+        out.push(' ');
+      }
+      i += 1;
+      continue;
+    }
+
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        out.push(' ', ' ');
+        i += 2;
+      } else {
+        out.push(ch === '\n' ? '\n' : ' ');
+        i += 1;
+      }
+      continue;
+    }
+
+    if (quote !== null) {
+      out.push(ch);
+      if (ch === '\\' && i + 1 < len) {
+        out.push(next);
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      out.push(ch);
+      i += 1;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      out.push(' ', ' ');
+      i += 2;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      out.push(' ', ' ');
+      i += 2;
+      continue;
+    }
+
+    out.push(ch);
+    i += 1;
+  }
+
+  return out.join('');
 }
 
 /**

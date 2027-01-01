@@ -2169,6 +2169,12 @@
     width: min(400px, 42%);
   }
 
+  @media (min-width: 1020px) {
+    main.expanded.with-settings > .tb-toaster-layer {
+      width: 460px;
+    }
+  }
+
   .tb-number-flow {
     font-variant-numeric: tabular-nums;
     display: inline-flex;

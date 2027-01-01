@@ -212,7 +212,7 @@ export function AgentQueueBar({
                                 <textarea
                                   ref={queueEditInputRef}
                                   rows={2}
-                                  className="composer-input resize-none leading-snug"
+                                  className="tb-textarea flex-1 resize-none text-xs leading-snug"
                                   aria-label="编辑排队消息"
                                   value={editingQueueText}
                                   disabled={anyQueueBusy}

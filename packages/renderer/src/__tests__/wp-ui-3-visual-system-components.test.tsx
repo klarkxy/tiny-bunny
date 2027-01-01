@@ -15,8 +15,14 @@ import {
 import { Composer, Feed } from '../Chat';
 import { Button } from '../components/ui/button';
 import { ChatHeader } from '../features/chat/ChatHeader';
-import { DispatchNoteCard } from '../features/chat/DispatchNoteCard';
-import { DeliverablesView } from '../features/drawer/DeliverablesView';
+import {
+  DispatchNoteCard,
+  resolveArtifactFileBadge,
+} from '../features/chat/DispatchNoteCard';
+import {
+  DeliverablesView,
+  matchesDrawerCategory,
+} from '../features/drawer/DeliverablesView';
 import { SettingsAccountSection } from '../features/settings/SettingsAccountSection';
 import { SettingsFoldersSection } from '../features/settings/SettingsFoldersSection';
 import { SettingsLookSection } from '../features/settings/SettingsLookSection';
@@ -1009,5 +1015,95 @@ describe('WP-UI-3: Visual System, Tokens, Unified shadcn Controls, Dispatch Stic
 
     // Live packages/renderer/src/features/ directory must have 0 hygiene violations!
     expect(checkFeaturesDirectory()).toEqual([]);
+
+    // Regression: comment-like sequences inside string literals (`//`, `/*`) must NOT mask violations!
+    const stringLiteralBypassSource = `
+      export function Sneaky() {
+        const sep = 'a//b'; return <div style={{ marginTop: 4 }} />;
+      }
+      export function SneakyGlob() {
+        const glob = 'src/**/*';
+        return <div className="rounded-[9px]" />;
+      }
+      /** trailing jsdoc */
+    `;
+    const bypassViolations = scanRendererUiHygiene(
+      stringLiteralBypassSource,
+      'Sneaky.tsx',
+    );
+    const bypassRuleIds = bypassViolations.map((v) => v.ruleId);
+    expect(bypassRuleIds).toContain('no-inline-style');
+    expect(bypassRuleIds).toContain('no-hardcoded-px-tokens');
+  });
+
+  it('fixes Margo review regressions: file badge parsing, drawer category classification (summary keywords & image), and highlight clear on unavailable cards', () => {
+    // 1. Version numbers & URLs must not be mistaken for file extensions
+    expect(resolveArtifactFileBadge('竞品分析 v2.1', 'document')).toBe('DOC');
+    expect(resolveArtifactFileBadge('https://example.com', 'link')).toBe(
+      'LINK',
+    );
+    expect(resolveArtifactFileBadge('访谈词云草图', 'image', 'png')).toBe(
+      'PNG',
+    );
+    expect(resolveArtifactFileBadge('访谈词云草图', 'image')).toBe('IMG');
+
+    // 2. Summary containing "代码改动" must NOT hide a markdown document from "文档" filter; images appear under "文件"
+    const docWithCodeSummary: LibraryItem = {
+      id: 'lib-doc-code-summary',
+      kind: 'document',
+      title: '访谈纪要.md',
+      summary: '来自 修复登录页代码改动',
+      source: { kind: 'bunny' },
+      createdAt: '2026-12-31T10:00:00.000Z',
+    };
+    const imgItem: LibraryItem = {
+      id: 'lib-img-1',
+      kind: 'image',
+      title: '访谈词云草图.png',
+      summary: '来自 整理访谈纪要',
+      source: { kind: 'bunny' },
+      createdAt: '2026-12-31T10:05:00.000Z',
+    };
+    expect(matchesDrawerCategory(docWithCodeSummary, 'doc')).toBe(true);
+    expect(matchesDrawerCategory(docWithCodeSummary, 'code')).toBe(false);
+    expect(matchesDrawerCategory(imgItem, 'file')).toBe(true);
+
+    // 3. Unavailable highlighted card still clears highlight via "交给 Bunny"
+    const onClearHighlight = vi.fn();
+    const missingItem: LibraryItem = {
+      id: 'lib-missing-1',
+      kind: 'file',
+      title: '已移动报告.pdf',
+      summary: '摘要',
+      fileStatus: 'missing',
+      source: { kind: 'bunny' },
+      createdAt: '2026-12-31T11:00:00.000Z',
+    };
+    const root = createRoot(container as unknown as Element);
+    act(() => {
+      root.render(
+        <DeliverablesView
+          board={{ tasks: [], miniapps: [], library: [missingItem] }}
+          highlightedLibraryId={missingItem.id}
+          onClearHighlightedLibraryId={onClearHighlight}
+          enter={() => {}}
+          onTellBunny={() => {}}
+          onOpenHistory={() => {}}
+          onClose={() => {}}
+        />,
+      );
+    });
+    const tellBtn = must(
+      findAll(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' &&
+          el.getAttribute('aria-label') === '将「已移动报告.pdf」交给 Bunny',
+      )[0],
+      'tellBtn',
+    );
+    act(() => tellBtn.click());
+    expect(onClearHighlight).toHaveBeenCalledTimes(1);
+    act(() => root.unmount());
   });
 });

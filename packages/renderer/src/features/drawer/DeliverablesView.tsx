@@ -32,21 +32,33 @@ export function matchesDrawerCategory(
 ): boolean {
   if (category === 'all') return true;
   const title = item.title.trim();
-  const combined = `${title} ${item.summary}`.trim();
+  const normalizedExt = item.extension
+    ?.trim()
+    .replace(/^\.+/u, '')
+    .toLowerCase();
+  const codeExtRe =
+    /^(diff|patch|ts|tsx|js|jsx|mjs|cjs|py|go|rs|css|scss|html|json|yml|yaml|sh|sql)$/u;
   const isCode =
-    /\.(diff|patch|ts|tsx|js|jsx|py|go|rs|css|html|json|yml|yaml|sh)$/iu.test(
+    Boolean(normalizedExt && codeExtRe.test(normalizedExt)) ||
+    /\.(diff|patch|ts|tsx|js|jsx|mjs|cjs|py|go|rs|css|scss|html|json|yml|yaml|sh|sql)$/iu.test(
       title,
-    ) || /代码|改动|diff|patch/iu.test(combined);
+    ) ||
+    (item.kind !== 'document' && /代码改动|diff|patch/iu.test(title));
   if (category === 'code') return isCode;
   if (category === 'doc') {
     return (
       !isCode &&
       (item.kind === 'document' ||
         item.kind === 'table' ||
-        /\.(md|markdown|txt|doc|docx)$/iu.test(title))
+        /\.(md|markdown|txt|doc|docx|pdf)$/iu.test(title))
     );
   }
-  return item.kind === 'file' || item.kind === 'link' || item.kind === 'table';
+  return (
+    item.kind === 'file' ||
+    item.kind === 'image' ||
+    item.kind === 'link' ||
+    item.kind === 'table'
+  );
 }
 
 export interface DeliverablesViewProps {
@@ -194,7 +206,11 @@ export const DeliverablesView = memo(function DeliverablesView({
     const unavailable = openAction.kind === 'unavailable';
     const isHighlighted = highlightedLibraryId === item.id;
     const highlightedAttr = isHighlighted ? 'true' : undefined;
-    const fileBadge = resolveArtifactFileBadge(item.title, item.kind);
+    const fileBadge = resolveArtifactFileBadge(
+      item.title,
+      item.kind,
+      item.extension,
+    );
     const timestamp = item.createdAt.slice(0, 16).replace('T', ' ');
 
     return (
@@ -205,6 +221,14 @@ export const DeliverablesView = memo(function DeliverablesView({
         data-testid="drawer-deliverable-card"
         data-library-id={item.id}
         data-library-highlighted={highlightedAttr}
+        onBlur={(event) => {
+          if (
+            isHighlighted &&
+            !event.currentTarget.contains(event.relatedTarget as Node | null)
+          ) {
+            onClearHighlightedLibraryId?.();
+          }
+        }}
       >
         <div className="flex items-start justify-between gap-2">
           <div className="tb-file-ico" aria-hidden="true">
@@ -284,9 +308,10 @@ export const DeliverablesView = memo(function DeliverablesView({
               variant="ghost"
               size="sm"
               aria-label={`将「${item.title}」交给 Bunny`}
-              onClick={() =>
-                onTellBunny(`请帮我处理抽屉里的成果「${item.title}」：`)
-              }
+              onClick={() => {
+                if (isHighlighted) onClearHighlightedLibraryId?.();
+                onTellBunny(`请帮我处理抽屉里的成果「${item.title}」：`);
+              }}
             >
               交给 Bunny
             </Button>
