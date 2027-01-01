@@ -56,7 +56,7 @@ export function BunnyAvatar({ mood }: { readonly mood: BunnyMood }) {
           className="tb-bunny-ear-l"
           d="M12.5 14C10.5 8 10.5 3.5 13 2c2.2 1.6 2.5 7 1.8 12z"
           fill="var(--bubble)"
-          stroke="var(--rose)"
+          stroke="var(--highlight-color)"
           strokeWidth="1.4"
           strokeLinejoin="round"
         />
@@ -64,7 +64,7 @@ export function BunnyAvatar({ mood }: { readonly mood: BunnyMood }) {
           className="tb-bunny-ear-r"
           d="M23.5 14c2-6 2-10.5-.5-12-2.2 1.6-2.5 7-1.8 12z"
           fill="var(--bubble)"
-          stroke="var(--rose)"
+          stroke="var(--highlight-color)"
           strokeWidth="1.4"
           strokeLinejoin="round"
         />
@@ -73,14 +73,14 @@ export function BunnyAvatar({ mood }: { readonly mood: BunnyMood }) {
           cy="22"
           r="11"
           fill="var(--bubble)"
-          stroke="var(--rose)"
+          stroke="var(--highlight-color)"
           strokeWidth="1.4"
         />
         <circle cx="14.2" cy="21" r="1.4" fill="var(--ink)" />
         <circle cx="21.8" cy="21" r="1.4" fill="var(--ink)" />
         <path
           d="M16.7 23.6c.5.7 2.1.7 2.6 0"
-          stroke="var(--rose)"
+          stroke="var(--highlight-color)"
           strokeWidth="1.4"
           strokeLinecap="round"
         />
@@ -150,12 +150,12 @@ export function ChatHeader({
             <PopoverTrigger asChild>
               <Button
                 variant="ghost"
-                size="sm"
+                size="icon"
                 title="管理当前小程序的临时插件"
                 aria-label="临时插件"
               >
-                <Blocks className="size-3.5" aria-hidden="true" />
-                <span>插件</span>
+                <Blocks className="size-4" aria-hidden="true" />
+                <span className="sr-only">插件</span>
               </Button>
             </PopoverTrigger>
             <PopoverContent align="end" side="bottom" className="w-60">
@@ -230,8 +230,8 @@ export function ChatHeader({
       <nav className="ml-auto flex items-center gap-0.5" aria-label="主导航">
         <Button
           variant="ghost"
-          size="default"
-          className="topbar-nav-btn px-2.5 aria-[pressed=true]:bg-accent aria-[pressed=true]:font-semibold aria-[pressed=true]:text-primary"
+          size="icon"
+          className="topbar-nav-btn min-w-8 w-auto gap-1 px-2 aria-[pressed=true]:bg-accent aria-[pressed=true]:text-primary"
           title="任务"
           aria-label="任务"
           aria-pressed={tasksActive}
@@ -239,7 +239,7 @@ export function ChatHeader({
           onClick={onToggleTasks}
         >
           <CheckSquare className="size-4" aria-hidden="true" />
-          <span>任务</span>
+          <span className="sr-only">任务</span>
           {activeTaskCount > 0 && (
             <span
               className="topbar-count"
@@ -253,8 +253,8 @@ export function ChatHeader({
 
         <Button
           variant="ghost"
-          size="default"
-          className="topbar-nav-btn px-2.5 aria-[pressed=true]:bg-accent aria-[pressed=true]:font-semibold aria-[pressed=true]:text-primary"
+          size="icon"
+          className="topbar-nav-btn aria-[pressed=true]:bg-accent aria-[pressed=true]:text-primary"
           title="小程序"
           aria-label="小程序"
           aria-pressed={miniAppActive}
@@ -262,7 +262,7 @@ export function ChatHeader({
           onClick={onToggleMiniAppList}
         >
           <LayoutGrid className="size-4" aria-hidden="true" />
-          <span>小程序</span>
+          <span className="sr-only">小程序</span>
         </Button>
 
         <DropdownMenu>

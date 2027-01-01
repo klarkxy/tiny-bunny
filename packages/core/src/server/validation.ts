@@ -15,6 +15,7 @@ import type {
   MiniAppLaunchRedeemInput,
   RegisterAttachmentsInput,
 } from '@tiny-bunny/core-contract';
+import { isColorPalette } from '@tiny-bunny/core-contract';
 import type {
   Answer,
   AttachmentRef,
@@ -693,8 +694,26 @@ export function validateSettingsChange(raw: unknown): SettingsChange {
           'Pure History policy is immutable and cannot be modified.',
         );
       }
-      assertOnlyKeys(raw.preferences, ['theme', 'keepInTray'], 'preferences');
-      const theme = raw.preferences.theme;
+      assertOnlyKeys(
+        raw.preferences,
+        ['theme', 'keepInTray', 'palette'],
+        'preferences',
+      );
+      const { theme, palette } = raw.preferences;
+      if (palette !== undefined && !isColorPalette(palette)) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          'preferences.palette requires a known preset and #rrggbb accent and background colors.',
+        );
+      }
+      if (
+        palette &&
+        theme === undefined &&
+        raw.preferences.keepInTray === undefined
+      ) {
+        return { kind: 'preferences', preferences: { palette } };
+      }
       if (theme !== 'system' && theme !== 'light' && theme !== 'dark') {
         throw new HttpError(
           400,
@@ -711,7 +730,11 @@ export function validateSettingsChange(raw: unknown): SettingsChange {
       }
       return {
         kind: 'preferences',
-        preferences: { theme, keepInTray: raw.preferences.keepInTray },
+        preferences: {
+          theme,
+          keepInTray: raw.preferences.keepInTray,
+          ...(palette && { palette }),
+        },
       };
     }
     case 'workers': {

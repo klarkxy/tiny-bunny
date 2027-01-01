@@ -1,5 +1,6 @@
 import type {
   BunnyBridge,
+  PreferencesPatch,
   SettingsChange,
   Settings as SettingsData,
 } from '@tiny-bunny/shared-contract';
@@ -31,7 +32,7 @@ export interface AccountStore extends ExternalStore<AccountStoreState> {
     bridge: BunnyBridge,
     shellStore: ShellStore,
     conversationStore: ConversationStore,
-    patch: Partial<Pick<SettingsData['preferences'], 'theme' | 'keepInTray'>>,
+    patch: PreferencesPatch,
     onNotify?: (message: string) => void,
   ): Promise<boolean>;
   dispose(): void;
@@ -137,15 +138,15 @@ export function createAccountStore(): AccountStore {
     bridge: BunnyBridge,
     shellStore: ShellStore,
     conversationStore: ConversationStore,
-    patch: Partial<Pick<SettingsData['preferences'], 'theme' | 'keepInTray'>>,
+    patch: PreferencesPatch,
     onNotify?: (message: string) => void,
   ): Promise<boolean> => {
     const next = preferencesWriteChain
       .catch(() => false)
       .then(async () => {
         const latestPrefs = shellStore.getState().shell.settings.preferences;
-        // Explicitly send ONLY the writable `theme` and `keepInTray` fields
-        // so Core never receives read-only `telemetry` or `history` keys.
+        // Keep history and telemetry out of the writable preferences payload.
+        const palette = patch.palette ?? latestPrefs.palette;
         return updateSettings(
           bridge,
           shellStore,
@@ -155,6 +156,7 @@ export function createAccountStore(): AccountStore {
             preferences: {
               theme: patch.theme ?? latestPrefs.theme,
               keepInTray: patch.keepInTray ?? latestPrefs.keepInTray,
+              ...(palette && { palette }),
             },
           },
           onNotify,

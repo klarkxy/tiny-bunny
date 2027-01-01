@@ -314,6 +314,7 @@ export function ChatScreen({
               <m.button
                 type="button"
                 className="jump-to-bottom"
+                title="回到底部"
                 aria-label="回到底部"
                 initial={MOTION_FLOAT_INITIAL}
                 animate={MOTION_FLOAT_ANIMATE}
@@ -322,7 +323,7 @@ export function ChatScreen({
                 onClick={() => chatScroll.scrollToBottom('smooth')}
               >
                 <ArrowDown size={14} aria-hidden="true" />
-                <span>回到底部</span>
+                <span className="sr-only">回到底部</span>
               </m.button>
             </div>
           )}

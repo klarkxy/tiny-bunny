@@ -102,16 +102,13 @@ export function SettingsFoldersSection({
         )}
       </div>
       <p className="tb-page-lead">
-        Bunny 只能访问你允许过的文件夹，也可以直接将目录拖入输入框授权。
+        {folders.length === 0
+          ? '还没有授权文件夹。'
+          : 'Bunny 只能访问已授权的文件夹。'}
+        将文件夹拖入输入框即可授权。
       </p>
 
-      {folders.length === 0 ? (
-        <div className="tb-card">
-          <p className="account-hint">
-            还没有已授权的文件夹，可点击右上角按钮或直接将目录拖入输入框授权。
-          </p>
-        </div>
-      ) : (
+      {folders.length > 0 && (
         <div className="tb-rows">
           {folders.map((grant) => {
             const shortTag = grant.folder.id
@@ -122,8 +119,11 @@ export function SettingsFoldersSection({
                 key={grant.folder.id}
                 leading={<Folder className="size-4" aria-hidden="true" />}
                 label={
-                  <span className="inline-flex items-center gap-2">
-                    <span className="truncate">
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      className="truncate"
+                      title={`@${grant.folder.name} · ${shortTag}`}
+                    >
                       @{grant.folder.name} · {shortTag}
                     </span>
                     <Badge
@@ -180,7 +180,7 @@ export function SettingsFoldersSection({
       )}
 
       <p className="account-hint mt-3 text-faint">
-        已生效的权限模式与系统级沙箱保护保持运行，如需微调规则请前往左侧「高级」。
+        权限模式和沙箱规则可在「高级」中调整。
       </p>
 
       <ConfirmAlertDialog

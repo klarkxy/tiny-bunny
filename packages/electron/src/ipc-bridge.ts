@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import type {
-  CorePluginInstallInput,
-  CoreProviderSecretDraft,
-  CoreSkillPreviewInput,
+import {
+  type CorePluginInstallInput,
+  type CoreProviderSecretDraft,
+  type CoreSkillPreviewInput,
+  isColorPalette,
 } from '@tiny-bunny/core-contract';
 
 import type {
@@ -133,9 +134,7 @@ export interface IpcBridgeOptions {
   readonly miniAppViewManager?: MiniAppViewManager;
   readonly getMainWindow: () => BrowserWindow | null;
   readonly onLayoutModeChange?: (mode: ShellLayoutMode) => void;
-  readonly onPreferencesChange?: (
-    preferences: Pick<Settings['preferences'], 'theme' | 'keepInTray'>,
-  ) => void;
+  readonly onPreferencesChange?: (preferences: Settings['preferences']) => void;
   /** Override for `TINY_BUNNY_ADVANCED_IPC=1` gating of unmounted IPC handlers. */
   readonly advancedIpcEnabled?: boolean;
 }
@@ -2417,6 +2416,13 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           throw new Error('Invalid settings change payload.');
         }
         const change = rawChange as SettingsChange;
+        if (
+          change.kind === 'preferences' &&
+          change.preferences?.palette !== undefined &&
+          !isColorPalette(change.preferences.palette)
+        ) {
+          throw new Error('Invalid preferences.palette.');
+        }
         if (change.kind === 'grant-folder') {
           const folderId = change.folder?.id;
           const canonicalPath = folderId
