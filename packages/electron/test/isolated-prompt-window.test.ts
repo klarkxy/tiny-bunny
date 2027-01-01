@@ -230,6 +230,37 @@ describe('isolated-prompt-window helpers', () => {
     assert.ok(html.includes('<h1>Hello</h1>'));
     assert.ok(html.includes('<script nonce="abc123">'));
   });
+
+  it('rejects malformed scheme, host, or nonce in buildPromptDocumentHtml', () => {
+    const base = {
+      title: 'Test',
+      nonce: 'abc123',
+      scheme: 'tiny-bunny-prompt',
+      host: 'prompt',
+      bodyHtml: '<h1>Hello</h1>',
+      script: 'console.log(1);',
+    };
+    assert.throws(
+      () => buildPromptDocumentHtml({ ...base, scheme: 'bad scheme;' }),
+      RangeError,
+    );
+    assert.throws(
+      () => buildPromptDocumentHtml({ ...base, scheme: '1invalid' }),
+      RangeError,
+    );
+    assert.throws(
+      () => buildPromptDocumentHtml({ ...base, host: 'prompt; script-src *' }),
+      RangeError,
+    );
+    assert.throws(
+      () => buildPromptDocumentHtml({ ...base, nonce: 'abc"><script>' }),
+      RangeError,
+    );
+    assert.throws(
+      () => buildPromptDocumentHtml({ ...base, nonce: '' }),
+      RangeError,
+    );
+  });
 });
 
 describe('SingleUseTtlStore', () => {

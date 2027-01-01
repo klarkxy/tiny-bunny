@@ -69,9 +69,22 @@ export interface PromptDocumentHtmlOptions {
   readonly script: string;
 }
 
+const PROMPT_SCHEME_RE = /^[a-z][a-z0-9+.-]*$/iu;
+const PROMPT_HOST_RE = /^[a-z0-9.-]+$/iu;
+const PROMPT_NONCE_RE = /^[A-Za-z0-9+/=_-]+$/u;
+
 export function buildPromptDocumentHtml(
   options: PromptDocumentHtmlOptions,
 ): string {
+  if (!PROMPT_SCHEME_RE.test(options.scheme)) {
+    throw new RangeError(`Invalid prompt scheme: ${options.scheme}`);
+  }
+  if (!PROMPT_HOST_RE.test(options.host)) {
+    throw new RangeError(`Invalid prompt host: ${options.host}`);
+  }
+  if (!PROMPT_NONCE_RE.test(options.nonce)) {
+    throw new RangeError('Invalid prompt nonce');
+  }
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -404,12 +417,7 @@ export class SingleUseTtlStore<T> {
     return this.entries.size;
   }
 
-  prune(now = this.now()): void {
-    for (const [id, entry] of this.entries) {
-      if (entry.expiresAtMs <= now) {
-        this.entries.delete(id);
-      }
-    }
+  private evictOverflow(): void {
     while (this.entries.size > this.maxEntries) {
       const oldestKey = this.entries.keys().next().value;
       if (oldestKey === undefined) break;
@@ -417,16 +425,21 @@ export class SingleUseTtlStore<T> {
     }
   }
 
+  prune(now = this.now()): void {
+    for (const [id, entry] of this.entries) {
+      if (entry.expiresAtMs <= now) {
+        this.entries.delete(id);
+      }
+    }
+    this.evictOverflow();
+  }
+
   set(key: string, value: T, now = this.now()): number {
     this.prune(now);
     const expiresAtMs = now + this.ttlMs;
     this.entries.delete(key);
     this.entries.set(key, { value, expiresAtMs });
-    while (this.entries.size > this.maxEntries) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey === undefined) break;
-      this.entries.delete(oldestKey);
-    }
+    this.evictOverflow();
     return expiresAtMs;
   }
 
