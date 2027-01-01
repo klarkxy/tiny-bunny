@@ -6,7 +6,6 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmSync,
 } from 'node:fs';
@@ -26,6 +25,11 @@ import {
   type PluginMarketplaceSummary,
   type SkillInfo,
 } from '@mavis/protocol/local';
+import {
+  canonicalizeExistingRealPath,
+  canonicalizePathWithExistingAncestor,
+  isSameOrSubpath,
+} from '../data-dir.js';
 import { writeJsonAtomic } from '../fs/atomic-write.js';
 
 type LocalMcpSessionServer = Parameters<
@@ -235,19 +239,6 @@ interface StoredSkillPreview {
 interface TrackedMcpAttempt {
   readonly serverId: string;
   readonly createdAtMs: number;
-}
-
-function normalizePathForCompare(rawPath: string): string {
-  const resolved = path.resolve(rawPath);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-}
-
-function isPathInsideOrEqual(candidate: string, parent: string): boolean {
-  const normCandidate = normalizePathForCompare(candidate);
-  const normParent = normalizePathForCompare(parent);
-  if (normCandidate === normParent) return true;
-  const rel = path.relative(normParent, normCandidate);
-  return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
 function mapRuntimeError(error: unknown, fallbackMessage: string): HttpError {
@@ -2761,15 +2752,17 @@ export class CliExtensionsService {
           '所选路径不是有效目录。',
         );
       }
-      const canonicalSource = realpathSync(rawDir);
-      const canonicalDataDir = existsSync(this.deps.dataDir)
-        ? realpathSync(this.deps.dataDir)
-        : path.resolve(this.deps.dataDir);
-      const homeMinimaxDir = path.join(os.homedir(), '.minimax');
+      const canonicalSource = canonicalizeExistingRealPath(rawDir);
+      const canonicalDataDir = canonicalizePathWithExistingAncestor(
+        this.deps.dataDir,
+      );
+      const homeMinimaxDir = canonicalizePathWithExistingAncestor(
+        path.join(os.homedir(), '.minimax'),
+      );
 
       if (
-        isPathInsideOrEqual(canonicalSource, canonicalDataDir) ||
-        isPathInsideOrEqual(canonicalDataDir, canonicalSource)
+        isSameOrSubpath(canonicalSource, canonicalDataDir) ||
+        isSameOrSubpath(canonicalDataDir, canonicalSource)
       ) {
         throw new HttpError(
           403,
@@ -2777,7 +2770,7 @@ export class CliExtensionsService {
           '不允许从应用私有数据目录内导入插件。',
         );
       }
-      if (isPathInsideOrEqual(canonicalSource, homeMinimaxDir)) {
+      if (isSameOrSubpath(canonicalSource, homeMinimaxDir)) {
         throw new HttpError(
           403,
           'PRIVATE_PATH_FORBIDDEN',
@@ -3568,7 +3561,7 @@ export class CliExtensionsService {
             : rawLocationPath
               ? pathToFileURL(
                   existsSync(rawLocationPath)
-                    ? realpathSync(rawLocationPath)
+                    ? canonicalizeExistingRealPath(rawLocationPath)
                     : rawLocationPath,
                 ).href.replace(/^file:/u, 'files:')
               : undefined;

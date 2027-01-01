@@ -1,11 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
@@ -199,6 +193,10 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import { buildCoreChildEnv } from './env-guard.ts';
 import {
+  canonicalizePathWithExistingAncestor,
+  isSameOrSubpath,
+} from './path-utils.ts';
+import {
   assertSafePathSegment,
   sanitizePublicExternalWorkerProbe,
 } from './swarm-workers-validation.ts';
@@ -367,63 +365,6 @@ function isConnectionRefusedError(error: unknown): boolean {
 
 function isTimeoutError(error: unknown): boolean {
   return getTransportErrorCode(error) === 'ETIMEDOUT';
-}
-
-function stripWindowsExtendedPrefix(inputPath: string): string {
-  if (process.platform !== 'win32') return inputPath;
-  if (inputPath.startsWith('\\\\?\\UNC\\')) {
-    return `\\\\${inputPath.slice('\\\\?\\UNC\\'.length)}`;
-  }
-  if (inputPath.startsWith('\\\\?\\')) {
-    return inputPath.slice('\\\\?\\'.length);
-  }
-  return inputPath;
-}
-
-function canonicalizePathWithExistingAncestor(inputPath: string): string {
-  const resolved = path.resolve(stripWindowsExtendedPrefix(inputPath));
-  const trailingSegments: string[] = [];
-  let current = resolved;
-
-  while (!existsSync(current)) {
-    const parent = path.dirname(current);
-    if (parent === current) break;
-    trailingSegments.unshift(path.basename(current));
-    current = parent;
-  }
-
-  let realBase = current;
-  if (existsSync(current)) {
-    try {
-      realBase = realpathSync.native(current);
-    } catch {
-      try {
-        realBase = realpathSync(current);
-      } catch {
-        realBase = current;
-      }
-    }
-  }
-
-  return trailingSegments.length > 0
-    ? path.join(realBase, ...trailingSegments)
-    : realBase;
-}
-
-function normalizeForComparison(inputPath: string): string {
-  const canonical = canonicalizePathWithExistingAncestor(inputPath);
-  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
-}
-
-function isSameOrSubpath(
-  candidatePath: string,
-  forbiddenRoot: string,
-): boolean {
-  const candidate = normalizeForComparison(candidatePath);
-  const root = normalizeForComparison(forbiddenRoot);
-  if (candidate === root) return true;
-  const rel = path.relative(root, candidate);
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
 function findEnclosingGitRepoRoot(dirPath: string): string | undefined {

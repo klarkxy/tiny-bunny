@@ -24,6 +24,7 @@ import {
   assertSafeIsolatedDataDir,
   resolveIsolatedDataDir,
 } from './data-dir.js';
+import { verifyRealpathCanonicalization } from './realpath-canonicalization-verify.js';
 import type { CliSandboxEnforcementAdapter } from './server/cli-security-service.js';
 import { startCoreServer } from './server/http-server.js';
 
@@ -1289,6 +1290,11 @@ export async function runP1SecurityVerify(
     );
     pass(
       'Adapter-confirmed enforced sandbox branch & ~/.minimax zero-touch isolation verified',
+    );
+
+    await verifyRealpathCanonicalization(runRoot);
+    pass(
+      'Standardized native realpath canonicalization (Windows 8.3 & extended prefix) verified',
     );
 
     console.log(

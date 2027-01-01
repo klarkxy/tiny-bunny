@@ -2,7 +2,6 @@ import {
   accessSync,
   existsSync,
   constants as fsConstants,
-  realpathSync,
   statSync,
 } from 'node:fs';
 import path from 'node:path';
@@ -22,6 +21,10 @@ import type {
   Source,
 } from '@tiny-bunny/shared-contract';
 
+import {
+  canonicalizeExistingRealPath,
+  stripWindowsExtendedPrefix,
+} from '../data-dir.js';
 import { HttpError } from './validation.js';
 
 const ARTIFACT_PAGE_LIMIT = 200;
@@ -138,7 +141,7 @@ function isDangerousUriScheme(raw: string): boolean {
 }
 
 function normalizeCanonicalPath(inputPath: string): string {
-  const resolved = path.resolve(inputPath);
+  const resolved = path.resolve(stripWindowsExtendedPrefix(inputPath));
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
@@ -172,7 +175,7 @@ function resolveAliasedCandidate(
     try {
       // Only rewrite when the alias root STILL resolves to the exact startup-pinned canonical target.
       if (
-        normalizeCanonicalPath(realpathSync(aliasRoot)) !==
+        normalizeCanonicalPath(canonicalizeExistingRealPath(aliasRoot)) !==
         normalizeCanonicalPath(pinnedTarget)
       ) {
         continue;
@@ -260,13 +263,15 @@ export function verifyLocalFileBoundary(
   }
 
   try {
-    const realFile = realpathSync(candidate);
+    const realFile = canonicalizeExistingRealPath(candidate);
     // Pin each authorized root to its fixed canonical path; reject roots that were swapped to
     // symlinks pointing elsewhere so redirecting an authorized directory cannot bypass boundary.
     const realAllowed = allowedRoots.some((root) => {
       try {
         const pinnedRoot = normalizeCanonicalPath(root);
-        const currentRealRoot = normalizeCanonicalPath(realpathSync(root));
+        const currentRealRoot = normalizeCanonicalPath(
+          canonicalizeExistingRealPath(root),
+        );
         if (currentRealRoot !== pinnedRoot) {
           return false;
         }

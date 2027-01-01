@@ -10,7 +10,6 @@ import {
   readFileSync,
   readlinkSync,
   readSync,
-  realpathSync,
 } from 'node:fs';
 import path from 'node:path';
 import type {
@@ -20,6 +19,7 @@ import type {
   WorkerAccessMode,
   WorkerProfile,
 } from '@tiny-bunny/shared-contract';
+import { canonicalizeExistingRealPath } from '../../data-dir.js';
 import { HttpError } from '../../server/validation.js';
 import {
   assertClaudeCompliance,
@@ -337,7 +337,7 @@ export function synthesizeFallbackWorktreeDiff(
 
   let canonicalWorkspaceRoot: string;
   try {
-    canonicalWorkspaceRoot = realpathSync(workspaceAbs);
+    canonicalWorkspaceRoot = canonicalizeExistingRealPath(workspaceAbs);
   } catch {
     return [];
   }
@@ -348,7 +348,7 @@ export function synthesizeFallbackWorktreeDiff(
 
   const isStrictlyContainedInWorkspace = (absTarget: string): boolean => {
     try {
-      const realTarget = realpathSync(absTarget);
+      const realTarget = canonicalizeExistingRealPath(absTarget);
       const targetForCompare =
         process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
       const rel = path.relative(canonicalRootForCompare, targetForCompare);

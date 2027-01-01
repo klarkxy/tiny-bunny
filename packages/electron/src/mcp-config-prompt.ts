@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type {
   CoreMcpServerCreateInput,
@@ -12,7 +12,8 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import { BrowserWindow, session, shell } from 'electron';
 
-import { assertSafeElectronDataDir } from './core-manager.js';
+import { assertSafeElectronDataDir } from './core-manager.ts';
+import { canonicalizeExistingRealPath, isSameOrSubpath } from './path-utils.ts';
 
 export type McpConfigSecretMode = 'keep' | 'merge' | 'replace' | 'clear';
 
@@ -201,22 +202,6 @@ export function assertSafeMcpAuthUrl(rawUrl: string): string {
     throw new Error('授权链接不能包含内嵌账号密码。');
   }
   return parsed.toString();
-}
-
-function isSameOrSubpath(targetPath: string, rootPath: string): boolean {
-  const resolvedTarget = path.resolve(targetPath);
-  const resolvedRoot = path.resolve(rootPath);
-  const normTarget =
-    process.platform === 'win32'
-      ? resolvedTarget.toLowerCase()
-      : resolvedTarget;
-  const normRoot =
-    process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
-  const rel = path.relative(normRoot, normTarget);
-  return (
-    rel === '' ||
-    (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel))
-  );
 }
 
 function parseKeyValueLines(
@@ -1352,7 +1337,7 @@ export class MainLocalPluginSelectionStore {
     if (sourceLstat.isSymbolicLink()) {
       throw new Error('不支持直接导入符号链接目录作为本地插件。');
     }
-    const canonical = realpathSync(rawPath);
+    const canonical = canonicalizeExistingRealPath(rawPath);
     if (!statSync(canonical).isDirectory()) {
       throw new Error('请选择有效的插件目录。');
     }
@@ -1368,7 +1353,7 @@ export class MainLocalPluginSelectionStore {
       try {
         const lstat = lstatSync(candidate);
         if (lstat.isSymbolicLink() || lstat.isDirectory()) continue;
-        const realFile = realpathSync(candidate);
+        const realFile = canonicalizeExistingRealPath(candidate);
         if (
           statSync(realFile).isFile() &&
           isSameOrSubpath(realFile, canonical)

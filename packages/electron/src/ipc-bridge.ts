@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type {
   CorePluginInstallInput,
@@ -114,6 +114,7 @@ import {
 } from './mcp-config-prompt.js';
 import { clearMiniAppPartitionStorage } from './miniapp-partition.js';
 import type { MiniAppViewManager } from './miniapp-view-manager.js';
+import { canonicalizeExistingRealPath, isSameOrSubpath } from './path-utils.ts';
 import {
   assertRetainedWorktreeCleanupOptions,
   assertSafePathSegment,
@@ -1872,29 +1873,10 @@ function canonicalizeFilePath(rawPath: string): string | undefined {
   try {
     const stat = statSync(resolved);
     if (!stat.isFile()) return undefined;
-    try {
-      return realpathSync.native(resolved);
-    } catch {
-      return realpathSync(resolved);
-    }
+    return canonicalizeExistingRealPath(resolved);
   } catch {
     return undefined;
   }
-}
-
-function isSameOrSubpath(candidatePath: string, rootPath: string): boolean {
-  const normalize = (p: string) =>
-    process.platform === 'win32' ? p.toLowerCase() : p;
-  const candidate = normalize(candidatePath);
-  const root = normalize(rootPath);
-  if (candidate === root) return true;
-  const rel = path.relative(root, candidate);
-  return (
-    rel !== '' &&
-    rel !== '..' &&
-    !rel.startsWith(`..${path.sep}`) &&
-    !path.isAbsolute(rel)
-  );
 }
 
 function canonicalizeDirectoryPath(rawPath: string): string | undefined {
@@ -1909,11 +1891,7 @@ function canonicalizeDirectoryPath(rawPath: string): string | undefined {
   try {
     const stat = statSync(resolved);
     if (!stat.isDirectory()) return undefined;
-    try {
-      return realpathSync.native(resolved);
-    } catch {
-      return realpathSync(resolved);
-    }
+    return canonicalizeExistingRealPath(resolved);
   } catch {
     return undefined;
   }

@@ -6,8 +6,11 @@ import path from 'node:path';
 /** Tracks the last dataDir written to process.env by this module so subsequent calls don't reuse it implicitly. */
 let lastSelfAppliedDataDir: string | undefined;
 
-function stripWindowsExtendedPrefix(inputPath: string): string {
-  if (process.platform !== 'win32') return inputPath;
+export function stripWindowsExtendedPrefix(
+  inputPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform !== 'win32') return inputPath;
   if (inputPath.startsWith('\\\\?\\UNC\\')) {
     return `\\\\${inputPath.slice('\\\\?\\UNC\\'.length)}`;
   }
@@ -15,6 +18,19 @@ function stripWindowsExtendedPrefix(inputPath: string): string {
     return inputPath.slice('\\\\?\\'.length);
   }
   return inputPath;
+}
+
+export function canonicalizeExistingRealPath(inputPath: string): string {
+  const cleaned = stripWindowsExtendedPrefix(inputPath);
+  try {
+    return stripWindowsExtendedPrefix(realpathSync.native(cleaned));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw error;
+    }
+    return stripWindowsExtendedPrefix(realpathSync(cleaned));
+  }
 }
 
 export function canonicalizePathWithExistingAncestor(
@@ -35,13 +51,9 @@ export function canonicalizePathWithExistingAncestor(
   let realBase = current;
   if (existsSync(current)) {
     try {
-      realBase = stripWindowsExtendedPrefix(realpathSync.native(current));
+      realBase = canonicalizeExistingRealPath(current);
     } catch {
-      try {
-        realBase = stripWindowsExtendedPrefix(realpathSync(current));
-      } catch {
-        realBase = current;
-      }
+      realBase = current;
     }
   }
 

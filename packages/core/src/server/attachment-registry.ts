@@ -7,7 +7,6 @@ import {
   openSync,
   readFileSync,
   readSync,
-  realpathSync,
   statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -18,6 +17,7 @@ import type { RegisterAttachmentsInput } from '@tiny-bunny/core-contract';
 import type { AttachmentRef } from '@tiny-bunny/shared-contract';
 
 import {
+  canonicalizeExistingRealPath,
   canonicalizePathWithExistingAncestor,
   isSameOrSubpath,
 } from '../data-dir.js';
@@ -433,7 +433,9 @@ export class AttachmentRegistry {
   ): boolean {
     if (!allowedManagedWorkspaceDir) return false;
     try {
-      const canonicalWs = realpathSync(allowedManagedWorkspaceDir);
+      const canonicalWs = canonicalizeExistingRealPath(
+        allowedManagedWorkspaceDir,
+      );
       if (
         !isSameOrSubpath(canonicalWs, this.dataDir) ||
         sameResolvedPath(canonicalWs, this.dataDir)
@@ -486,7 +488,7 @@ export class AttachmentRegistry {
 
     let realPath: string;
     try {
-      realPath = realpathSync(rawPath);
+      realPath = canonicalizeExistingRealPath(rawPath);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       if (code === 'ENOENT' || code === 'ENOTDIR') {

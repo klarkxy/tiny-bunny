@@ -7,7 +7,6 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   statSync,
 } from 'node:fs';
 import type { ServerResponse } from 'node:http';
@@ -126,6 +125,7 @@ import {
 } from '../agents/index.js';
 import {
   assertSafeIsolatedDataDir,
+  canonicalizeExistingRealPath,
   canonicalizePathWithExistingAncestor,
   enforceZeroTelemetryEnvironment,
 } from '../data-dir.js';
@@ -1573,7 +1573,7 @@ export class TinyBunnyCoreEngine {
       }
       const lst = lstatSync(expectedManagedWs);
       if (!lst.isSymbolicLink() && lst.isDirectory()) {
-        const realManagedWs = realpathSync(expectedManagedWs);
+        const realManagedWs = canonicalizeExistingRealPath(expectedManagedWs);
         if (
           normalizeWsCompare(realManagedWs) ===
           normalizeWsCompare(expectedManagedWs)
