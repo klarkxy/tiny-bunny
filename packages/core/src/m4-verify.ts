@@ -2229,7 +2229,7 @@ async function verifyM4Matrix21OfficialSamples(
               method: 'POST',
               path: mcpPath,
               headers: {
-                ...authHeaders,
+                ...loopbackAuthHeaders,
                 'Content-Type': 'application/json',
               },
               body: JSON.stringify({
