@@ -49,41 +49,69 @@ function contrastRatio(a: string, b: string): number {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
+function extractCssBlock(css: string, anchor: RegExp): string {
+  const match = anchor.exec(css);
+  expect(match, `Expected CSS block matching ${anchor}`).not.toBeNull();
+  const start = (match?.index ?? 0) + (match?.[0].length ?? 0);
+  let depth = 1;
+  let cursor = start;
+  while (cursor < css.length && depth > 0) {
+    if (css[cursor] === '{') depth += 1;
+    else if (css[cursor] === '}') depth -= 1;
+    cursor += 1;
+  }
+  return css.slice(start, cursor - 1);
+}
+
+function extractHexToken(block: string, tokenName: string): string {
+  const escaped = tokenName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = new RegExp(`${escaped}:\\s*(#[0-9a-fA-F]{3,6});`).exec(block);
+  expect(match?.[1], `Expected hex declaration for ${tokenName}`).toBeDefined();
+  return match?.[1] ?? '#000000';
+}
+
 describe('Control contrast tokens and accessible Switch / Button / ScrollArea primitives', () => {
   it('defines --control-border and --control-track in @theme inline, light :root, and dark/system theme blocks with >= 3:1 WCAG 2.2 SC 1.4.11 contrast', () => {
     expect(STYLE_CSS).toContain(
       '--color-control-border: var(--control-border);',
     );
     expect(STYLE_CSS).toContain('--color-control-track: var(--control-track);');
-    expect(STYLE_CSS).toContain('--control-border: #85737f;');
-    expect(STYLE_CSS).toContain('--control-track: #85737f;');
-    expect(
-      STYLE_CSS.match(/--control-border:\s*#8e7b89;/g)?.length ?? 0,
-    ).toBeGreaterThanOrEqual(2);
-    expect(
-      STYLE_CSS.match(/--control-track:\s*#8e7b89;/g)?.length ?? 0,
-    ).toBeGreaterThanOrEqual(2);
+
+    const lightBlock = extractCssBlock(STYLE_CSS, /:root\s*\{/);
+    const darkBlock = extractCssBlock(
+      STYLE_CSS,
+      /:root:has\(main\[data-theme="dark"\]\),\s*main\[data-theme="dark"\]\s*\{/,
+    );
+    const systemDarkBlock = extractCssBlock(
+      STYLE_CSS,
+      /:root:has\(main\[data-theme="system"\]\),\s*main\[data-theme="system"\]\s*\{/,
+    );
 
     // Preserves 14px root font and decorative --line tokens
-    expect(STYLE_CSS).toContain('14px / 1.6');
-    expect(STYLE_CSS).toContain('--line: #e6dce0;');
-    expect(STYLE_CSS).toContain('--line: #3a2f38;');
+    expect(lightBlock).toContain('14px / 1.6');
+    expect(extractHexToken(lightBlock, '--line')).toBe('#e6dce0');
+    expect(extractHexToken(darkBlock, '--line')).toBe('#3a2f38');
+    expect(extractHexToken(systemDarkBlock, '--line')).toBe('#3a2f38');
 
-    // Verify WCAG 2.2 SC 1.4.11 (>= 3:1) contrast in light mode
-    expect(contrastRatio('#85737f', '#ffffff')).toBeGreaterThanOrEqual(3);
-    expect(contrastRatio('#85737f', '#faf7f4')).toBeGreaterThanOrEqual(3);
-    expect(contrastRatio('#85737f', '#f3ece7')).toBeGreaterThanOrEqual(3);
-    // Thumb (#fff) vs checked (--rose #a83862) and unchecked (#85737f)
-    expect(contrastRatio('#ffffff', '#a83862')).toBeGreaterThanOrEqual(3);
-    expect(contrastRatio('#ffffff', '#85737f')).toBeGreaterThanOrEqual(3);
+    // Verify WCAG 2.2 SC 1.4.11 (>= 3:1) contrast directly from parsed tokens
+    for (const block of [lightBlock, darkBlock, systemDarkBlock]) {
+      const controlBorder = extractHexToken(block, '--control-border');
+      const controlTrack = extractHexToken(block, '--control-track');
+      const surface = extractHexToken(block, '--surface');
+      const paper = extractHexToken(block, '--paper');
+      const alt = extractHexToken(block, '--alt');
+      const rose = extractHexToken(block, '--rose');
 
-    // Verify WCAG 2.2 SC 1.4.11 (>= 3:1) contrast in dark mode
-    expect(contrastRatio('#8e7b89', '#1f1a20')).toBeGreaterThanOrEqual(3);
-    expect(contrastRatio('#8e7b89', '#161317')).toBeGreaterThanOrEqual(3);
-    expect(contrastRatio('#8e7b89', '#282129')).toBeGreaterThanOrEqual(3);
-    // Thumb (#1f1a20) vs checked (--rose #f08fb3) and unchecked (#8e7b89)
-    expect(contrastRatio('#1f1a20', '#f08fb3')).toBeGreaterThanOrEqual(3);
-    expect(contrastRatio('#1f1a20', '#8e7b89')).toBeGreaterThanOrEqual(3);
+      for (const controlColor of [controlBorder, controlTrack]) {
+        expect(contrastRatio(controlColor, surface)).toBeGreaterThanOrEqual(3);
+        expect(contrastRatio(controlColor, paper)).toBeGreaterThanOrEqual(3);
+        expect(contrastRatio(controlColor, alt)).toBeGreaterThanOrEqual(3);
+      }
+
+      // Thumb (--surface) vs checked (--rose) and unchecked (--control-track)
+      expect(contrastRatio(surface, rose)).toBeGreaterThanOrEqual(3);
+      expect(contrastRatio(surface, controlTrack)).toBeGreaterThanOrEqual(3);
+    }
   });
 
   it('renders Switch with >= 24px target minimums and high-contrast track/border tokens in SSR fallback mode', () => {
@@ -103,11 +131,14 @@ describe('Control contrast tokens and accessible Switch / Button / ScrollArea pr
   });
 
   it('renders Radix Switch branch with 24x42px target, high-contrast track, and 18px thumb', () => {
-    const prevWindow = (globalThis as Record<string, unknown>).window;
-    const prevDocument = (globalThis as Record<string, unknown>).document;
+    const globals = globalThis as Record<string, unknown>;
+    const hadWindow = Object.hasOwn(globals, 'window');
+    const hadDocument = Object.hasOwn(globals, 'document');
+    const prevWindow = globals.window;
+    const prevDocument = globals.document;
     try {
-      (globalThis as Record<string, unknown>).window = {};
-      (globalThis as Record<string, unknown>).document = {
+      globals.window = {};
+      globals.document = {
         body: { closest: () => null },
       };
       let html = '';
@@ -129,8 +160,16 @@ describe('Control contrast tokens and accessible Switch / Button / ScrollArea pr
       expect(html).toContain('data-[state=checked]:translate-x-[18px]');
       expect(html).toContain('bg-card');
     } finally {
-      (globalThis as Record<string, unknown>).window = prevWindow;
-      (globalThis as Record<string, unknown>).document = prevDocument;
+      if (hadWindow) {
+        globals.window = prevWindow;
+      } else {
+        delete globals.window;
+      }
+      if (hadDocument) {
+        globals.document = prevDocument;
+      } else {
+        delete globals.document;
+      }
     }
   });
 
