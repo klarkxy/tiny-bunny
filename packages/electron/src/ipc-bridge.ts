@@ -2136,7 +2136,7 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
       IPC_CHANNELS.draftsSave,
       (event, entry) => {
         assertTrustedSender(event);
-        drafts.save(entry);
+        return drafts.save(entry);
       },
     ],
     [

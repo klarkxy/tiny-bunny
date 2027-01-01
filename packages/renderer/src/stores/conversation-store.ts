@@ -43,6 +43,7 @@ interface DraftSend {
 }
 
 export interface ConvLocal {
+  readonly draftSaveWarning?: string;
   readonly sends?: readonly DraftSend[];
   readonly detailDraft?: string;
   readonly previousDetailDraft?: string;

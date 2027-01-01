@@ -64,7 +64,9 @@ export interface ConversationDraft {
 export interface BunnyBridge {
   drafts?: {
     load(): Promise<readonly ConversationDraft[]>;
-    save(entry: ConversationDraft): Promise<void>;
+    save(
+      entry: ConversationDraft,
+    ): Promise<'saved' | 'limit' | 'unavailable' | 'failed'>;
   };
   /** Unified Realtime send/queue/stop/turn-over bridge shared by Bunny and MiniApp conversations. */
   realtime: import('./realtime-chat.js').RealtimeChatBridge;

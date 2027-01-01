@@ -671,6 +671,7 @@ function LiveApp() {
             btwCard={btwCard}
             chatScroll={chatScroll}
             draft={convLocal.draft}
+            draftSaveWarning={convLocal.draftSaveWarning}
             hasRealtime={hasRealtime}
             busy={busy}
             deliveryMode={convLocal.deliveryMode}

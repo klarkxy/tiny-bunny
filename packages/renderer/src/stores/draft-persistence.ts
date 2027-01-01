@@ -44,7 +44,8 @@ export function connectDrafts(
       },
     }));
   }
-  return store.subscribe(({ byKey }, previous) => {
+  const latest = new Map<ConversationKey, symbol>();
+  const unsubscribe = store.subscribe(({ byKey }, previous) => {
     if (byKey === previous.byKey) return;
     for (const key of Object.keys({
       ...previous.byKey,
@@ -59,6 +60,8 @@ export function connectDrafts(
         prev.previousDetailDraft === next.previousDetailDraft
       )
         continue;
+      const token = Symbol();
+      latest.set(key, token);
       void bridge
         .save({
           key,
@@ -69,9 +72,35 @@ export function connectDrafts(
             .filter((send) => send.draft)
             .map(({ requestId, draft }) => ({ requestId, draft })),
         })
-        .catch(() => {
-          /* Persistence failure must not interrupt editing or send. */
+        .catch(() => 'failed' as const)
+        .then((status) => {
+          if (latest.get(key) !== token) return;
+          latest.delete(key);
+          const draftSaveWarning =
+            status === 'saved'
+              ? undefined
+              : status === 'limit'
+                ? '草稿超过本地保存上限，请缩短内容或另存副本。'
+                : status === 'unavailable'
+                  ? '系统加密不可用，草稿仅保留到本次关闭。'
+                  : '草稿未能写入磁盘，关闭前请另存副本。';
+          store.setState((state) => {
+            const current = state.byKey[key];
+            if (!current || current.draftSaveWarning === draftSaveWarning)
+              return state;
+            return {
+              ...state,
+              byKey: {
+                ...state.byKey,
+                [key]: { ...current, draftSaveWarning },
+              },
+            };
+          });
         });
     }
   });
+  return () => {
+    unsubscribe();
+    latest.clear();
+  };
 }

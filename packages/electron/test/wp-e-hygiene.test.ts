@@ -4,7 +4,9 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -185,31 +187,171 @@ describe('WP-E Electron hygiene (dataDir, two-step turn-over compat, IPC gating,
     assert.deepEqual(restored[0]?.sends, []);
   });
 
-  it('rejects malformed and oversized drafts and never writes a plaintext fallback', () => {
+  const draft = { key: 'bunny', draft: 'private', sends: [] };
+
+  it('rejects malformed updates without overwriting valid drafts or using plaintext', async () => {
     const dir = makeTempDir('bunny-drafts-');
     const file = path.join(dir, 'composer-drafts-v1.enc');
     const unavailable = createDraftStore(dir, {
       ...encryption,
       isEncryptionAvailable: () => false,
     });
-    unavailable.save({ key: 'bunny', draft: 'private', sends: [] });
+    assert.equal(await unavailable.save(draft), 'unavailable');
+    assert.equal(unavailable.load()[0]?.draft, 'private');
     assert.ok(!existsSync(file));
     writeFileSync(file, 'corrupt');
     const store = createDraftStore(dir, encryption);
-    store.save({ key: '../../other', draft: 'private', sends: [] });
-    store.save({ key: 'bunny', draft: 'x'.repeat(131073), sends: [] });
-    store.save({ key: 'bunny', draft: 'x', sends: [null] });
     assert.deepEqual(store.load(), []);
-    store.save({ key: 'bunny', draft: 'valid', sends: [] });
-    assert.equal(createDraftStore(dir, encryption).load()[0]?.draft, 'valid');
-    store.save({ key: 'miniapp:other', draft: 'separate', sends: [] });
-    store.save({ key: 'bunny', draft: 'y'.repeat(131073), sends: [] });
-    assert.deepEqual(
-      createDraftStore(dir, encryption)
-        .load()
-        .map((row) => row.draft),
-      ['separate'],
+    assert.equal(await store.save(draft), 'saved');
+    for (const patch of [
+      { key: '../../other' },
+      { sends: [null] },
+      { draft: 5 },
+      { detailDraft: [] },
+      { sends: [{ requestId: 'x', draft: 123 }] },
+    ]) {
+      assert.equal(await store.save({ ...draft, ...patch }), 'failed');
+    }
+    const locked = createDraftStore(dir, {
+      ...encryption,
+      decryptString() {
+        throw new Error('key locked');
+      },
+    });
+    assert.equal(await locked.save({ ...draft, draft: 'new' }), 'unavailable');
+    locked.dispose();
+    assert.equal(createDraftStore(dir, encryption).load()[0]?.draft, 'private');
+  });
+
+  it('round trips large detail drafts and pending sends and clears only stale oversized replacements', async () => {
+    const dir = makeTempDir('bunny-drafts-');
+    const store = createDraftStore(dir, encryption);
+    const large = 'x'.repeat(131073);
+    const sends = Array.from({ length: 33 }, (_, i) => ({
+      requestId: `id-${i}`,
+      draft: i ? 'other' : large,
+    }));
+    const row = {
+      ...draft,
+      draft: large,
+      detailDraft: large,
+      previousDetailDraft: large,
+      sends,
+    };
+    assert.equal(await store.save(row), 'saved');
+    assert.deepEqual(createDraftStore(dir, encryption).load(), [row]);
+    assert.equal(
+      await store.save({ ...draft, key: 'miniapp:other', draft: 'separate' }),
+      'saved',
     );
+    const huge = '兔'.repeat(350000);
+    for (const patch of [
+      { draft: huge },
+      { detailDraft: huge },
+      { previousDetailDraft: huge },
+      { sends: [{ requestId: 'new', draft: huge }] },
+      {
+        sends: Array.from({ length: 1025 }, (_, i) => ({
+          requestId: `id-${i}`,
+          draft: 'ok',
+        })),
+      },
+    ]) {
+      assert.equal(await store.save(draft), 'saved');
+      const pending = store.save({ ...draft, draft: 'in flight' });
+      assert.equal(await store.save({ ...draft, ...patch }), 'limit');
+      assert.equal(await pending, 'limit');
+      assert.deepEqual(
+        createDraftStore(dir, encryption)
+          .load()
+          .map((entry) => entry.draft),
+        ['separate'],
+      );
+    }
+  });
+
+  it('never evicts another conversation at aggregate byte or entry capacity', async () => {
+    const dir = makeTempDir('bunny-drafts-');
+    const store = createDraftStore(dir, encryption);
+    const text = 'x'.repeat(600000);
+    assert.equal(await store.save({ ...draft, draft: text }), 'saved');
+    assert.equal(
+      await store.save({ ...draft, key: 'miniapp:other', draft: text }),
+      'limit',
+    );
+    assert.equal(createDraftStore(dir, encryption).load()[0]?.draft, text);
+    for (let i = 1; i < 64; i++)
+      assert.equal(
+        await store.save({ ...draft, key: `miniapp:${i}` }),
+        'saved',
+      );
+    assert.equal(await store.save({ ...draft, key: 'miniapp:extra' }), 'limit');
+    assert.equal(createDraftStore(dir, encryption).load().length, 64);
+    assert.equal(
+      await store.save({ ...draft, key: 'miniapp:1', draft: text }),
+      'limit',
+    );
+    assert.equal(createDraftStore(dir, encryption).load().length, 63);
+    assert.equal(store.load()[0]?.draft, text);
+  });
+
+  it('resolves concurrent saves on flush, including shutdown and synchronous admission', async () => {
+    const dir = makeTempDir('bunny-drafts-');
+    const store = createDraftStore(dir, encryption);
+    await store.save(draft);
+    const first = store.save({ ...draft, draft: 'one' });
+    const second = store.save({ ...draft, draft: 'two' });
+    let settled = false;
+    void second.then(() => {
+      settled = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(settled, false);
+    assert.equal(createDraftStore(dir, encryption).load()[0]?.draft, 'private');
+    assert.deepEqual(await Promise.all([first, second]), ['saved', 'saved']);
+    assert.equal(createDraftStore(dir, encryption).load()[0]?.draft, 'two');
+    const row = { ...draft, sends: [{ requestId: 'pending', draft: 'sent' }] };
+    await store.save(row);
+    const during = store.save({ ...row, draft: 'new' });
+    store.admit('bunny', 'pending');
+    assert.equal(await during, 'saved');
+    assert.deepEqual(createDraftStore(dir, encryption).load()[0]?.sends, []);
+    const closing = store.save({ ...draft, draft: 'final' });
+    store.dispose();
+    assert.equal(await closing, 'saved');
+    assert.equal(createDraftStore(dir, encryption).load()[0]?.draft, 'final');
+  });
+
+  it('retries rename locks, reports flush failures, cleans temp files and retries dirty state on dispose', async () => {
+    const dir = makeTempDir('bunny-drafts-');
+    const errors = ['EPERM', 'EBUSY', 'EACCES'];
+    let attempts = 0;
+    const store = createDraftStore(dir, encryption, (from, to) => {
+      attempts++;
+      const code = errors.shift();
+      if (code) throw Object.assign(new Error('locked'), { code });
+      renameSync(from, to);
+    });
+    assert.equal(await store.save(draft), 'saved');
+    assert.equal(attempts, 4);
+    errors.push(...Array(5).fill('EBUSY'));
+    const first = store.save({ ...draft, draft: 'earlier' });
+    const second = store.save({ ...draft, draft: 'latest' });
+    assert.deepEqual(await Promise.all([first, second]), ['failed', 'failed']);
+    assert.equal(attempts, 9);
+    assert.deepEqual(readdirSync(dir), ['composer-drafts-v1.enc']);
+    assert.equal(store.load()[0]?.draft, 'latest');
+    assert.equal(createDraftStore(dir, encryption).load()[0]?.draft, 'private');
+    store.dispose();
+    assert.equal(createDraftStore(dir, encryption).load()[0]?.draft, 'latest');
+    errors.push('EIO');
+    assert.equal(
+      await store.save({ ...draft, draft: '', sends: [] }),
+      'failed',
+    );
+    assert.deepEqual(readdirSync(dir), ['composer-drafts-v1.enc']);
+    assert.equal(await store.save({ ...draft, draft: '' }), 'saved');
+    assert.deepEqual(createDraftStore(dir, encryption).load(), []);
   });
 
   afterEach(async () => {

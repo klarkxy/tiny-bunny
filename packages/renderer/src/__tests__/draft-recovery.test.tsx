@@ -29,10 +29,44 @@ function Harness({
 }
 
 describe('draft recovery', () => {
+  it('reports only the latest save result per conversation without disturbing input', async () => {
+    let finish = () => {};
+    const save = vi
+      .fn<NonNullable<BunnyBridge['drafts']>['save']>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve('failed');
+          }),
+      )
+      .mockResolvedValueOnce('limit')
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue('saved');
+    const stores = createAppStores({ save, load: vi.fn() });
+    const store = stores.conversation;
+    store.setDraft('bunny', 'old');
+    store.setDraft('bunny', 'new');
+    store.setDraft(key, 'other');
+    await vi.waitFor(() =>
+      expect(store.getConversation(key).draftSaveWarning).toContain('磁盘'),
+    );
+    expect(store.getConversation('bunny').draftSaveWarning).toContain('上限');
+    store.setDraft('bunny', 'ok');
+    await vi.waitFor(() =>
+      expect(store.getConversation('bunny').draftSaveWarning).toBeUndefined(),
+    );
+    finish();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(store.getConversation('bunny').draftSaveWarning).toBeUndefined();
+    expect(store.getConversation('bunny').draft).toBe('ok');
+    expect(save).toHaveBeenCalledTimes(4);
+    stores.dispose();
+  });
   it('persists only text and restores interrupted, failed and newer edits independently', () => {
     const save = vi
       .fn<NonNullable<BunnyBridge['drafts']>['save']>()
-      .mockResolvedValue(undefined);
+      .mockResolvedValue('saved');
     const bridge = { save, load: vi.fn() };
     const stores = createAppStores(bridge);
     const store = stores.conversation;
