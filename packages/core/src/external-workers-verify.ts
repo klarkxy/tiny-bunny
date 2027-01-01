@@ -22,6 +22,7 @@ import type {
 import { enforceZeroTelemetryEnvironment } from './data-dir.js';
 import type { RunnableCliModelCatalog } from './server/cli-account-service.js';
 import { HttpError } from './server/validation.js';
+import { collectWorktreeDiffStatSafe } from './swarm/index.js';
 import {
   AcpWorkerAdapter,
   type AdapterStreamEvent,
@@ -36,6 +37,7 @@ import {
   type ExternalAgentAdapter,
   ExternalAgentWorkerDriver,
   ExternalProcessPool,
+  isAbsolutePathEntryForPlatform,
   isMutatingToolRequest,
   isValidExternalBackendId,
   type ManagedProcessHandle,
@@ -6078,6 +6080,58 @@ async function testWpA3ArgHardeningAndAdapterHygiene(
       'utf8',
     );
 
+    // Verify cross-platform absolute PATH entry rules:
+    // - real win32 rejects '.', './sub', 'rel\\dir', '\\drive-rel', '/drive-rel', 'C:rel'
+    // - posix host simulating win32 accepts POSIX-rooted '/tmp/bin' while still rejecting '.', './sub', 'rel\\dir', '\\drive-rel'
+    assert.equal(
+      isAbsolutePathEntryForPlatform('C:\\Tools', 'win32', 'win32'),
+      true,
+    );
+    assert.equal(
+      isAbsolutePathEntryForPlatform(
+        '\\\\server\\share\\bin',
+        'win32',
+        'win32',
+      ),
+      true,
+    );
+    for (const badWinEntry of [
+      '',
+      '.',
+      './sub',
+      'relative\\dir',
+      '\\drive-rel',
+      '/drive-rel',
+      'C:rel',
+    ]) {
+      assert.equal(
+        isAbsolutePathEntryForPlatform(badWinEntry, 'win32', 'win32'),
+        false,
+        `win32 host must reject PATH entry ${JSON.stringify(badWinEntry)}`,
+      );
+    }
+    assert.equal(
+      isAbsolutePathEntryForPlatform('/tmp/safe-bin', 'win32', 'linux'),
+      true,
+      'POSIX host simulating win32 must accept real POSIX absolute temp dir',
+    );
+    assert.equal(
+      isAbsolutePathEntryForPlatform('./sub', 'win32', 'linux'),
+      false,
+    );
+    assert.equal(
+      isAbsolutePathEntryForPlatform('\\drive-rel', 'win32', 'linux'),
+      false,
+    );
+    assert.equal(
+      isAbsolutePathEntryForPlatform('/usr/local/bin', 'linux', 'linux'),
+      true,
+    );
+    assert.equal(
+      isAbsolutePathEntryForPlatform('./bin', 'linux', 'linux'),
+      false,
+    );
+
     // With PATH=".;<safeBinDir>", relative "." MUST be skipped so safeBinDir wins!
     const resolvedWithFallback = resolveWindowsSafeCommand(
       'hijacktool',
@@ -6203,6 +6257,29 @@ process.stdout.write('HOOK_OUTPUT\\n');
       existsSync(extdiffCanary),
       false,
       'git diff synthesis MUST pass --no-ext-diff and never execute repo diff.external',
+    );
+
+    // Swarm worktree diff-stat helper MUST also pass -c core.fsmonitor=false and --no-textconv --no-ext-diff!
+    const diffStatSummary = collectWorktreeDiffStatSafe(hostileRepo);
+    assert.ok(
+      diffStatSummary?.includes('note.txt') ||
+        diffStatSummary?.includes('file changed'),
+      `Expected clean diffStat summary from collectWorktreeDiffStatSafe, got: ${String(diffStatSummary)}`,
+    );
+    assert.equal(
+      existsSync(fsmonitorCanary),
+      false,
+      'collectWorktreeDiffStatSafe MUST pass -c core.fsmonitor=false',
+    );
+    assert.equal(
+      existsSync(textconvCanary),
+      false,
+      'collectWorktreeDiffStatSafe MUST pass --no-textconv',
+    );
+    assert.equal(
+      existsSync(extdiffCanary),
+      false,
+      'collectWorktreeDiffStatSafe MUST pass --no-ext-diff',
     );
   }
 

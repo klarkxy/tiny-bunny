@@ -1423,6 +1423,78 @@ export function validateWorkerSettings(raw: unknown): WorkerSettings {
   };
 }
 
+function tryRecoverPersistedProfileStrippingLegacyFields(raw: unknown):
+  | {
+      readonly profile: WorkerProfile;
+      readonly strippedFields: readonly string[];
+    }
+  | undefined {
+  if (!isPlainRecord(raw) || !isPlainRecord(raw.target)) {
+    return undefined;
+  }
+  const strippedFields: string[] = [];
+  const nextTarget: Record<string, unknown> = { ...raw.target };
+
+  if (nextTarget.kind === 'external') {
+    if (!isValidExternalBackendId(nextTarget.backendId)) {
+      return undefined;
+    }
+    const backendId = nextTarget.backendId;
+    if (nextTarget.extraArgs !== undefined) {
+      try {
+        if (!Array.isArray(nextTarget.extraArgs)) {
+          throw new Error('non-array extraArgs');
+        }
+        assertSafeExtraArgsForBackend(
+          backendId,
+          nextTarget.extraArgs as readonly string[],
+        );
+      } catch {
+        delete nextTarget.extraArgs;
+        strippedFields.push('target.extraArgs');
+      }
+    }
+    if (
+      isPlainRecord(nextTarget.model) &&
+      nextTarget.model.effort !== undefined
+    ) {
+      try {
+        validateOptionalReasoningEffort(
+          nextTarget.model.effort,
+          'target.model.effort',
+          backendId,
+        );
+      } catch {
+        const nextModel: Record<string, unknown> = { ...nextTarget.model };
+        delete nextModel.effort;
+        nextTarget.model = nextModel;
+        strippedFields.push('target.model.effort');
+      }
+    }
+  } else if (nextTarget.kind === 'builtin') {
+    if (nextTarget.effort !== undefined) {
+      try {
+        validateOptionalReasoningEffort(nextTarget.effort, 'target.effort');
+      } catch {
+        delete nextTarget.effort;
+        strippedFields.push('target.effort');
+      }
+    }
+  } else {
+    return undefined;
+  }
+
+  if (strippedFields.length === 0) {
+    return undefined;
+  }
+  try {
+    const profile = validateWorkerProfile({ ...raw, target: nextTarget });
+    return { profile, strippedFields };
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Tolerantly sanitizes persisted `workers` settings from `settings.json` on startup,
  * falling back cleanly to safe defaults on missing or corrupted subfields.
@@ -1534,7 +1606,26 @@ export function sanitizeStoredWorkerSettings(raw: unknown): WorkerSettings {
           customProfiles.push(validated);
         }
       } catch {
-        // Drop malformed persisted entry without failing startup.
+        // WP-A3 upgrade resilience: if a persisted profile only fails because of legacy
+        // non-allowlisted `extraArgs` or an unsupported `effort`, strip ONLY those offending
+        // fields and preserve the profile (with a warning) instead of silently deleting it.
+        // Unsafe `modelId`/`providerId` or structurally invalid profiles are still dropped.
+        const recovered = tryRecoverPersistedProfileStrippingLegacyFields(item);
+        if (recovered && !seen.has(recovered.profile.id)) {
+          seen.add(recovered.profile.id);
+          customProfiles.push(recovered.profile);
+          console.warn(
+            `[workers] Stripped unsupported persisted field(s) (${recovered.strippedFields.join(', ')}) from custom worker profile "${recovered.profile.id}" during settings load.`,
+          );
+        } else {
+          const idHint =
+            isPlainRecord(item) && typeof item.id === 'string'
+              ? item.id.trim()
+              : '<unknown>';
+          console.warn(
+            `[workers] Dropped invalid persisted custom worker profile "${idHint}" during settings load.`,
+          );
+        }
       }
     }
   }

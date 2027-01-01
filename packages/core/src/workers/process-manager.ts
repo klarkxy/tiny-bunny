@@ -483,14 +483,23 @@ const WIN32_DRIVE_ROOT_RE = /^[A-Za-z]:[\\/]/u;
  * Returns `true` strictly when `entry` is an absolute directory/file path for `platform`.
  * Rejects relative entries (`.`, `""`, `./bin`, `relative\\dir`), Windows drive-relative paths
  * (`\\foo`, `C:foo`), and control characters so PATH resolution NEVER searches worker `cwd`.
+ *
+ * When simulating `platform === 'win32'` on a POSIX host (`hostPlatform !== 'win32'`),
+ * POSIX-rooted absolute paths (`/tmp/...`) are permitted so cross-platform test fixtures work
+ * on Linux/macOS CI, while actual Windows hosts (`hostPlatform === 'win32'`) strictly require
+ * drive-rooted (`X:\\...`) or UNC (`\\\\server\\share`) paths and reject leading `/` or `\\`.
  */
 export function isAbsolutePathEntryForPlatform(
   entry: string,
   platform: NodeJS.Platform = process.platform,
+  hostPlatform: NodeJS.Platform = process.platform,
 ): boolean {
   if (!entry || /[\0\r\n]/u.test(entry)) return false;
   if (platform === 'win32') {
-    return WIN32_ABSOLUTE_PATH_RE.test(entry);
+    if (WIN32_ABSOLUTE_PATH_RE.test(entry)) {
+      return true;
+    }
+    return hostPlatform !== 'win32' && path.posix.isAbsolute(entry);
   }
   return path.posix.isAbsolute(entry);
 }

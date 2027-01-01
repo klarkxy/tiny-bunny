@@ -5428,6 +5428,65 @@ async function testWpA3RouterAndDefaultsHardening(): Promise<void> {
       : undefined,
     'high',
   );
+
+  // 4. Persisted settings sanitization strips legacy disallowed extraArgs & unsupported effort
+  //    while preserving the profile, and drops profiles with unsafe leading-'-' modelId.
+  const sanitized = sanitizeStoredWorkerSettings({
+    customProfiles: [
+      {
+        id: 'legacy-claude-upgrade',
+        name: 'Legacy Claude',
+        enabled: true,
+        roleHint: 'worker',
+        costTier: 'high',
+        budgetCapUsdPerTask: 2.5,
+        target: {
+          kind: 'external',
+          backendId: 'native:claude-sdk',
+          authMode: 'api-key',
+          model: {
+            providerId: 'anthropic',
+            modelId: 'claude-sonnet-4-6',
+            effort: 'highest',
+          },
+          access: 'read',
+          sandboxMode: 'read-only',
+          approvalPolicy: 'read-only',
+          extraArgs: ['--settings=legacy.json'],
+        },
+      },
+      {
+        id: 'unsafe-model-drop',
+        name: 'Unsafe Model',
+        enabled: true,
+        roleHint: 'worker',
+        costTier: 'medium',
+        target: {
+          kind: 'external',
+          backendId: 'acp:gemini',
+          authMode: 'api-key',
+          model: { modelId: '--yolo' },
+          access: 'read',
+          sandboxMode: 'read-only',
+          approvalPolicy: 'read-only',
+        },
+      },
+    ],
+  });
+  assert.equal(
+    sanitized.customProfiles.length,
+    1,
+    'Legacy profile should be preserved with offending fields stripped while unsafe modelId is dropped',
+  );
+  const kept = sanitized.customProfiles[0];
+  assert.equal(kept?.id, 'legacy-claude-upgrade');
+  assert.equal(kept?.budgetCapUsdPerTask, 2.5);
+  assert.equal(kept?.target.kind, 'external');
+  if (kept?.target.kind === 'external') {
+    assert.equal(kept.target.extraArgs, undefined);
+    assert.equal(kept.target.model?.modelId, 'claude-sonnet-4-6');
+    assert.equal(kept.target.model?.effort, undefined);
+  }
 }
 
 async function main(): Promise<void> {
