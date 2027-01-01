@@ -676,6 +676,7 @@ export async function probeExternalCommand(
     }
   } catch (error) {
     if (options.signal?.aborted) {
+      await cancelHandle('probe_aborted');
       return buildAbortedProbe(resolvedExecutable);
     }
     return {

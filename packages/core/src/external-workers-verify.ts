@@ -6892,6 +6892,75 @@ async function testProbeExternalCommandAbortRegressions(
     assert.equal(result.reason, 'External adapter probe was aborted.');
     assert.equal(getRemoveListenerCalls(), 1);
   }
+
+  // Case 4: handle.exit rejects while AbortSignal is aborted -> catch branch awaits
+  // single-flight cancelHandle('probe_aborted') before returning aborted result.
+  {
+    const controller = new AbortController();
+    let rejectExit!: (err: Error) => void;
+    let resolveCancel!: () => void;
+    let cancelStarted!: () => void;
+    const cancelStartedPromise = new Promise<void>((resolve) => {
+      cancelStarted = resolve;
+    });
+    const cancelReasons: string[] = [];
+    const getRemoveListenerCalls = trackAbortListenerRemovals(
+      controller.signal,
+    );
+
+    const stubHandle = {
+      runId: 'probe-exit-reject-abort-stub',
+      pid: 999998,
+      ownership: 'per-run',
+      exit: new Promise<never>((_res, rej) => {
+        rejectExit = rej;
+      }),
+      cancel: async (reason?: string) => {
+        cancelReasons.push(reason ?? '');
+        cancelStarted();
+        await new Promise<void>((resolve) => {
+          resolveCancel = resolve;
+        });
+        return { confirmed: true };
+      },
+    } as unknown as ManagedProcessHandle;
+
+    const stubPm = {
+      spawnManaged: async () => stubHandle,
+    } as unknown as WindowsSafeProcessManager;
+
+    let settled = false;
+    const probePromise = probeExternalCommand({
+      backendId: 'acp:gemini',
+      command: fakeCmd,
+      processManager: stubPm,
+      cwd: probeDir,
+      supportsDynamicModel: false,
+      supportsEffort: false,
+      signal: controller.signal,
+    }).then((res) => {
+      settled = true;
+      return res;
+    });
+
+    // Wait for spawnManaged to resolve and handle to be bound.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    controller.abort();
+    await cancelStartedPromise;
+    rejectExit(new Error('handle.exit rejected during abort'));
+
+    // Give the catch branch a turn to run; it must still be awaiting cancelHandle.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(settled, false);
+
+    resolveCancel();
+    const result = await probePromise;
+    assert.deepEqual(cancelReasons, ['probe_aborted']);
+    assert.equal(result.healthy, false);
+    assert.equal(result.available, false);
+    assert.equal(result.reason, 'External adapter probe was aborted.');
+    assert.equal(getRemoveListenerCalls(), 1);
+  }
 }
 
 async function main(): Promise<void> {
