@@ -2,14 +2,12 @@ import assert from 'node:assert/strict';
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -30,130 +28,42 @@ import type {
   CliTurnDiff,
   CliTurnDiffMutationResult,
 } from '@tiny-bunny/shared-contract';
-import {
-  assertSafeIsolatedDataDir,
-  resolveIsolatedDataDir,
-} from './data-dir.js';
 import type { TinyBunnyRuntimeHost } from './runtime-host.js';
 import {
   type RunningCoreServer,
   startCoreServer,
 } from './server/http-server.js';
+import {
+  authHeaders,
+  parseVerifyArgs,
+  rawHttpRequest,
+  resolveVerifyWorkspace,
+  type VerifyCliOptions,
+} from './verify-shared/primitives.js';
 
-interface VerifyCliOptions {
-  readonly dataDir?: string;
-  readonly keepDataDir: boolean;
-}
+const VERIFY_HTTP_DEFAULTS = {
+  defaultHostHeader: true,
+  defaultBodyContentType: 'application/json; charset=utf-8',
+} as const;
 
-function parseVerifyArgs(argv: readonly string[]): VerifyCliOptions {
-  let dataDir: string | undefined;
-  let keepDataDir = false;
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === undefined) continue;
-    if (arg === '--data-dir') {
-      const next = argv[i + 1];
-      if (!next || next.startsWith('-'))
-        throw new Error('--data-dir requires a path');
-      dataDir = next;
-      i += 1;
-    } else if (arg.startsWith('--data-dir=')) {
-      dataDir = arg.slice('--data-dir='.length);
-    } else if (arg === '--keep-data-dir') {
-      keepDataDir = true;
-    }
-  }
-  return { dataDir, keepDataDir };
-}
-
-interface HttpResult {
-  readonly status: number;
-  readonly body: string;
-  json<T>(): T;
-}
-
-function rawHttpRequest(options: {
-  readonly port: number;
-  readonly method: string;
-  readonly path: string;
-  readonly headers?: Record<string, string>;
-  readonly body?: string;
-}): Promise<HttpResult> {
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port: options.port,
-        path: options.path,
-        method: options.method,
-        headers: {
-          Host: `127.0.0.1:${options.port}`,
-          ...(options.body !== undefined
-            ? {
-                'Content-Type': 'application/json; charset=utf-8',
-                'Content-Length': String(
-                  Buffer.byteLength(options.body, 'utf8'),
-                ),
-              }
-            : {}),
-          ...(options.headers ?? {}),
-        },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () => {
-          const body = Buffer.concat(chunks).toString('utf8');
-          resolve({
-            status: res.statusCode ?? 0,
-            body,
-            json<T>() {
-              return JSON.parse(body) as T;
-            },
-          });
-        });
-      },
-    );
-    req.on('error', reject);
-    if (options.body !== undefined) req.write(options.body);
-    req.end();
-  });
-}
-
-function authHeaders(token: string, port: number): Record<string, string> {
-  return {
-    Authorization: `Bearer ${token}`,
-    Host: `127.0.0.1:${port}`,
-    Origin: `http://127.0.0.1:${port}`,
-  };
-}
-
-function resolveVerifyWorkspace(cliDataDir?: string): {
-  readonly runRoot: string;
-  readonly dataDir: string;
-  readonly workspaceDir: string;
-  readonly projectDir: string;
-} {
-  const baseRoot = cliDataDir
-    ? path.resolve(cliDataDir)
-    : resolveIsolatedDataDir(undefined, `p2-bridges-${Date.now()}`);
-  // Always assert safety BEFORE creating directories or writing files.
-  assertSafeIsolatedDataDir(baseRoot);
-  mkdirSync(baseRoot, { recursive: true });
-  const runRoot = mkdtempSync(path.join(baseRoot, 'p2-bridges-run-'));
-  const dataDir = path.join(runRoot, 'data');
-  const workspaceDir = path.join(runRoot, 'workspace');
-  const projectDir = path.join(runRoot, 'authorized-project');
-  mkdirSync(dataDir, { recursive: true });
-  mkdirSync(workspaceDir, { recursive: true });
-  mkdirSync(projectDir, { recursive: true });
-  return { runRoot, dataDir, workspaceDir, projectDir };
-}
+const VERIFY_AUTH_OPTIONS = {
+  includeContentType: false,
+} as const;
 
 async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
-  const { runRoot, dataDir, workspaceDir, projectDir } = resolveVerifyWorkspace(
-    cliOptions.dataDir,
-  );
+  const {
+    runRoot,
+    subdirs: { dataDir, workspaceDir, projectDir },
+  } = resolveVerifyWorkspace({
+    prefix: 'p2-bridges',
+    explicitDir: cliOptions.dataDir,
+    baseMode: 'isolated-timestamp',
+    subdirs: {
+      dataDir: 'data',
+      workspaceDir: 'workspace',
+      projectDir: 'authorized-project',
+    },
+  });
   const homeMinimaxDir = path.join(os.homedir(), '.minimax');
   const homeMinimaxBefore = existsSync(homeMinimaxDir)
     ? statSync(homeMinimaxDir).mtimeMs
@@ -212,10 +122,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     // 0. Non-Stub Real-Runtime Bridge Contract Verification (zero method overrides)
     // -------------------------------------------------------------------------
     const realSessionDiffRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/bridges/diff/conversations/bunny',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(realSessionDiffRes.status, 200, realSessionDiffRes.body);
     const realSessionDiff = realSessionDiffRes.json<CliSessionDiff>();
@@ -226,10 +141,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.equal(typeof realSessionDiff.truncated, 'boolean');
 
     const realTurnDiffMissingRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/diff/conversations/bunny/turn',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ changeSetId: 'cs-real-runtime-nonexistent' }),
     });
     assert.ok(
@@ -244,10 +164,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     );
 
     const realSandboxGetRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/security/sandbox',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(realSandboxGetRes.status, 200, realSandboxGetRes.body);
     const realSandboxInitial = realSandboxGetRes.json<CliSandboxStatus>();
@@ -263,10 +188,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     );
 
     const realViolationsRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/bridges/sandbox/violations',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(realViolationsRes.status, 200, realViolationsRes.body);
     assert.ok(Array.isArray(realViolationsRes.json<CliSandboxViolation[]>()));
@@ -278,10 +208,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     // 1. Cron V2: CRUD, hidden session rejection, idempotent trigger, status honesty & restart readback
     // -------------------------------------------------------------------------
     const badTargetRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/cron/definitions',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         name: 'Forbidden MiniApp Target',
         prompt: 'Should fail',
@@ -296,10 +231,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     );
 
     const createCronRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/cron/definitions',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         name: 'Morning Digest',
         prompt: 'Summarize today tasks',
@@ -320,20 +260,30 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.equal(createdCron.schedule.kind, 'recurring');
 
     const listCronRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/bridges/cron/definitions?limit=10',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(listCronRes.status, 200);
     const cronPage = listCronRes.json<CliCronPage<CliCronDefinition>>();
     assert.ok(cronPage.items.some((c) => c.cronId === createdCron.cronId));
 
     const patchCronRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PATCH',
       path: `/v1/cli/bridges/cron/definitions/${encodeURIComponent(createdCron.cronId)}`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         name: 'Morning Digest Updated',
         sessionTarget: { mode: 'sessionId', sessionId: 'bunny' },
@@ -348,10 +298,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     });
 
     const disableCronRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: `/v1/cli/bridges/cron/definitions/${encodeURIComponent(createdCron.cronId)}/enabled`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ enabled: false }),
     });
     assert.equal(disableCronRes.status, 200);
@@ -377,17 +332,27 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     }) as typeof liveHost.host.desktopBridges.cron.triggerManualRun;
 
     const trig1 = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: `/v1/cli/bridges/cron/definitions/${encodeURIComponent(createdCron.cronId)}/run`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ requestId: 'req-fixed-1' }),
     });
     const trig2 = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: `/v1/cli/bridges/cron/definitions/${encodeURIComponent(createdCron.cronId)}/run`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ requestId: 'req-fixed-1' }),
     });
     assert.equal(trig1.status, 200, trig1.body);
@@ -417,10 +382,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     liveHost.host.desktopBridges.cron.triggerManualRun = origTrigger;
 
     const runsRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: `/v1/cli/bridges/cron/definitions/${encodeURIComponent(createdCron.cronId)}/runs?limit=5`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(runsRes.status, 200);
     assert.ok(Array.isArray(runsRes.json<CliCronPage<CliCronRun>>().items));
@@ -428,10 +398,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     // Create a second disposable cron and delete it
     const tempCron = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/bridges/cron/definitions',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           name: 'Disposable Once',
           prompt: 'One shot',
@@ -442,10 +417,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       })
     ).json<CliCronDefinition>();
     const delCronRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'DELETE',
       path: `/v1/cli/bridges/cron/definitions/${encodeURIComponent(tempCron.cronId)}`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(delCronRes.status, 204);
     pass(
@@ -456,10 +436,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     // 2. Hooks Management: user/project authorization, revision 409, zero command/path leak
     // -------------------------------------------------------------------------
     const badUserHookRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/bridges/hooks?scope=user&folderId=f-any',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(
       badUserHookRes.status,
@@ -468,10 +453,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     );
 
     const unauthProjHookRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/bridges/hooks?scope=project&folderId=not-granted',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.ok(
       unauthProjHookRes.status === 403 || unauthProjHookRes.status === 404,
@@ -480,10 +470,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // Regression (#3): Read-only project folder allows listHooks (200) but MUST reject writes with 403 FOLDER_READ_ONLY
     const grantReadOnlyRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/folders/grants',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         folder: {
           id: 'proj-hooks',
@@ -497,10 +492,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.equal(grantReadOnlyRes.status, 200, grantReadOnlyRes.body);
 
     const readOnlyListHooksRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/bridges/hooks?scope=project&folderId=proj-hooks',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(
       readOnlyListHooksRes.status,
@@ -510,10 +510,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     const readOnlyList = readOnlyListHooksRes.json<CliHookList>();
 
     const readOnlyCreateRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/hooks',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         scope: 'project',
         folderId: 'proj-hooks',
@@ -534,10 +539,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.ok(readOnlyCreateRes.body.includes('FOLDER_READ_ONLY'));
 
     const readOnlyScopeToggleRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/bridges/hooks/scope/enabled',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         scope: 'project',
         folderId: 'proj-hooks',
@@ -554,10 +564,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // Upgrade project folder to read-write
     const grantRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/folders/grants',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         folder: {
           id: 'proj-hooks',
@@ -571,10 +586,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.equal(grantRes.status, 200, grantRes.body);
 
     const editMetaCreateRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/bridges/hooks/edit-meta?scope=project&folderId=proj-hooks',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(editMetaCreateRes.status, 200, editMetaCreateRes.body);
     assert.ok(
@@ -592,10 +612,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // Validation: invalid expectedGrantGeneration & user-scope expectedGrantGeneration rejected with 400
     const badGenZeroRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/hooks',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         scope: 'project',
         folderId: 'proj-hooks',
@@ -611,10 +636,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     );
 
     const badUserGenRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/hooks',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         scope: 'user',
         expectedRevision: 'any',
@@ -629,10 +659,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     );
 
     const createHookRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/hooks',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         scope: 'project',
         folderId: 'proj-hooks',
@@ -662,17 +697,27 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // Cross-instance grant-generation enforcement: another Electron instance revokes & re-grants the same folderId
     await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/settings',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ kind: 'revoke-folder', folderId: 'proj-hooks' }),
     });
     const regrantRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/folders/grants',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         folder: {
           id: 'proj-hooks',
@@ -687,10 +732,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     const afterRegrantMeta = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/bridges/hooks/edit-meta?scope=project&folderId=proj-hooks',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CoreHookEditMeta>();
     assert.ok(
@@ -701,10 +751,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // Every hook write endpoint MUST reject the stale grantGeneration with 409 FOLDER_GRANT_STALE
     const staleCreateGenRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/hooks',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         scope: 'project',
         folderId: 'proj-hooks',
@@ -717,10 +772,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.ok(staleCreateGenRes.body.includes('FOLDER_GRANT_STALE'));
 
     const staleUpdateGenRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: `/v1/cli/bridges/hooks/${encodeURIComponent(createdHookList.hookId)}`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         scope: 'project',
         folderId: 'proj-hooks',
@@ -733,10 +793,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.ok(staleUpdateGenRes.body.includes('FOLDER_GRANT_STALE'));
 
     const staleToggleGenRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: `/v1/cli/bridges/hooks/${encodeURIComponent(createdHookList.hookId)}/enabled`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         scope: 'project',
         folderId: 'proj-hooks',
@@ -749,10 +814,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.ok(staleToggleGenRes.body.includes('FOLDER_GRANT_STALE'));
 
     const staleScopeGenRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/bridges/hooks/scope/enabled',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         scope: 'project',
         folderId: 'proj-hooks',
@@ -765,10 +835,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.ok(staleScopeGenRes.body.includes('FOLDER_GRANT_STALE'));
 
     const staleDeleteGenRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'DELETE',
       path: `/v1/cli/bridges/hooks/${encodeURIComponent(createdHookList.hookId)}`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         scope: 'project',
         folderId: 'proj-hooks',
@@ -781,10 +856,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // Main-only edit-meta for existing hook carries command for Main window (still no configPath)
     const editMetaUpdateRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: `/v1/cli/bridges/hooks/edit-meta?scope=project&folderId=proj-hooks&hookId=${encodeURIComponent(createdHookList.hookId)}`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(editMetaUpdateRes.status, 200);
     const editMetaUpdate = editMetaUpdateRes.json<CoreHookEditMeta>();
@@ -796,10 +876,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // Stale expectedRevision MUST return 409 CONFLICT
     const staleHookRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: `/v1/cli/bridges/hooks/${encodeURIComponent(createdHookList.hookId)}/enabled`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         scope: 'project',
         folderId: 'proj-hooks',
@@ -815,10 +900,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // Toggle hook & scope with current revision
     const toggleHookRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: `/v1/cli/bridges/hooks/${encodeURIComponent(createdHookList.hookId)}/enabled`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         scope: 'project',
         folderId: 'proj-hooks',
@@ -831,10 +921,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.equal(afterToggle.hooks[0]?.enabled, false);
 
     const toggleScopeRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/bridges/hooks/scope/enabled',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         scope: 'project',
         folderId: 'proj-hooks',
@@ -847,10 +942,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.equal(afterScopeToggle.enabled, false);
 
     const delHookRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'DELETE',
       path: `/v1/cli/bridges/hooks/${encodeURIComponent(createdHookList.hookId)}`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         scope: 'project',
         folderId: 'proj-hooks',
@@ -862,17 +962,27 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // Revoke folder grant -> project hooks must immediately be rejected
     await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/settings',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ kind: 'revoke-folder', folderId: 'proj-hooks' }),
     });
     const afterRevokeHookRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/bridges/hooks?scope=project&folderId=proj-hooks',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.ok(
       afterRevokeHookRes.status === 403 || afterRevokeHookRes.status === 404,
@@ -886,10 +996,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     // 3. Real Live MCP Probe (testConfiguredServer gate; NEVER fake connected from listToolsLive fallback)
     // -------------------------------------------------------------------------
     const createMcpRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         name: 'probe-live-demo',
         transport: 'stdio',
@@ -901,10 +1016,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // Non-stub real-runtime MCP live probe (zero overrides on mcpLive)
     const realMcpProbeRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers/probe-live-demo/probe',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(realMcpProbeRes.status, 200, realMcpProbeRes.body);
     assert.equal(
@@ -931,10 +1051,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       };
     const probePoolOff = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/mcp/servers/probe-live-demo/probe',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliMcpProbeResult>();
     assert.equal(
@@ -958,10 +1083,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     });
     const probeFailed = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/mcp/servers/probe-live-demo/probe',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliMcpProbeResult>();
     assert.equal(probeFailed.state, 'failed');
@@ -976,10 +1106,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       };
     const probeListFailed = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/mcp/servers/probe-live-demo/probe',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliMcpProbeResult>();
     assert.equal(
@@ -997,10 +1132,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         ] as never;
     const probeConnected = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/mcp/servers/probe-live-demo/probe',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliMcpProbeResult>();
     assert.deepEqual(probeConnected, {
@@ -1021,10 +1161,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     // 4. Session & Turn Diff: ownership guard, path confinement, redaction, truncation, revert/reapply
     // -------------------------------------------------------------------------
     const hiddenDiffRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/bridges/diff/conversations/miniapp:private-app',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(
       hiddenDiffRes.status,
@@ -1135,10 +1280,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     });
 
     const sessionDiffRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/bridges/diff/conversations/bunny',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(sessionDiffRes.status, 200, sessionDiffRes.body);
     const sessionDiff = sessionDiffRes.json<CliSessionDiff>();
@@ -1234,10 +1384,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         ],
       });
       const uncDiffRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/bridges/diff/conversations/bunny',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       });
       assert.equal(uncDiffRes.status, 200, uncDiffRes.body);
       const uncDiff = uncDiffRes.json<CliSessionDiff>();
@@ -1283,10 +1438,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         ],
       });
       const posixRepeatedRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/bridges/diff/conversations/bunny',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       });
       assert.equal(posixRepeatedRes.status, 200, posixRepeatedRes.body);
       const posixRepeated = posixRepeatedRes.json<CliSessionDiff>();
@@ -1324,10 +1484,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       });
       const perfStart = Date.now();
       const perfDiffRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/bridges/diff/conversations/bunny',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       });
       const perfElapsedMs = Date.now() - perfStart;
       assert.equal(perfDiffRes.status, 200, perfDiffRes.body);
@@ -1412,10 +1577,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // Regression (#15): uninspected changeSetId MUST be rejected before touching runtime!
     const uninspectedRevertRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/diff/conversations/bunny/revert',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ changeSetId: 'cs-never-inspected' }),
     });
     assert.equal(uninspectedRevertRes.status, 200);
@@ -1430,10 +1600,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     );
 
     const turnDiffRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/diff/conversations/bunny/turn',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ changeSetId: 'cs-turn-1' }),
     });
     assert.equal(turnDiffRes.status, 200);
@@ -1441,17 +1616,27 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // Inspect cs-conflict first so conflict test exercises runtime 409 mapping
     await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/diff/conversations/bunny/turn',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ changeSetId: 'cs-conflict' }),
     });
     const conflictRevertRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/diff/conversations/bunny/revert',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ changeSetId: 'cs-conflict' }),
     });
     assert.equal(conflictRevertRes.status, 200);
@@ -1461,10 +1646,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     });
 
     const okRevertRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/diff/conversations/bunny/revert',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ changeSetId: 'cs-turn-1' }),
     });
     assert.equal(okRevertRes.status, 200);
@@ -1473,10 +1663,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     if (reverted.success) assert.equal(reverted.turnDiff?.canReapply, true);
 
     const okReapplyRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/diff/conversations/bunny/reapply',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ changeSetId: 'cs-turn-1' }),
     });
     assert.equal(okReapplyRes.status, 200);
@@ -1548,10 +1743,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       };
     };
     const raceReadPromise = rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/diff/conversations/bunny/turn',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ changeSetId: 'cs-turn-1' }),
     });
     let raceWaitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1579,10 +1779,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       if (raceWaitTimer) clearTimeout(raceWaitTimer);
     }
     const raceRevertRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/bridges/diff/conversations/bunny/revert',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ changeSetId: 'cs-turn-1' }),
     });
     assert.equal(raceRevertRes.status, 200);
@@ -1660,10 +1865,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     );
 
     const putSandboxRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/security/sandbox',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         enabled: true,
         filesystem: {
@@ -1705,10 +1915,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       },
     ];
     const violationsRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/bridges/sandbox/violations',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(violationsRes.status, 200, violationsRes.body);
     assert.ok(
@@ -1740,10 +1955,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     // -------------------------------------------------------------------------
     // #40: Fresh install must start with ALL memory layers strictly OFF and zero implicit bunny/memory dir creation.
     const defaultMemRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/bridges/memory/config',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(defaultMemRes.status, 200, defaultMemRes.body);
     const defaultMemState = defaultMemRes.json<CliMemoryState>();
@@ -1792,10 +2012,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     }) as typeof liveHost.host.apiHost.updateConfig;
 
     const memAtomicRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/bridges/memory/config',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         legacy: { enabled: true, proactive: true },
         v2: { enabled: true, writeEnabled: true, recallEnabled: false },
@@ -1821,10 +2046,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // User profile & role profiles
     const writeUserRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/bridges/memory/user',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         content: '# User Profile\nPrefer concise replies.',
       }),
@@ -1836,10 +2066,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     );
 
     const badRoleRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/bridges/memory/agents/app-secret-miniapp',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(
       badRoleRes.status,
@@ -1848,10 +2083,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     );
 
     const writePlannerRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/bridges/memory/agents/planner',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         content: '# Planner Notes\nBreak tasks into milestones.',
       }),
@@ -1870,10 +2110,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     );
     const bunnyTopics = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/bridges/memory/agents/bunny/topics',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliMemoryTopic[]>();
     assert.equal(bunnyTopics.length, 1);
@@ -1888,10 +2133,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // Cross-role access using bunny's topicId against planner MUST return 404
     const crossRoleTopicRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: `/v1/cli/bridges/memory/agents/planner/topics/${encodeURIComponent(topicHandle)}`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(
       crossRoleTopicRes.status,
@@ -1901,28 +2151,43 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // Path traversal raw filename attempt MUST return 400
     const traversalTopicRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/bridges/memory/agents/bunny/topics/..%2Fuser.md',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(traversalTopicRes.status, 400);
 
     const topicDetail = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: `/v1/cli/bridges/memory/agents/bunny/topics/${encodeURIComponent(topicHandle)}`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliMemoryTopicDetail>();
     assert.equal(topicDetail.content, 'Always verify patches.');
 
     const delTopicRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'DELETE',
       path: `/v1/cli/bridges/memory/agents/bunny/topics/${encodeURIComponent(topicHandle)}`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(delTopicRes.status, 204);
 
@@ -1940,10 +2205,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     const reloadedCron = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server2.port,
         method: 'GET',
         path: `/v1/cli/bridges/cron/definitions/${encodeURIComponent(createdCron.cronId)}`,
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: authHeaders(
+          server2.ownerToken,
+          server2.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliCronDefinition>();
     assert.equal(reloadedCron.name, 'Morning Digest Updated');
@@ -1951,10 +2221,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     const reloadedSandbox = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server2.port,
         method: 'GET',
         path: '/v1/cli/security/sandbox',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: authHeaders(
+          server2.ownerToken,
+          server2.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliSandboxStatus>();
     assert.equal(reloadedSandbox.configured.enabled, true);
@@ -1972,10 +2247,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     const reloadedMem = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server2.port,
         method: 'GET',
         path: '/v1/cli/bridges/memory/config',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: authHeaders(
+          server2.ownerToken,
+          server2.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliMemoryState>();
     assert.deepEqual(reloadedMem.legacy, { enabled: true, proactive: true });
@@ -1989,10 +2269,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     const reloadedUserMem = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server2.port,
         method: 'GET',
         path: '/v1/cli/bridges/memory/user',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: authHeaders(
+          server2.ownerToken,
+          server2.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliMemoryProfile>();
     assert.equal(
@@ -2002,10 +2287,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     // Verify Core-persisted folderGrantGeneration survives Core restart (re-granting proj-hooks advances strictly above initialGrantGen)
     const restartRegrantRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server2.port,
       method: 'POST',
       path: '/v1/folders/grants',
-      headers: authHeaders(server2.ownerToken, server2.port),
+      headers: authHeaders(
+        server2.ownerToken,
+        server2.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         folder: {
           id: 'proj-hooks',
@@ -2019,10 +2309,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.equal(restartRegrantRes.status, 200, restartRegrantRes.body);
     const restartEditMeta = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server2.port,
         method: 'GET',
         path: '/v1/cli/bridges/hooks/edit-meta?scope=project&folderId=proj-hooks',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: authHeaders(
+          server2.ownerToken,
+          server2.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CoreHookEditMeta>();
     assert.ok(
@@ -2032,10 +2327,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       'Persisted folderGrantGeneration must monotonically survive Core restarts',
     );
     const restartStaleGenRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server2.port,
       method: 'POST',
       path: '/v1/cli/bridges/hooks',
-      headers: authHeaders(server2.ownerToken, server2.port),
+      headers: authHeaders(
+        server2.ownerToken,
+        server2.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         scope: 'project',
         folderId: 'proj-hooks',
@@ -2066,12 +2366,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     });
     try {
       const preSaveRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: offlineSandboxServer.port,
         method: 'PUT',
         path: '/v1/cli/security/sandbox',
         headers: authHeaders(
           offlineSandboxServer.ownerToken,
           offlineSandboxServer.port,
+          VERIFY_AUTH_OPTIONS,
         ),
         body: JSON.stringify({
           enabled: true,
@@ -2222,12 +2524,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
           };
 
         const initialEnforcedRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: syncedLiveServer.port,
           method: 'PUT',
           path: '/v1/cli/security/sandbox',
           headers: authHeaders(
             syncedLiveServer.ownerToken,
             syncedLiveServer.port,
+            VERIFY_AUTH_OPTIONS,
           ),
           body: JSON.stringify({
             enabled: true,
@@ -2263,12 +2567,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         }) as typeof syncedHost.host.apiHost.updateConfig;
 
         const inFlightPut = rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: syncedLiveServer.port,
           method: 'PUT',
           path: '/v1/cli/security/sandbox',
           headers: authHeaders(
             syncedLiveServer.ownerToken,
             syncedLiveServer.port,
+            VERIFY_AUTH_OPTIONS,
           ),
           body: JSON.stringify({
             enabled: true,
@@ -2307,12 +2613,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         }
 
         const concurrentGetRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: syncedLiveServer.port,
           method: 'GET',
           path: '/v1/cli/security/sandbox',
           headers: authHeaders(
             syncedLiveServer.ownerToken,
             syncedLiveServer.port,
+            VERIFY_AUTH_OPTIONS,
           ),
         });
         assert.equal(concurrentGetRes.status, 200);
@@ -2344,12 +2652,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         // Regression (R2 c71b2611cc32 #a): plain Error without .code must NEVER mark enforced
         mockApplyMode = 'throw-plain-error';
         const plainErrPutRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: syncedLiveServer.port,
           method: 'PUT',
           path: '/v1/cli/security/sandbox',
           headers: authHeaders(
             syncedLiveServer.ownerToken,
             syncedLiveServer.port,
+            VERIFY_AUTH_OPTIONS,
           ),
           body: JSON.stringify({
             enabled: true,
@@ -2374,12 +2684,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         // Regression (R2 c71b2611cc32 #b): ready backend with mismatched/stale policy must NOT mark enforced
         mockApplyMode = 'stale-policy';
         const stalePolicyPutRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: syncedLiveServer.port,
           method: 'PUT',
           path: '/v1/cli/security/sandbox',
           headers: authHeaders(
             syncedLiveServer.ownerToken,
             syncedLiveServer.port,
+            VERIFY_AUTH_OPTIONS,
           ),
           body: JSON.stringify({
             enabled: true,
@@ -2407,12 +2719,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         // Regression (R2 91a745534680): initializing -> ready auto-promotes on subsequent GET /sandbox
         mockApplyMode = 'initializing';
         const initPutRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: syncedLiveServer.port,
           method: 'PUT',
           path: '/v1/cli/security/sandbox',
           headers: authHeaders(
             syncedLiveServer.ownerToken,
             syncedLiveServer.port,
+            VERIFY_AUTH_OPTIONS,
           ),
           body: JSON.stringify({
             enabled: true,
@@ -2433,12 +2747,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         );
         sbState = 'ready';
         const promotedGetRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: syncedLiveServer.port,
           method: 'GET',
           path: '/v1/cli/security/sandbox',
           headers: authHeaders(
             syncedLiveServer.ownerToken,
             syncedLiveServer.port,
+            VERIFY_AUTH_OPTIONS,
           ),
         });
         assert.equal(promotedGetRes.status, 200);
@@ -2478,12 +2794,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         ).cliSecurity;
         cliSecurityInternal.clearConfirmedSandboxSnapshot();
         const beforeResyncGet = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: syncedLiveServer.port,
           method: 'GET',
           path: '/v1/cli/security/sandbox',
           headers: authHeaders(
             syncedLiveServer.ownerToken,
             syncedLiveServer.port,
+            VERIFY_AUTH_OPTIONS,
           ),
         });
         assert.equal(beforeResyncGet.status, 200);
@@ -2500,12 +2818,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
           'syncPersistedSandboxToLiveHost must re-apply enabled sandbox on fresh host even when sandboxPendingSync === false (be20aea00714)',
         );
         const afterResyncGet = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: syncedLiveServer.port,
           method: 'GET',
           path: '/v1/cli/security/sandbox',
           headers: authHeaders(
             syncedLiveServer.ownerToken,
             syncedLiveServer.port,
+            VERIFY_AUTH_OPTIONS,
           ),
         });
         assert.equal(afterResyncGet.status, 200);
@@ -2525,12 +2845,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         // to advance generation / report changedFields must NOT be marked enforced!
         mockApplyMode = 'same-count-no-gen';
         const sameCountSwapRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: syncedLiveServer.port,
           method: 'PUT',
           path: '/v1/cli/security/sandbox',
           headers: authHeaders(
             syncedLiveServer.ownerToken,
             syncedLiveServer.port,
+            VERIFY_AUTH_OPTIONS,
           ),
           body: JSON.stringify({
             enabled: true,
@@ -2559,12 +2881,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         // changedFields must NOT register pendingActivationSandbox or promote to enforced on ready!
         mockApplyMode = 'initializing-no-gen';
         const initNoGenPutRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: syncedLiveServer.port,
           method: 'PUT',
           path: '/v1/cli/security/sandbox',
           headers: authHeaders(
             syncedLiveServer.ownerToken,
             syncedLiveServer.port,
+            VERIFY_AUTH_OPTIONS,
           ),
           body: JSON.stringify({
             enabled: true,
@@ -2583,12 +2907,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         assert.equal(initNoGenPutRes.status, 200);
         sbState = 'ready';
         const initNoGenGetRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: syncedLiveServer.port,
           method: 'GET',
           path: '/v1/cli/security/sandbox',
           headers: authHeaders(
             syncedLiveServer.ownerToken,
             syncedLiveServer.port,
+            VERIFY_AUTH_OPTIONS,
           ),
         });
         assert.equal(initNoGenGetRes.status, 200);
@@ -2604,12 +2930,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         // failed updateConfig must NOT promote A or clear config B's sandboxPendingSync!
         mockApplyMode = 'initializing';
         const configARes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: syncedLiveServer.port,
           method: 'PUT',
           path: '/v1/cli/security/sandbox',
           headers: authHeaders(
             syncedLiveServer.ownerToken,
             syncedLiveServer.port,
+            VERIFY_AUTH_OPTIONS,
           ),
           body: JSON.stringify({
             enabled: true,
@@ -2629,12 +2957,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
           throw new Error('simulated config.yaml write error for config B');
         }) as typeof syncedHost.host.apiHost.updateConfig;
         const configBRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: syncedLiveServer.port,
           method: 'PUT',
           path: '/v1/cli/security/sandbox',
           headers: authHeaders(
             syncedLiveServer.ownerToken,
             syncedLiveServer.port,
+            VERIFY_AUTH_OPTIONS,
           ),
           body: JSON.stringify({
             enabled: true,
@@ -2657,12 +2987,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         // Now config A finishes initializing on the backend -> GET must NOT clear config B pendingSync
         sbState = 'ready';
         const afterStaleInitGet = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: syncedLiveServer.port,
           method: 'GET',
           path: '/v1/cli/security/sandbox',
           headers: authHeaders(
             syncedLiveServer.ownerToken,
             syncedLiveServer.port,
+            VERIFY_AUTH_OPTIONS,
           ),
         });
         assert.equal(afterStaleInitGet.status, 200);
@@ -2714,12 +3046,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     });
     try {
       const seedGrantRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: seedCorruptServer.port,
         method: 'POST',
         path: '/v1/folders/grants',
         headers: authHeaders(
           seedCorruptServer.ownerToken,
           seedCorruptServer.port,
+          VERIFY_AUTH_OPTIONS,
         ),
         body: JSON.stringify({
           folder: {
@@ -2733,12 +3067,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       });
       assert.equal(seedGrantRes.status, 200, seedGrantRes.body);
       const seedSandboxRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: seedCorruptServer.port,
         method: 'PUT',
         path: '/v1/cli/security/sandbox',
         headers: authHeaders(
           seedCorruptServer.ownerToken,
           seedCorruptServer.port,
+          VERIFY_AUTH_OPTIONS,
         ),
         body: JSON.stringify({
           enabled: true,
@@ -2836,7 +3172,9 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
   }
 }
 
-const parsedArgs = parseVerifyArgs(process.argv.slice(2));
+const parsedArgs = parseVerifyArgs(process.argv.slice(2), {
+  dataDirValidation: 'require-non-flag',
+});
 const strippedArgv: string[] = process.argv.slice(0, 2);
 for (let i = 2; i < process.argv.length; i += 1) {
   const arg = process.argv[i];

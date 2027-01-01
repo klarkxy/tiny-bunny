@@ -37,74 +37,13 @@ import type {
   Settings,
 } from '@tiny-bunny/shared-contract';
 
-import {
-  assertSafeIsolatedDataDir,
-  resolveIsolatedDataDir,
-} from './data-dir.js';
 import { startCoreServer } from './server/index.js';
-
-interface RawHttpResult {
-  readonly status: number;
-  readonly body: string;
-  json<T = unknown>(): T;
-}
-
-function rawHttpRequest(options: {
-  readonly port: number;
-  readonly method: string;
-  readonly path: string;
-  readonly headers?: Record<string, string>;
-  readonly body?: string;
-}): Promise<RawHttpResult> {
-  return new Promise((resolve, reject) => {
-    const headers: Record<string, string> = { ...(options.headers ?? {}) };
-    if (
-      options.body !== undefined &&
-      !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')
-    ) {
-      headers['Content-Length'] = String(
-        Buffer.byteLength(options.body, 'utf8'),
-      );
-    }
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port: options.port,
-        method: options.method,
-        path: options.path,
-        headers,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () => {
-          const body = Buffer.concat(chunks).toString('utf8');
-          resolve({
-            status: res.statusCode ?? 0,
-            body,
-            json<T = unknown>(): T {
-              return JSON.parse(body) as T;
-            },
-          });
-        });
-      },
-    );
-    req.on('error', reject);
-    if (options.body !== undefined) {
-      req.write(options.body);
-    }
-    req.end();
-  });
-}
-
-function authHeaders(token: string, port: number): Record<string, string> {
-  return {
-    Host: `127.0.0.1:${port}`,
-    Origin: `http://127.0.0.1:${port}`,
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-  };
-}
+import {
+  authHeaders,
+  parseVerifyArgs,
+  rawHttpRequest,
+  resolveVerifyWorkspace,
+} from './verify-shared/primitives.js';
 
 interface FourProtocolStubServer {
   readonly baseUrl: string;
@@ -419,50 +358,6 @@ function createMockMiniMaxOAuthHarness(): {
   return harness;
 }
 
-function parseVerifyArgs(argv: readonly string[]): {
-  readonly dataDir?: string;
-  readonly keepDataDir: boolean;
-} {
-  let dataDir: string | undefined;
-  let keepDataDir = false;
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--data-dir') {
-      dataDir = argv[++i];
-    } else if (arg?.startsWith('--data-dir=')) {
-      dataDir = arg.slice('--data-dir='.length);
-    } else if (arg === '--keep-data-dir') {
-      keepDataDir = true;
-    }
-  }
-  return { dataDir, keepDataDir };
-}
-
-/**
- * Resolves a 100% exclusive per-run workspace under a safe parent directory:
- * - Treats externally supplied `--data-dir`, `TINY_BUNNY_DATA_DIR`, or `MINIMAX_DATA_DIR` strictly
- *   as a parent container and creates a brand-new unique `p1-account-run-*` child via `mkdtempSync`.
- * - Never writes into, overwrites, or deletes pre-existing files in the caller's external directory.
- */
-function resolveVerifyWorkspace(options: {
-  readonly explicitDir?: string;
-  readonly env?: NodeJS.ProcessEnv;
-}): { readonly parentDir: string; readonly runRoot: string } {
-  const env = options.env ?? process.env;
-  const externalDir =
-    options.explicitDir?.trim() ||
-    env.TINY_BUNNY_DATA_DIR?.trim() ||
-    env.MINIMAX_DATA_DIR?.trim();
-  const parentDir = externalDir
-    ? assertSafeIsolatedDataDir(externalDir)
-    : path.dirname(resolveIsolatedDataDir(undefined, 'p1-account-base'));
-  mkdirSync(parentDir, { recursive: true });
-  const runRoot = assertSafeIsolatedDataDir(
-    mkdtempSync(path.join(parentDir, 'p1-account-run-')),
-  );
-  return { parentDir, runRoot };
-}
-
 export async function runP1AccountVerify(
   cliOptions: {
     readonly dataDir?: string;
@@ -470,6 +365,7 @@ export async function runP1AccountVerify(
   } = {},
 ): Promise<void> {
   const { runRoot } = resolveVerifyWorkspace({
+    prefix: 'p1-account',
     explicitDir: cliOptions.dataDir,
   });
 
@@ -504,6 +400,7 @@ export async function runP1AccountVerify(
       'utf8',
     );
     const probeWorkspace = resolveVerifyWorkspace({
+      prefix: 'p1-account',
       env: { MINIMAX_DATA_DIR: simExternalParent },
     });
     assert.notEqual(

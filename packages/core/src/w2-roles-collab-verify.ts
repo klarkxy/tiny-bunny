@@ -45,150 +45,27 @@ import {
   resolveIsolatedDataDir,
 } from './data-dir.js';
 import { type RunningCoreServer, startCoreServer } from './server/index.js';
+import {
+  authHeaders,
+  createDeferred,
+  rawHttpRequest,
+  waitUntil,
+  withTimeout,
+} from './verify-shared/primitives.js';
+
+const VERIFY_HTTP_DEFAULTS = {
+  timeoutMs: 25_000,
+} as const;
 
 function msgText(message: ChatMessage): string {
   return 'text' in message ? message.text : '';
 }
 
-interface RawHttpResult {
-  readonly status: number;
-  readonly body: string;
-  json<T = unknown>(): T;
-}
-
-function rawHttpRequest(options: {
-  readonly port: number;
-  readonly method: string;
-  readonly path: string;
-  readonly headers?: Record<string, string>;
-  readonly body?: string;
-  readonly timeoutMs?: number;
-}): Promise<RawHttpResult> {
-  return new Promise((resolve, reject) => {
-    const headers: Record<string, string> = { ...(options.headers ?? {}) };
-    if (
-      options.body !== undefined &&
-      !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')
-    ) {
-      headers['Content-Length'] = String(
-        Buffer.byteLength(options.body, 'utf8'),
-      );
-    }
-    const timeoutMs = options.timeoutMs ?? 25_000;
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port: options.port,
-        method: options.method,
-        path: options.path,
-        headers,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () => {
-          const body = Buffer.concat(chunks).toString('utf8');
-          resolve({
-            status: res.statusCode ?? 0,
-            body,
-            json<T = unknown>(): T {
-              return JSON.parse(body) as T;
-            },
-          });
-        });
-      },
-    );
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(
-        new Error(
-          `HTTP request ${options.method} ${options.path} timed out after ${timeoutMs}ms`,
-        ),
-      );
-    });
-    req.on('error', reject);
-    if (options.body !== undefined) req.write(options.body);
-    req.end();
-  });
-}
-
-function authHeaders(token: string, port: number): Record<string, string> {
-  return {
-    Host: `127.0.0.1:${port}`,
-    Origin: `http://127.0.0.1:${port}`,
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-  };
-}
-
 let activeFatalErrorCheck: (() => void) | undefined;
 
-async function waitUntil(
-  predicate: () => boolean | Promise<boolean>,
-  description: string,
-  timeoutMs = 25_000,
-  intervalMs = 50,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    activeFatalErrorCheck?.();
-    if (await predicate()) return;
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
+const checkActiveFatalError = (): void => {
   activeFatalErrorCheck?.();
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${description}`);
-}
-
-async function withTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  description: string,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let poll: ReturnType<typeof setInterval> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        poll = setInterval(() => {
-          try {
-            activeFatalErrorCheck?.();
-          } catch (err) {
-            reject(err);
-          }
-        }, 50);
-        timer = setTimeout(() => {
-          try {
-            activeFatalErrorCheck?.();
-          } catch (err) {
-            reject(err);
-            return;
-          }
-          reject(
-            new Error(
-              `Timed out after ${timeoutMs}ms waiting for: ${description}`,
-            ),
-          );
-        }, timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (poll) clearInterval(poll);
-  }
-}
-
-interface Deferred<T = void> {
-  readonly promise: Promise<T>;
-  resolve(value: T): void;
-}
-
-function createDeferred<T = void>(): Deferred<T> {
-  let resolveFn!: (value: T) => void;
-  const promise = new Promise<T>((resolve) => {
-    resolveFn = resolve;
-  });
-  return { promise, resolve: resolveFn };
-}
+};
 
 interface MockToolCallSpec {
   readonly id?: string;
@@ -1684,6 +1561,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
       });
       try {
         const setModelsRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g1Server.port,
           method: 'PUT',
           path: '/v1/settings',
@@ -1795,6 +1673,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
 
         // First create a real child task owned by a separate Supervisor session so we test real cross-session owner enforcement
         await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g1Server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -1815,7 +1694,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                 msgText(m).includes('G1-OTHER-OWNER-DONE'),
               ),
           'G1 other-owner child task creation to complete',
-          25_000,
+          { timeoutMs: 25_000, checkFatalError: checkActiveFatalError },
         );
         assert.ok(
           otherOwnerTaskId,
@@ -1823,6 +1702,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         );
 
         await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g1Server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -1843,7 +1723,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                 msgText(m).includes('G1-ROLE-AUDIT-DONE'),
               ),
           'G1 role audit to complete',
-          35_000,
+          { timeoutMs: 35_000, checkFatalError: checkActiveFatalError },
         );
         await g1Server.engine.waitForIdle();
 
@@ -1891,6 +1771,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           'custom_provider:w2-mock/w2-verifier-model',
         );
         await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g1Server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -1911,7 +1792,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                 msgText(m).includes('G1-SUPERVISOR-OVERRIDE-DONE'),
               ),
           'G1 explicit Supervisor model override verification',
-          25_000,
+          { timeoutMs: 25_000, checkFatalError: checkActiveFatalError },
         );
         await g1Server.engine.waitForIdle();
         assert.equal(
@@ -2661,6 +2542,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
       });
       try {
         await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g2Server.port,
           method: 'PUT',
           path: '/v1/settings',
@@ -2694,6 +2576,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
 
         // 1. Simple task -> skips Planner!
         await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g2Server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -2714,6 +2597,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                 msgText(m).includes('SIMPLE-DIRECT-DONE'),
               ),
           'G2 simple task to finish',
+          { timeoutMs: 25_000, checkFatalError: checkActiveFatalError },
         );
         assert.equal(
           plannerCallCount,
@@ -2723,6 +2607,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
 
         // 2. Existing user plan -> skips Planner + querying native Plan/Goal routes does NOT auto-invoke Planner or create 2nd Goal!
         const goalsBefore = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g2Server.port,
           method: 'GET',
           path: '/v1/cli/chat/conversations/bunny/goal',
@@ -2734,6 +2619,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           'Native GET /v1/cli/chat/conversations/bunny/goal must return 200',
         );
         const planBefore = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g2Server.port,
           method: 'GET',
           path: '/v1/cli/chat/conversations/bunny/plan',
@@ -2746,6 +2632,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         );
 
         await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g2Server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -2766,8 +2653,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                 msgText(m).includes('EXISTING-PLAN-DIRECT-DONE'),
               ),
           'G2 existing plan task to finish',
+          { timeoutMs: 25_000, checkFatalError: checkActiveFatalError },
         );
         const goalsAfter = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g2Server.port,
           method: 'GET',
           path: '/v1/cli/chat/conversations/bunny/goal',
@@ -2791,6 +2680,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
 
         // 3. Complex planning lifecycle -> Planner Round 1 -> Artifact persisted -> Routine rework skips Planner -> Replan via task_append -> Archived Planner explicitly reopened!
         await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g2Server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -2811,7 +2701,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                 msgText(m).includes('COMPLEX-PLAN-LIFECYCLE-DONE'),
               ),
           'G2 complex planning lifecycle to finish',
-          35_000,
+          { timeoutMs: 35_000, checkFatalError: checkActiveFatalError },
         );
         await g2Server.engine.waitForIdle();
 
@@ -3507,6 +3397,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
       });
       try {
         await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g3Server.port,
           method: 'PUT',
           path: '/v1/settings',
@@ -3540,6 +3431,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
 
         // Launch single Supervisor Assignment
         await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g3Server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -3557,12 +3449,12 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         await waitUntil(
           () => Boolean(supervisorSessionId),
           'Supervisor assignment sessionId',
-          15_000,
+          { timeoutMs: 15_000, checkFatalError: checkActiveFatalError },
         );
         await withTimeout(
           workerAStarted.promise,
-          20_000,
           'Worker A to start in background',
+          { timeoutMs: 20_000, checkFatalError: checkActiveFatalError },
         );
 
         // While Supervisor's parent turn has ended and Worker A is still running:
@@ -3578,6 +3470,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         //    Verifier R1 -> Rework -> Verifier R2 -> Supervisor report finishes and enters Bunny's queue
         //    WHILE CONCURRENT-USER-PING is still in-flight, then release the user turn and verify BOTH survive!
         const concurrentUserPost = rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g3Server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -3594,16 +3487,16 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         concurrentUserPost.catch(() => undefined);
         await withTimeout(
           concurrentUserTurnStarted.promise,
-          15_000,
           'concurrent user turn to enter Bunny LLM handler',
+          { timeoutMs: 15_000, checkFatalError: checkActiveFatalError },
         );
 
         // Release Worker A while CONCURRENT-USER-PING is actively running in Bunny!
         workerAGate.resolve();
         await withTimeout(
           supervisorReportDelivered.promise,
-          30_000,
           'Supervisor verified report to emit while concurrent user turn is active',
+          { timeoutMs: 30_000, checkFatalError: checkActiveFatalError },
         );
         // Allow brief overlap window so report enters runtime delivery queue before releasing user turn
         await new Promise((r) => setTimeout(r, 150));
@@ -3627,7 +3520,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                 msgText(m).includes('G3-COLLAB-FINAL-DELIVERED'),
               ),
           'both concurrent user reply and full multi-session collaboration delivery to complete',
-          40_000,
+          { timeoutMs: 40_000, checkFatalError: checkActiveFatalError },
         );
         await g3Server.engine.waitForIdle();
         assert.equal(
@@ -3673,6 +3566,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
 
         // Verify user stop separation from completion on a second Supervisor Assignment
         await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g3Server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -3688,15 +3582,16 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         await waitUntil(
           () => Boolean(stoppedSupervisorSessionId),
           'second Supervisor sessionId',
-          15_000,
+          { timeoutMs: 15_000, checkFatalError: checkActiveFatalError },
         );
         await withTimeout(
           stoppedChildStarted.promise,
-          20_000,
           'second Supervisor background child to start',
+          { timeoutMs: 20_000, checkFatalError: checkActiveFatalError },
         );
 
         const stopRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: g3Server.port,
           method: 'POST',
           path: `/v1/tasks/${encodeURIComponent(stoppedSupervisorSessionId)}/stop`,
@@ -3722,7 +3617,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             return false;
           },
           'native runtime to settle stopped Supervisor assignment status',
-          15_000,
+          { timeoutMs: 15_000, checkFatalError: checkActiveFatalError },
         );
         await new Promise((r) => setTimeout(r, 400));
         await g3Server.engine.waitForIdle();

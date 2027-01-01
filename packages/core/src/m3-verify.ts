@@ -11,7 +11,6 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import http from 'node:http';
 import net from 'node:net';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -44,6 +43,16 @@ import {
 import { MiniAppGateway } from './miniapp/index.js';
 import { createTinyBunnyRuntimeHost } from './runtime-host.js';
 import { startCoreServer } from './server/index.js';
+import {
+  authHeaders,
+  formatError,
+  rawHttpRequest,
+} from './verify-shared/primitives.js';
+
+const VERIFY_HTTP_DEFAULTS = {
+  timeoutMs: 15_000,
+  autoContentLength: false,
+} as const;
 
 export interface M3VerifyCheckResult {
   readonly id: string;
@@ -97,13 +106,6 @@ interface DiscoveredSample {
   readonly packageRoot: string;
   readonly relativePath: string;
   readonly declaredMcpServers: readonly string[];
-}
-
-interface RawHttpResult {
-  readonly status: number;
-  readonly headers: http.IncomingHttpHeaders;
-  readonly body: string;
-  json<T = unknown>(): T;
 }
 
 const EXPECTED_M3_NON_AGENT_IDS = [
@@ -267,55 +269,6 @@ function discoverOfficialSamples(
   };
   visit(samplesRoot, 0);
   return found.sort((a, b) => a.pluginId.localeCompare(b.pluginId));
-}
-
-function rawHttpRequest(options: {
-  readonly port: number;
-  readonly method: string;
-  readonly path: string;
-  readonly headers?: Record<string, string>;
-  readonly body?: string;
-  readonly timeoutMs?: number;
-}): Promise<RawHttpResult> {
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port: options.port,
-        method: options.method,
-        path: options.path,
-        headers: options.headers,
-        timeout: options.timeoutMs ?? 15_000,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk) =>
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)),
-        );
-        res.on('end', () => {
-          const body = Buffer.concat(chunks).toString('utf8');
-          resolve({
-            status: res.statusCode ?? 0,
-            headers: res.headers,
-            body,
-            json<T = unknown>(): T {
-              return JSON.parse(body) as T;
-            },
-          });
-        });
-      },
-    );
-    req.once('timeout', () => {
-      req.destroy(
-        new Error(`HTTP request timed out: ${options.method} ${options.path}`),
-      );
-    });
-    req.once('error', reject);
-    if (options.body !== undefined) {
-      req.write(options.body);
-    }
-    req.end();
-  });
 }
 
 function rawTcpHttpRequest(
@@ -565,10 +518,6 @@ function cleanupTempDataDirBestEffort(dataDir: string): void {
       `[tiny-bunny] Warning: temp verification dataDir cleanup deferred after retries (code=${code}); report output was preserved.`,
     );
   }
-}
-
-function formatError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function isTextAssetMime(mime: unknown): boolean {
@@ -1135,6 +1084,7 @@ export async function start(context) {
 
     // Reserved guard-ready route checks
     const guardUnauth = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: rt1.port,
       method: 'GET',
       path: MINIAPP_GUARD_HEALTH_PATH,
@@ -1147,6 +1097,7 @@ export async function start(context) {
     );
 
     const guardAuth = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: rt1.port,
       method: 'GET',
       path: MINIAPP_GUARD_HEALTH_PATH,
@@ -1170,6 +1121,7 @@ export async function start(context) {
     assert.equal(guardBody.processGeneration, 'gen-1');
 
     const mavisOther = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: rt1.port,
       method: 'GET',
       path: '/__mavis/other',
@@ -1186,6 +1138,7 @@ export async function start(context) {
 
     // Unauthenticated + wrong token requests MUST get 401 and MUST NOT invoke business handler
     const httpUnauth = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: rt1.port,
       method: 'GET',
       path: '/echo-headers',
@@ -1194,6 +1147,7 @@ export async function start(context) {
     assert.equal(httpUnauth.status, 401);
 
     const httpWrong = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: rt1.port,
       method: 'GET',
       path: '/echo-headers',
@@ -1206,6 +1160,7 @@ export async function start(context) {
 
     // Invalid Host header even WITH valid token MUST be rejected and NOT reach business handler
     const badHost = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: rt1.port,
       method: 'GET',
       path: '/echo-headers',
@@ -1259,6 +1214,7 @@ export async function start(context) {
     // Authorized HTTP request: proves previous rejected requests NEVER reached business callback
     // AND verifies auth header was stripped from both `headers` and `rawHeaders`.
     const httpAuth = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: rt1.port,
       method: 'GET',
       path: '/echo-headers',
@@ -1333,6 +1289,7 @@ export async function start(context) {
     );
 
     const staleTokenRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: rt2.port,
       method: 'GET',
       path: '/dashboard',
@@ -1348,6 +1305,7 @@ export async function start(context) {
     );
 
     const freshTokenRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: rt2.port,
       method: 'GET',
       path: '/dashboard',
@@ -1476,6 +1434,7 @@ async function verifyU3ManagedMcpAuth(
       try {
         // Direct unauthenticated POST to MCP endpoint MUST get 401.
         const unauthMcp = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: cred.port,
           method: 'POST',
           path: target.mcpPath,
@@ -1649,36 +1608,38 @@ async function verifyCoreGatewayAndPresenter(
     runtimeMode: 'live',
   });
 
-  const authHeaders = (extra: Record<string, string> = {}) => ({
-    Host: `127.0.0.1:${server.port}`,
-    Authorization: `Bearer ${server.ownerToken}`,
-    'Content-Type': 'application/json',
-    ...extra,
-  });
+  const serverAuthHeaders = (extra: Record<string, string> = {}) =>
+    authHeaders(server.ownerToken, server.port, {
+      includeOrigin: false,
+      extra,
+    });
 
   try {
     // 1. Reserved /__mavis routes return 404 on Core HTTP API
     const mavisRoot = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'GET',
       path: '/__mavis',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
     });
     assert.equal(mavisRoot.status, 404);
     const mavisSub = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'GET',
       path: '/__mavis/guard-ready',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
     });
     assert.equal(mavisSub.status, 404);
 
     // 2. Installed MiniApps discovered + M2 syncAppDetailAgents created app-<id>
     const listedRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'GET',
       path: '/v1/miniapps',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
     });
     assert.equal(listedRes.status, 200);
     const listed = listedRes.json<Array<{ id: string }>>();
@@ -1698,10 +1659,11 @@ async function verifyCoreGatewayAndPresenter(
 
     // 3. One-time viewToken redemption + zero leakage in /v1/snapshot
     const openRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/timezone-guard/open',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: '{}',
     });
     assert.equal(openRes.status, 200);
@@ -1709,10 +1671,11 @@ async function verifyCoreGatewayAndPresenter(
     assert.ok(viewToken.length >= 32);
 
     const launchRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/timezone-guard/launch',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({ viewToken }),
     });
     assert.equal(launchRes.status, 200);
@@ -1724,10 +1687,11 @@ async function verifyCoreGatewayAndPresenter(
 
     // Replay of consumed viewToken MUST fail with 410
     const replayRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/timezone-guard/launch',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({ viewToken }),
     });
     assert.equal(
@@ -1737,10 +1701,11 @@ async function verifyCoreGatewayAndPresenter(
     );
 
     const snapshotRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'GET',
       path: '/v1/snapshot',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
     });
     assert.equal(snapshotRes.status, 200);
     assert.ok(
@@ -1758,10 +1723,11 @@ async function verifyCoreGatewayAndPresenter(
 
     // 4. Bridge contracts: agent.* -> 403 NOT_PERMITTED, message.append draft-only, window.* ceiling
     const agentRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/timezone-guard/bridge',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({ method: 'agent.run', args: { text: 'hi' } }),
     });
     assert.equal(agentRes.status, 403);
@@ -1771,10 +1737,11 @@ async function verifyCoreGatewayAndPresenter(
     );
 
     const unconfirmedAppend = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/timezone-guard/bridge',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         method: 'message.append',
         args: { text: 'hello', confirmed: false },
@@ -1787,10 +1754,11 @@ async function verifyCoreGatewayAndPresenter(
     );
 
     const tooLargeAppend = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/timezone-guard/bridge',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         method: 'message.append',
         args: { text: 'a'.repeat(100_001), confirmed: true },
@@ -1804,10 +1772,11 @@ async function verifyCoreGatewayAndPresenter(
 
     const cursorBeforeAppend = server.engine.events.currentCursor();
     const okAppend = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/timezone-guard/bridge',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         method: 'message.append',
         args: { text: 'unsent draft line', confirmed: true },
@@ -1839,10 +1808,11 @@ async function verifyCoreGatewayAndPresenter(
     );
 
     const badWindowCeiling = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/timezone-guard/bridge',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         method: 'window.update',
         args: { mode: 'window', alwaysOnTop: true },
@@ -1855,10 +1825,11 @@ async function verifyCoreGatewayAndPresenter(
     );
 
     const badWindowMinDim = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/timezone-guard/bridge',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         method: 'window.update',
         args: { mode: 'window', width: 300, height: 600 },
@@ -2001,6 +1972,7 @@ async function verifyMatrix13NonAgentSamples(
         assert.ok(cred, `Missing loopback credential for ${sample.pluginId}`);
 
         const unauthRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: cred.port,
           method: 'GET',
           path: surfacePath,
@@ -2014,6 +1986,7 @@ async function verifyMatrix13NonAgentSamples(
         );
 
         const authRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: cred.port,
           method: 'GET',
           path: surfacePath,

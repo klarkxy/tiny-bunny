@@ -41,60 +41,13 @@ import {
   resolveIsolatedDataDir,
 } from './data-dir.js';
 import { type RunningCoreServer, startCoreServer } from './server/index.js';
-
-interface RawHttpResult {
-  readonly status: number;
-  readonly body: string;
-  json<T = unknown>(): T;
-}
-
-function rawHttpRequest(options: {
-  readonly port: number;
-  readonly method: string;
-  readonly path: string;
-  readonly headers?: Record<string, string>;
-  readonly body?: string;
-}): Promise<RawHttpResult> {
-  return new Promise((resolve, reject) => {
-    const headers: Record<string, string> = { ...(options.headers ?? {}) };
-    if (
-      options.body !== undefined &&
-      !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')
-    ) {
-      headers['Content-Length'] = String(
-        Buffer.byteLength(options.body, 'utf8'),
-      );
-    }
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port: options.port,
-        method: options.method,
-        path: options.path,
-        headers,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () => {
-          const body = Buffer.concat(chunks).toString('utf8');
-          resolve({
-            status: res.statusCode ?? 0,
-            body,
-            json<T = unknown>(): T {
-              return JSON.parse(body) as T;
-            },
-          });
-        });
-      },
-    );
-    req.on('error', reject);
-    if (options.body !== undefined) {
-      req.write(options.body);
-    }
-    req.end();
-  });
-}
+import {
+  authHeaders,
+  createDeferred,
+  rawHttpRequest,
+  waitUntil,
+  withTimeout,
+} from './verify-shared/primitives.js';
 
 interface W0BoundAssignmentToolsLike {
   createWorkline?: (input: {
@@ -160,15 +113,6 @@ async function createBunnyAssignmentForVerify(
     'Runtime apiHost must expose boundAssignmentTools.createAssignment',
   );
   return bound.createAssignment(input);
-}
-
-function authHeaders(token: string, port: number): Record<string, string> {
-  return {
-    Host: `127.0.0.1:${port}`,
-    Origin: `http://127.0.0.1:${port}`,
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-  };
 }
 
 interface SseCollector {
@@ -242,20 +186,6 @@ function connectSse(options: {
     req.on('error', reject);
     req.end();
   });
-}
-
-async function waitUntil(
-  predicate: () => boolean | Promise<boolean>,
-  description: string,
-  timeoutMs = 20_000,
-  intervalMs = 50,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${description}`);
 }
 
 interface MockToolCallSpec {
@@ -613,43 +543,6 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
         server.close(() => resolve());
       }),
   };
-}
-
-interface Deferred<T = void> {
-  readonly promise: Promise<T>;
-  resolve(value: T): void;
-}
-
-function createDeferred<T = void>(): Deferred<T> {
-  let resolveFn!: (value: T) => void;
-  const promise = new Promise<T>((resolve) => {
-    resolveFn = resolve;
-  });
-  return { promise, resolve: resolveFn };
-}
-
-async function withTimeout<T>(
-  promise: Promise<T>,
-  label: string,
-  timeoutMs = 15_000,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<T>((_, reject) => {
-        timer = setTimeout(
-          () =>
-            reject(
-              new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`),
-            ),
-          timeoutMs,
-        );
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
 }
 
 interface FrozenDefRow {
@@ -1080,6 +973,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       await withTimeout(
         workerStarted.promise,
         'dispatched worker turn to start',
+        15_000,
       );
 
       // Verify task card reflects REAL AssignmentStatus `running` (Core Task Bug #1 fixed — NOT `failed`!)
@@ -1816,6 +1710,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       await withTimeout(
         runningTurnStarted.promise,
         'running assignment turn to start for #687',
+        15_000,
       );
 
       // Directly verify `turn-mismatch` branch of #687 `interruptTurn` with a stale turnId while running
@@ -2310,6 +2205,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       await withTimeout(
         g3HoldTurnStarted.promise,
         'hold turn to start before enqueueing',
+        15_000,
       );
 
       const enqHold = await rawHttpRequest({

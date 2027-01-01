@@ -45,6 +45,16 @@ import {
 } from './miniapp/index.js';
 import { createTinyBunnyRuntimeHost } from './runtime-host.js';
 import { startCoreServer } from './server/index.js';
+import {
+  authHeaders,
+  formatError,
+  rawHttpRequest,
+} from './verify-shared/primitives.js';
+
+const VERIFY_HTTP_DEFAULTS = {
+  timeoutMs: 20_000,
+  autoContentLength: false,
+} as const;
 
 export interface M4VerifyCheckResult {
   readonly id: string;
@@ -116,13 +126,6 @@ interface DiscoveredSample {
   readonly declaredMcpServers: readonly string[];
 }
 
-interface RawHttpResult {
-  readonly status: number;
-  readonly headers: http.IncomingHttpHeaders;
-  readonly body: string;
-  json<T = unknown>(): T;
-}
-
 const EXPECTED_M3_NON_AGENT_IDS = [
   'ai-office',
   'chinese-divination',
@@ -171,10 +174,6 @@ const MCP_READONLY_TOOL_BY_PLUGIN: Readonly<
 
 const DEFAULT_SUITE_TIMEOUT_MS = 240_000;
 const PER_SUBTREE_MAX_FILES = 3_000;
-
-function formatError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function sanitizeTextForReport(
   value: string,
@@ -394,55 +393,6 @@ function resolveBundledHostRunnerPath(): string {
   return (
     candidates[0] ?? path.resolve(process.cwd(), 'dist/core/host-runner.js')
   );
-}
-
-function rawHttpRequest(options: {
-  readonly port: number;
-  readonly method: string;
-  readonly path: string;
-  readonly headers?: Record<string, string>;
-  readonly body?: string;
-  readonly timeoutMs?: number;
-}): Promise<RawHttpResult> {
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port: options.port,
-        method: options.method,
-        path: options.path,
-        headers: options.headers,
-        timeout: options.timeoutMs ?? 20_000,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk) =>
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)),
-        );
-        res.on('end', () => {
-          const body = Buffer.concat(chunks).toString('utf8');
-          resolve({
-            status: res.statusCode ?? 0,
-            headers: res.headers,
-            body,
-            json<T = unknown>(): T {
-              return JSON.parse(body) as T;
-            },
-          });
-        });
-      },
-    );
-    req.once('timeout', () => {
-      req.destroy(
-        new Error(`HTTP request timed out: ${options.method} ${options.path}`),
-      );
-    });
-    req.once('error', reject);
-    if (options.body !== undefined) {
-      req.write(options.body);
-    }
-    req.end();
-  });
 }
 
 function readAgentSseFrames(options: {
@@ -1167,6 +1117,7 @@ export async function start(context) {
     const cred = authStore.get('u4-no-agent-probe', 'gen-no-agent');
     assert.ok(cred);
     const infoRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: rtNoAgent.port,
       method: 'GET',
       path: '/info',
@@ -1207,6 +1158,7 @@ export async function start(context) {
     };
 
     const infoRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: rtAgent.port,
       method: 'GET',
       path: '/info',
@@ -1229,6 +1181,7 @@ export async function start(context) {
     assert.equal(info.startCallError.code, 'AGENT_UNAVAILABLE');
 
     const suiteRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: rtAgent.port,
       method: 'GET',
       path: '/run-suite',
@@ -1340,6 +1293,7 @@ export async function start(context) {
     const cred = authStore.get('u4-budget-probe', 'gen-budget-1');
     assert.ok(cred);
     const res = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: rtBudget.port,
       method: 'GET',
       path: '/run-budget-16',
@@ -1415,20 +1369,20 @@ async function verifyM4PageGatewayAndSessionRead(
     allowOfflineConversationExecutor: true,
   });
 
-  const authHeaders = (extra: Record<string, string> = {}) => ({
-    Host: `127.0.0.1:${server.port}`,
-    Authorization: `Bearer ${server.ownerToken}`,
-    'Content-Type': 'application/json',
-    ...extra,
-  });
+  const serverAuthHeaders = (extra: Record<string, string> = {}) =>
+    authHeaders(server.ownerToken, server.port, {
+      includeOrigin: false,
+      extra,
+    });
 
   try {
     // Seed a user message via unified Realtime ingress so visible sessions have assistant text.
     const seedRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/conversations/bunny/messages',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         requestId: 'm4-host-seed-1',
         deliveryMode: 'send',
@@ -1442,10 +1396,11 @@ async function verifyM4PageGatewayAndSessionRead(
 
     // 1. hello-miniapp (no agentAccess) -> 403 not_permitted
     const noAccessModels = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'GET',
       path: '/v1/miniapps/hello-miniapp/agent/models?inChat=1',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
     });
     assert.equal(noAccessModels.status, 403);
     assert.equal(
@@ -1455,10 +1410,11 @@ async function verifyM4PageGatewayAndSessionRead(
 
     // 2. cq-viewer (session.run + session.read): models(with host), agents, create, SSE run/answer, open, cancel
     const modelsRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'GET',
       path: '/v1/miniapps/cq-viewer/agent/models?inChat=1',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
     });
     assert.equal(modelsRes.status, 200);
     const models = modelsRes.json<MiniAppAgentModels>();
@@ -1469,10 +1425,11 @@ async function verifyM4PageGatewayAndSessionRead(
     );
 
     const agentsRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'GET',
       path: '/v1/miniapps/cq-viewer/agent/agents?inChat=1',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
     });
     assert.equal(agentsRes.status, 200);
     const agents = agentsRes.json<MiniAppAgentAgents>();
@@ -1486,10 +1443,11 @@ async function verifyM4PageGatewayAndSessionRead(
 
     // Reject main alias on create
     const mainCreateRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/cq-viewer/agent/create',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({ agent: 'main', inChat: true }),
     });
     assert.equal(mainCreateRes.status, 400);
@@ -1500,10 +1458,11 @@ async function verifyM4PageGatewayAndSessionRead(
 
     // Create hidden session for cq-viewer
     const createRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/cq-viewer/agent/create',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({ inChat: true }),
     });
     assert.equal(createRes.status, 200);
@@ -1514,10 +1473,11 @@ async function verifyM4PageGatewayAndSessionRead(
 
     // Reject changing agent on existing session
     const changeAgentRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/cq-viewer/agent/run',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         sessionId: cqHiddenSession,
         text: 'switch agent',
@@ -1533,10 +1493,11 @@ async function verifyM4PageGatewayAndSessionRead(
 
     // Cross-plugin isolation: momo-collab MUST NOT continue or open cq-viewer's session
     const crossRunRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/momo-collab/agent/run',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         sessionId: cqHiddenSession,
         text: 'steal session',
@@ -1550,10 +1511,11 @@ async function verifyM4PageGatewayAndSessionRead(
     );
 
     const crossOpenRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/momo-collab/agent/open',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({ sessionId: cqHiddenSession, inChat: true }),
     });
     assert.equal(crossOpenRes.status, 404);
@@ -1564,10 +1526,11 @@ async function verifyM4PageGatewayAndSessionRead(
 
     // open(sessionId) outside chat rejects not_permitted; inside chat succeeds idempotently
     const openOutsideRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/cq-viewer/agent/open',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({ sessionId: cqHiddenSession, inChat: false }),
     });
     assert.equal(openOutsideRes.status, 403);
@@ -1577,18 +1540,20 @@ async function verifyM4PageGatewayAndSessionRead(
     );
 
     const openOk1 = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/cq-viewer/agent/open',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({ sessionId: cqHiddenSession, inChat: true }),
     });
     assert.equal(openOk1.status, 204);
     const openOk2 = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/cq-viewer/agent/open',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({ sessionId: cqHiddenSession, inChat: true }),
     });
     assert.equal(openOk2.status, 204);
@@ -1597,7 +1562,7 @@ async function verifyM4PageGatewayAndSessionRead(
     const sseRun = await readAgentSseFrames({
       port: server.port,
       path: '/v1/miniapps/cq-viewer/agent/run',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         sessionId: cqHiddenSession,
         text: 'sse hello page',
@@ -1629,7 +1594,7 @@ async function verifyM4PageGatewayAndSessionRead(
     const slowSsePromise = readAgentSseFrames({
       port: server.port,
       path: '/v1/miniapps/cq-viewer/agent/run',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         text: '[M4_TEST:DELAY:3000] slow page turn',
         requestId: cancelReqId,
@@ -1639,10 +1604,11 @@ async function verifyM4PageGatewayAndSessionRead(
     });
     await new Promise((r) => setTimeout(r, 60));
     const cancelRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/cq-viewer/agent/cancel',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({ requestId: cancelReqId }),
     });
     assert.equal(cancelRes.status, 204);
@@ -1659,7 +1625,7 @@ async function verifyM4PageGatewayAndSessionRead(
     const permSse = await readAgentSseFrames({
       port: server.port,
       path: '/v1/miniapps/cq-viewer/agent/run',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         sessionId: cqHiddenSession,
         text: '[M4_TEST:PERMISSION] page-reply-check',
@@ -1674,10 +1640,11 @@ async function verifyM4PageGatewayAndSessionRead(
           const reqId = frame.event.requestId;
           const sessId = frame.event.sessionId;
           void rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/miniapps/cq-viewer/agent/reply',
-            headers: authHeaders(),
+            headers: serverAuthHeaders(),
             body: JSON.stringify({
               sessionId: sessId,
               requestId: reqId,
@@ -1687,10 +1654,11 @@ async function verifyM4PageGatewayAndSessionRead(
             .then((badRes) => {
               pageAllowAlwaysStatus = badRes.status;
               return rawHttpRequest({
+                ...VERIFY_HTTP_DEFAULTS,
                 port: server.port,
                 method: 'POST',
                 path: '/v1/miniapps/cq-viewer/agent/reply',
-                headers: authHeaders(),
+                headers: serverAuthHeaders(),
                 body: JSON.stringify({
                   sessionId: sessId,
                   requestId: reqId,
@@ -1724,10 +1692,11 @@ async function verifyM4PageGatewayAndSessionRead(
 
     // Opened session without onEvent MUST auto-deny cleanly (no deadlock while side-panel consumer is absent)
     const openedNoListenerRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/cq-viewer/agent/run',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         sessionId: cqHiddenSession,
         text: '[M4_TEST:PERMISSION] open-no-listener',
@@ -1745,7 +1714,7 @@ async function verifyM4PageGatewayAndSessionRead(
     const qSse = await readAgentSseFrames({
       port: server.port,
       path: '/v1/miniapps/cq-viewer/agent/run',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         sessionId: cqHiddenSession,
         text: '[M4_TEST:QUESTION] page-answer-check',
@@ -1767,7 +1736,7 @@ async function verifyM4PageGatewayAndSessionRead(
     const ansSse = await readAgentSseFrames({
       port: server.port,
       path: '/v1/miniapps/cq-viewer/agent/answer',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         sessionId: cqHiddenSession,
         questionId: pageQuestionId,
@@ -1799,7 +1768,7 @@ async function verifyM4PageGatewayAndSessionRead(
     const pageRunPromise = readAgentSseFrames({
       port: server.port,
       path: '/v1/miniapps/cq-viewer/agent/run',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         text: '[M4_TEST:DELAY:3000] page-gets-cancelled',
         requestId: 'page-cancel-all-target',
@@ -1809,10 +1778,11 @@ async function verifyM4PageGatewayAndSessionRead(
     });
     await new Promise((r) => setTimeout(r, 60));
     const cancelAllRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/cq-viewer/agent/cancel',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({ cancelAll: true }),
     });
     assert.equal(cancelAllRes.status, 204);
@@ -1868,10 +1838,11 @@ async function verifyM4PageGatewayAndSessionRead(
 
     // 3. 3.1.4 session.read on cq-viewer vs rejection on momo-collab
     const curSessionRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'GET',
       path: '/v1/miniapps/cq-viewer/agent/session?inChat=1',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
     });
     assert.equal(curSessionRes.status, 200);
     const curSession = curSessionRes.json<MiniAppAgentSessionInfo>();
@@ -1882,10 +1853,11 @@ async function verifyM4PageGatewayAndSessionRead(
     assert.ok(curSession.model?.providerId);
 
     const outsideSessionRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'GET',
       path: '/v1/miniapps/cq-viewer/agent/session?inChat=0',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
     });
     assert.equal(outsideSessionRes.status, 403);
     assert.equal(
@@ -1894,10 +1866,11 @@ async function verifyM4PageGatewayAndSessionRead(
     );
 
     const sessionsListRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'GET',
       path: '/v1/miniapps/cq-viewer/agent/sessions?inChat=1',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
     });
     assert.equal(sessionsListRes.status, 200);
     const sessionsList = sessionsListRes.json<MiniAppAgentSessionsResult>();
@@ -1909,10 +1882,11 @@ async function verifyM4PageGatewayAndSessionRead(
     );
 
     const singleSessionRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'GET',
       path: `/v1/miniapps/cq-viewer/agent/session?inChat=1&sessionId=${encodeURIComponent(curSession.sessionId)}`,
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
     });
     assert.equal(singleSessionRes.status, 200);
     assert.equal(
@@ -1922,10 +1896,11 @@ async function verifyM4PageGatewayAndSessionRead(
 
     // momo-collab lacks session.read -> 403 not_permitted
     const momoReadRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'GET',
       path: '/v1/miniapps/momo-collab/agent/session?inChat=1',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
     });
     assert.equal(momoReadRes.status, 403);
     assert.equal(
@@ -1934,10 +1909,11 @@ async function verifyM4PageGatewayAndSessionRead(
     );
 
     const momoListRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'GET',
       path: '/v1/miniapps/momo-collab/agent/sessions?inChat=1',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
     });
     assert.equal(momoListRes.status, 403);
     assert.equal(
@@ -1964,10 +1940,11 @@ async function verifyM4PageGatewayAndSessionRead(
 
     // 5. M3 P2 regressions: cumulative message.append > 100k rejected + DetailState.draft exposed
     const append1 = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/cq-viewer/bridge',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         method: 'message.append',
         args: { text: 'x'.repeat(60_000), confirmed: true },
@@ -1975,10 +1952,11 @@ async function verifyM4PageGatewayAndSessionRead(
     });
     assert.equal(append1.status, 200);
     const appendOverflow = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/cq-viewer/bridge',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
       body: JSON.stringify({
         method: 'message.append',
         args: {
@@ -1993,10 +1971,11 @@ async function verifyM4PageGatewayAndSessionRead(
       'Cumulative message.append > 100k must return 413',
     );
     const detailRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server.port,
       method: 'GET',
       path: '/v1/miniapps/cq-viewer/detail',
-      headers: authHeaders(),
+      headers: serverAuthHeaders(),
     });
     assert.equal(detailRes.status, 200);
     assert.equal(detailRes.json<{ draft?: string }>().draft?.length, 60_000);
@@ -2179,13 +2158,14 @@ async function verifyM4Matrix21OfficialSamples(
         const cred = getMiniAppLoopbackCredential(sample.pluginId, runId);
         assert.ok(cred, `Missing loopback credential for ${sample.pluginId}`);
 
-        const authHeaders = {
+        const loopbackAuthHeaders = {
           Host: `127.0.0.1:${cred.port}`,
           [cred.headerName]: cred.token,
         };
 
         // 1. Surface 401/200 checks
         const unauthRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: cred.port,
           method: 'GET',
           path: surfacePath,
@@ -2199,10 +2179,11 @@ async function verifyM4Matrix21OfficialSamples(
         );
 
         const authRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: cred.port,
           method: 'GET',
           path: surfacePath,
-          headers: authHeaders,
+          headers: loopbackAuthHeaders,
         });
         surfaceHttpStatus = authRes.status;
         surfaceBytes = Buffer.byteLength(authRes.body, 'utf8');
@@ -2219,6 +2200,7 @@ async function verifyM4Matrix21OfficialSamples(
         // 2. U3 MCP endpoint verification on all 8 MCP-bearing plugins
         if (mcpServer && mcpPath) {
           const unauthMcp = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: cred.port,
             method: 'POST',
             path: mcpPath,
@@ -2242,6 +2224,7 @@ async function verifyM4Matrix21OfficialSamples(
           if (sample.pluginId === 'minimax-video') {
             // minimax-video starts in offline setup mode before downloading native FFmpeg/Remotion binaries.
             const setupMcpRes = await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: cred.port,
               method: 'POST',
               path: mcpPath,
@@ -2388,10 +2371,11 @@ async function verifyM4Matrix21OfficialSamples(
             sample.pluginId === 'minimax-bot'
           ) {
             const stateRes = await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: cred.port,
               method: 'GET',
               path: '/api/state',
-              headers: authHeaders,
+              headers: loopbackAuthHeaders,
             });
             assert.equal(stateRes.status, 200);
             assert.equal(
@@ -2400,10 +2384,11 @@ async function verifyM4Matrix21OfficialSamples(
               `${sample.pluginId} /api/state must report agentAvailable: true`,
             );
             const modelsViaIpc = await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: cred.port,
               method: 'GET',
               path: '/api/models',
-              headers: authHeaders,
+              headers: loopbackAuthHeaders,
             });
             assert.equal(modelsViaIpc.status, 200);
             const modelsBody = modelsViaIpc.json<{ models?: unknown[] }>();
@@ -2415,10 +2400,11 @@ async function verifyM4Matrix21OfficialSamples(
             agentModelsViaIpcVerified = true;
           } else if (sample.pluginId === 'momo-collab') {
             const stateRes = await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: cred.port,
               method: 'GET',
               path: '/api/state',
-              headers: authHeaders,
+              headers: loopbackAuthHeaders,
             });
             assert.equal(stateRes.status, 200);
             assert.equal(
@@ -2429,10 +2415,11 @@ async function verifyM4Matrix21OfficialSamples(
             agentInjectedVerified = true;
           } else if (sample.pluginId === 'xinyu-daily') {
             const stateRes = await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: cred.port,
               method: 'GET',
               path: '/api/state',
-              headers: authHeaders,
+              headers: loopbackAuthHeaders,
             });
             assert.equal(stateRes.status, 200);
             assert.equal(

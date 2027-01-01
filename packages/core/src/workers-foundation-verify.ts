@@ -40,6 +40,12 @@ import { startCoreServer } from './server/http-server.js';
 import { SettingsStore } from './server/settings-store.js';
 import { HttpError } from './server/validation.js';
 import {
+  authHeaders,
+  rawHttpRequest,
+  waitForCondition,
+  withTimeout,
+} from './verify-shared/primitives.js';
+import {
   BUILTIN_DEFAULT_PROFILE_IDS,
   type BuiltinPiCliServiceLike,
   BuiltinPiWorkerDriver,
@@ -66,69 +72,6 @@ import {
   WorkerRouter,
   WorkspaceManager,
 } from './workers/index.js';
-
-interface RawHttpResult {
-  readonly status: number;
-  readonly body: string;
-  json<T = unknown>(): T;
-}
-
-function rawHttpRequest(options: {
-  readonly port: number;
-  readonly method: string;
-  readonly path: string;
-  readonly headers?: Record<string, string>;
-  readonly body?: string;
-}): Promise<RawHttpResult> {
-  return new Promise((resolve, reject) => {
-    const headers: Record<string, string> = { ...(options.headers ?? {}) };
-    if (
-      options.body !== undefined &&
-      !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')
-    ) {
-      headers['Content-Length'] = String(
-        Buffer.byteLength(options.body, 'utf8'),
-      );
-    }
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port: options.port,
-        method: options.method,
-        path: options.path,
-        headers,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () => {
-          const body = Buffer.concat(chunks).toString('utf8');
-          resolve({
-            status: res.statusCode ?? 0,
-            body,
-            json<T = unknown>(): T {
-              return JSON.parse(body) as T;
-            },
-          });
-        });
-      },
-    );
-    req.on('error', reject);
-    if (options.body !== undefined) {
-      req.write(options.body);
-    }
-    req.end();
-  });
-}
-
-function authHeaders(token: string, port: number): Record<string, string> {
-  return {
-    Host: `127.0.0.1:${port}`,
-    Origin: `http://127.0.0.1:${port}`,
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-  };
-}
 
 const HOST_ISOLATION_ENV_KEYS = [
   'MINIMAX_DATA_DIR',
@@ -171,19 +114,6 @@ function runGitChecked(cwd: string, args: readonly string[]): string {
   }).trim();
 }
 
-async function waitForCondition(
-  predicate: () => boolean | Promise<boolean>,
-  timeoutMs = 5_000,
-  stepMs = 40,
-): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return true;
-    await new Promise((r) => setTimeout(r, stepMs));
-  }
-  return predicate();
-}
-
 function parsePorcelainWorktreePaths(porcelainOutput: string): string[] {
   const paths: string[] = [];
   for (const line of porcelainOutput.split(/\r?\n/u)) {
@@ -201,28 +131,6 @@ function hasNormalizedPath(paths: readonly string[], target: string): boolean {
       ? candidate.toLowerCase() === normTarget.toLowerCase()
       : candidate === normTarget,
   );
-}
-
-async function withTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  label: string,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => {
-          reject(new Error(`Timed out after ${timeoutMs}ms: ${label}`));
-        }, timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
-  }
 }
 
 function createSampleCatalog(): RunnableCliModelCatalog {
@@ -3768,8 +3676,8 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       firstAbortResolve = undefined;
       const earlyCancel = await withTimeout(
         earlyCancelPromise,
-        2_000,
         'lateHandle.cancel() must not block on pending sendMessage',
+        2_000,
       );
       assert.equal(
         earlyCancel.confirmed,
@@ -3973,8 +3881,8 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       );
       await withTimeout(
         h.done,
-        5_000,
         'Worker permission approval must not block Core global event pump',
+        5_000,
       );
       // Assert outside the hook so assertion errors propagate cleanly (29a65aa3f381).
       assert.equal(receivedPermReqs.length, 1);

@@ -8,7 +8,6 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import http from 'node:http';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
@@ -20,121 +19,24 @@ import type {
   CliSandboxConfig,
   CliSandboxStatus,
 } from '@tiny-bunny/shared-contract';
-import {
-  assertSafeIsolatedDataDir,
-  resolveIsolatedDataDir,
-} from './data-dir.js';
 import type { CliSandboxEnforcementAdapter } from './server/cli-security-service.js';
 import { startCoreServer } from './server/http-server.js';
+import {
+  authHeaders,
+  parseVerifyArgs,
+  rawHttpRequest,
+  resolveVerifyWorkspace,
+} from './verify-shared/primitives.js';
 
-interface RawHttpResponse {
-  readonly status: number;
-  readonly headers: http.IncomingHttpHeaders;
-  readonly body: string;
-  json<T>(): T;
-}
+const VERIFY_HTTP_DEFAULTS = {
+  defaultHostHeader: true,
+  defaultBodyContentType: 'application/json',
+} as const;
 
-function rawHttpRequest(options: {
-  readonly port: number;
-  readonly method: string;
-  readonly path: string;
-  readonly headers?: Record<string, string>;
-  readonly body?: string;
-}): Promise<RawHttpResponse> {
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        host: '127.0.0.1',
-        port: options.port,
-        method: options.method,
-        path: options.path,
-        headers: {
-          Host: `127.0.0.1:${options.port}`,
-          ...(options.body !== undefined
-            ? {
-                'Content-Type': 'application/json',
-                'Content-Length': String(
-                  Buffer.byteLength(options.body, 'utf8'),
-                ),
-              }
-            : {}),
-          ...options.headers,
-        },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () => {
-          const body = Buffer.concat(chunks).toString('utf8');
-          resolve({
-            status: res.statusCode ?? 0,
-            headers: res.headers,
-            body,
-            json<T>() {
-              return JSON.parse(body) as T;
-            },
-          });
-        });
-      },
-    );
-    req.on('error', reject);
-    if (options.body !== undefined) {
-      req.write(options.body);
-    }
-    req.end();
-  });
-}
-
-function authHeaders(token: string, port: number): Record<string, string> {
-  return {
-    Authorization: `Bearer ${token}`,
-    Origin: `http://127.0.0.1:${port}`,
-  };
-}
-
-function parseVerifyArgs(argv: readonly string[]): {
-  readonly dataDir?: string;
-  readonly keepDataDir: boolean;
-} {
-  let dataDir: string | undefined;
-  let keepDataDir = false;
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--data-dir') {
-      dataDir = argv[++i];
-    } else if (arg?.startsWith('--data-dir=')) {
-      dataDir = arg.slice('--data-dir='.length);
-    } else if (arg === '--keep-data-dir') {
-      keepDataDir = true;
-    }
-  }
-  return { dataDir, keepDataDir };
-}
-
-/**
- * Resolves a 100% exclusive per-run workspace under a safe parent directory:
- * - Treats externally supplied `--data-dir`, `TINY_BUNNY_DATA_DIR`, or `MINIMAX_DATA_DIR` strictly
- *   as a parent directory and creates a unique `p1-security-run-*` child via `mkdtempSync`.
- * - Never writes into, overwrites, or deletes pre-existing files in the caller's external directory.
- */
-function resolveVerifyWorkspace(options: {
-  readonly explicitDir?: string;
-  readonly env?: NodeJS.ProcessEnv;
-}): { readonly parentDir: string; readonly runRoot: string } {
-  const env = options.env ?? process.env;
-  const externalDir =
-    options.explicitDir?.trim() ||
-    env.TINY_BUNNY_DATA_DIR?.trim() ||
-    env.MINIMAX_DATA_DIR?.trim();
-  const parentDir = externalDir
-    ? assertSafeIsolatedDataDir(externalDir)
-    : path.dirname(resolveIsolatedDataDir(undefined, 'p1-security-base'));
-  mkdirSync(parentDir, { recursive: true });
-  const runRoot = assertSafeIsolatedDataDir(
-    mkdtempSync(path.join(parentDir, 'p1-security-run-')),
-  );
-  return { parentDir, runRoot };
-}
+const VERIFY_AUTH_OPTIONS = {
+  includeHost: false,
+  includeContentType: false,
+} as const;
 
 export async function runP1SecurityVerify(
   cliOptions: {
@@ -143,6 +45,7 @@ export async function runP1SecurityVerify(
   } = {},
 ): Promise<void> {
   const { runRoot } = resolveVerifyWorkspace({
+    prefix: 'p1-security',
     explicitDir: cliOptions.dataDir,
   });
 
@@ -165,6 +68,7 @@ export async function runP1SecurityVerify(
     const sentinelFile = path.join(simExternalParent, 'notes.txt');
     writeFileSync(sentinelFile, 'pre-existing-security-notes-intact\n', 'utf8');
     const probeWorkspace = resolveVerifyWorkspace({
+      prefix: 'p1-security',
       env: { MINIMAX_DATA_DIR: simExternalParent },
     });
     assert.notEqual(
@@ -230,10 +134,15 @@ export async function runP1SecurityVerify(
     );
 
     const initialModeRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/security/permission-mode',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(initialModeRes.status, 200);
     const initialMode = initialModeRes.json<CliPermissionModeState>();
@@ -255,10 +164,15 @@ export async function runP1SecurityVerify(
     ];
     for (const mode of allModes) {
       const setRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'PUT',
         path: '/v1/cli/security/permission-mode',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ mode }),
       });
       assert.equal(
@@ -271,10 +185,15 @@ export async function runP1SecurityVerify(
       assert.equal(state.effective, mode);
 
       const getRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/security/permission-mode',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       });
       assert.equal(getRes.status, 200);
       assert.deepEqual(getRes.json<CliPermissionModeState>(), {
@@ -285,28 +204,43 @@ export async function runP1SecurityVerify(
 
     // Invalid mode & invalid conversationId must return 400
     const badModeRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/security/permission-mode',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ mode: 'super-admin' }),
     });
     assert.equal(badModeRes.status, 400);
 
     const badConvRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/security/permission-mode?conversationId=miniapp%3A__proto__',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(badConvRes.status, 400);
 
     // R1 [ERROR 0a6acaeece34]: Per-conversation setPermissionMode must be rejected (400), never silently stored as a fake override
     const convSetRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/security/permission-mode',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         mode: 'bypassPermissions',
         conversationId: 'bunny',
@@ -324,10 +258,15 @@ export async function runP1SecurityVerify(
 
     // Querying with conversationId honestly returns the active global mode
     const convGetRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/security/permission-mode?conversationId=bunny',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(convGetRes.status, 200);
     assert.deepEqual(convGetRes.json<CliPermissionModeState>(), {
@@ -337,10 +276,15 @@ export async function runP1SecurityVerify(
 
     // Global mode remains 'auto'
     const globalCheckRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/security/permission-mode',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.deepEqual(globalCheckRes.json<CliPermissionModeState>(), {
       configured: 'auto',
@@ -365,10 +309,15 @@ export async function runP1SecurityVerify(
       reason: 'Sensitive shell command cannot be permanently allowlisted',
     });
     const nonPersistOptsRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: `/v1/cli/security/permissions/${encodeURIComponent(nonPersistAsk.requestId)}/options`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(nonPersistOptsRes.status, 200);
     assert.deepEqual(nonPersistOptsRes.json<CliPermissionOptions>(), {
@@ -377,10 +326,15 @@ export async function runP1SecurityVerify(
     });
 
     const rejectAllowAlwaysRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: `/v1/cli/security/permissions/${encodeURIComponent(nonPersistAsk.requestId)}/reply`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ decision: 'allowAlways' }),
     });
     assert.equal(
@@ -401,10 +355,15 @@ export async function runP1SecurityVerify(
     );
 
     const allowOnceRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: `/v1/cli/security/permissions/${encodeURIComponent(nonPersistAsk.requestId)}/reply`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ decision: 'allowOnce' }),
     });
     assert.equal(allowOnceRes.status, 204);
@@ -412,10 +371,15 @@ export async function runP1SecurityVerify(
 
     // Replying again to the resolved request must fail (404/409, never 204)
     const doubleReplyRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: `/v1/cli/security/permissions/${encodeURIComponent(nonPersistAsk.requestId)}/reply`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ decision: 'deny' }),
     });
     assert.ok(
@@ -434,10 +398,15 @@ export async function runP1SecurityVerify(
       reason: 'Read files in workspace',
     });
     const persistOptsRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: `/v1/cli/security/permissions/${encodeURIComponent(persistAsk.requestId)}/options`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(persistOptsRes.status, 200);
     assert.deepEqual(persistOptsRes.json<CliPermissionOptions>(), {
@@ -446,10 +415,15 @@ export async function runP1SecurityVerify(
     });
 
     const allowAlwaysRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: `/v1/cli/security/permissions/${encodeURIComponent(persistAsk.requestId)}/reply`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ decision: 'allowAlways' }),
     });
     assert.equal(allowAlwaysRes.status, 204);
@@ -458,10 +432,15 @@ export async function runP1SecurityVerify(
     // Verify persisted allowAlways rule is visible via listRules() and enforced for a brand-new session
     const rulesAfterAllowAlways = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/security/rules',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliPermissionRules>();
     assert.ok(
@@ -491,10 +470,15 @@ export async function runP1SecurityVerify(
 
     // 3. Persistent permission rules CRUD, expectedRevision 409, managed read-only, folder grant/revoke linkage
     const grantRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/folders/grants',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         folder: { id: 'folder-p1b-1', kind: 'folder', name: 'Workspace Docs' },
         path: grantedFolderPath,
@@ -504,10 +488,15 @@ export async function runP1SecurityVerify(
     assert.equal(grantRes.status, 200);
 
     const rulesRes0 = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/security/rules',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(rulesRes0.status, 200);
     const rules0 = rulesRes0.json<CliPermissionRules>();
@@ -528,10 +517,15 @@ export async function runP1SecurityVerify(
 
     // Create a user tool rule (ask on web_fetch)
     const createToolRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/security/rules/change',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         kind: 'create',
         expectedRevision: rules0.revision,
@@ -560,10 +554,15 @@ export async function runP1SecurityVerify(
 
     // Stale expectedRevision must return 409 CONFLICT
     const staleRevRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/security/rules/change',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         kind: 'create',
         expectedRevision: rules0.revision,
@@ -581,10 +580,15 @@ export async function runP1SecurityVerify(
 
     // Managed rule update & delete must be rejected with 403 RULE_NOT_EDITABLE
     const editManagedRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/security/rules/change',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         kind: 'update',
         expectedRevision: rules1.revision,
@@ -602,10 +606,15 @@ export async function runP1SecurityVerify(
     );
 
     const deleteManagedRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/security/rules/change',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         kind: 'delete',
         expectedRevision: rules1.revision,
@@ -620,10 +629,15 @@ export async function runP1SecurityVerify(
 
     // Unauthorized folderId in folder rule must return 403 FOLDER_NOT_AUTHORIZED
     const unauthFolderRuleRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/security/rules/change',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         kind: 'create',
         expectedRevision: rules1.revision,
@@ -646,10 +660,15 @@ export async function runP1SecurityVerify(
     // Create valid workspace folder rule pointing to authorized folderId (zero raw path in response).
     // Use `glob` (not seeded by acceptEdits) to prove strict inside-folder vs outside-folder matching.
     const createFolderRuleRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/security/rules/change',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         kind: 'create',
         expectedRevision: rules1.revision,
@@ -687,10 +706,15 @@ export async function runP1SecurityVerify(
 
     // Update user tool rule (ask -> deny)
     const updateToolRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/security/rules/change',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         kind: 'update',
         expectedRevision: rules2.revision,
@@ -727,10 +751,15 @@ export async function runP1SecurityVerify(
     const readOnlyFolderPath = path.join(runRoot, 'authorized-readonly-folder');
     mkdirSync(readOnlyFolderPath, { recursive: true });
     const grantRoRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/folders/grants',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         folder: { id: 'folder-p1b-ro', kind: 'folder', name: 'ReadOnly Docs' },
         path: readOnlyFolderPath,
@@ -740,10 +769,15 @@ export async function runP1SecurityVerify(
     assert.equal(grantRoRes.status, 200);
 
     const roWriteRuleRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/security/rules/change',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         kind: 'create',
         expectedRevision: rules3.revision,
@@ -765,10 +799,15 @@ export async function runP1SecurityVerify(
     assert.ok(roWriteRuleRes.body.includes('FOLDER_READ_ONLY'));
 
     const roReadRuleRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/security/rules/change',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         kind: 'create',
         expectedRevision: rules3.revision,
@@ -830,10 +869,15 @@ export async function runP1SecurityVerify(
 
     // 4. Cross-platform honest sandbox (Windows disabled/unsupported, invalid domain/folder rejection)
     const initialSandboxRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/security/sandbox',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(initialSandboxRes.status, 200);
     const initialSandbox = initialSandboxRes.json<CliSandboxStatus>();
@@ -849,10 +893,15 @@ export async function runP1SecurityVerify(
       'not a domain',
     ]) {
       const badDomainRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'PUT',
         path: '/v1/cli/security/sandbox',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           enabled: true,
           filesystem: {
@@ -876,10 +925,15 @@ export async function runP1SecurityVerify(
 
     // Unauthorized folderId in sandbox denyRead/denyWrite must return 403
     const badSandboxFolderRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/security/sandbox',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         enabled: true,
         filesystem: {
@@ -912,10 +966,15 @@ export async function runP1SecurityVerify(
       localAccess: 'restricted',
     };
     const enableSandboxRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/security/sandbox',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify(enabledSandboxConfig),
     });
     assert.equal(enableSandboxRes.status, 200);
@@ -958,10 +1017,15 @@ export async function runP1SecurityVerify(
     // Mode survives restart
     const restartedGlobalMode = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server2.port,
         method: 'GET',
         path: '/v1/cli/security/permission-mode',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: authHeaders(
+          server2.ownerToken,
+          server2.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliPermissionModeState>();
     assert.deepEqual(restartedGlobalMode, {
@@ -971,10 +1035,15 @@ export async function runP1SecurityVerify(
 
     const restartedConvMode = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server2.port,
         method: 'GET',
         path: '/v1/cli/security/permission-mode?conversationId=bunny',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: authHeaders(
+          server2.ownerToken,
+          server2.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliPermissionModeState>();
     assert.deepEqual(restartedConvMode, {
@@ -985,10 +1054,15 @@ export async function runP1SecurityVerify(
     // Rules survive restart
     const restartedRules = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server2.port,
         method: 'GET',
         path: '/v1/cli/security/rules',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: authHeaders(
+          server2.ownerToken,
+          server2.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliPermissionRules>();
     assert.ok(
@@ -1013,10 +1087,15 @@ export async function runP1SecurityVerify(
     // Sandbox config survives restart and stays honestly `unsupported`
     const restartedSandbox = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server2.port,
         method: 'GET',
         path: '/v1/cli/security/sandbox',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: authHeaders(
+          server2.ownerToken,
+          server2.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliSandboxStatus>();
     assert.equal(restartedSandbox.state, 'unsupported');
@@ -1058,10 +1137,15 @@ export async function runP1SecurityVerify(
     // External unmatched path rule must be projected as read-only (`editable: false`)
     const rulesWithExternal = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server2.port,
         method: 'GET',
         path: '/v1/cli/security/rules',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: authHeaders(
+          server2.ownerToken,
+          server2.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliPermissionRules>();
     const externalListRule = rulesWithExternal.rules.find(
@@ -1075,10 +1159,15 @@ export async function runP1SecurityVerify(
       'External unmatched path rule must be projected as editable: false so users cannot blindly mutate hidden paths',
     );
     const deleteExternalRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server2.port,
       method: 'POST',
       path: '/v1/cli/security/rules/change',
-      headers: authHeaders(server2.ownerToken, server2.port),
+      headers: authHeaders(
+        server2.ownerToken,
+        server2.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         kind: 'delete',
         expectedRevision: rulesWithExternal.revision,
@@ -1093,10 +1182,15 @@ export async function runP1SecurityVerify(
 
     // Downgrading `folder-p1b-1` from read-write -> read must tighten its `glob` rule to actions: ['read']
     const downgradeRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server2.port,
       method: 'POST',
       path: '/v1/folders/grants',
-      headers: authHeaders(server2.ownerToken, server2.port),
+      headers: authHeaders(
+        server2.ownerToken,
+        server2.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         folder: { id: 'folder-p1b-1', kind: 'folder', name: 'Workspace Docs' },
         path: grantedFolderPath,
@@ -1127,10 +1221,15 @@ export async function runP1SecurityVerify(
 
     // Revoking folder cleans up root workspace rule, nested `/**/sub/*.txt` rule AND sandbox denyWriteFolderIds
     const revokeRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server2.port,
       method: 'PUT',
       path: '/v1/settings',
-      headers: authHeaders(server2.ownerToken, server2.port),
+      headers: authHeaders(
+        server2.ownerToken,
+        server2.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ kind: 'revoke-folder', folderId: 'folder-p1b-1' }),
     });
     assert.equal(revokeRes.status, 200);
@@ -1157,10 +1256,15 @@ export async function runP1SecurityVerify(
 
     const rulesAfterRevoke = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server2.port,
         method: 'GET',
         path: '/v1/cli/security/rules',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: authHeaders(
+          server2.ownerToken,
+          server2.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliPermissionRules>();
     assert.ok(
@@ -1173,10 +1277,15 @@ export async function runP1SecurityVerify(
 
     const sandboxAfterRevoke = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server2.port,
         method: 'GET',
         path: '/v1/cli/security/sandbox',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: authHeaders(
+          server2.ownerToken,
+          server2.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliSandboxStatus>();
     assert.deepEqual(
@@ -1191,10 +1300,15 @@ export async function runP1SecurityVerify(
     );
     assert.ok(webFetchRule);
     const deleteToolRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server2.port,
       method: 'POST',
       path: '/v1/cli/security/rules/change',
-      headers: authHeaders(server2.ownerToken, server2.port),
+      headers: authHeaders(
+        server2.ownerToken,
+        server2.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         kind: 'delete',
         expectedRevision: rulesAfterRevoke.revision,
@@ -1211,10 +1325,15 @@ export async function runP1SecurityVerify(
 
     // Disabling sandbox returns state: 'disabled'
     const disableSandboxRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server2.port,
       method: 'PUT',
       path: '/v1/cli/security/sandbox',
-      headers: authHeaders(server2.ownerToken, server2.port),
+      headers: authHeaders(
+        server2.ownerToken,
+        server2.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         ...sandboxAfterRevoke.configured,
         enabled: false,
@@ -1257,10 +1376,15 @@ export async function runP1SecurityVerify(
       sandboxAdapter: mockMacAdapter,
     });
     const enforcedRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: enforcedServer.port,
       method: 'PUT',
       path: '/v1/cli/security/sandbox',
-      headers: authHeaders(enforcedServer.ownerToken, enforcedServer.port),
+      headers: authHeaders(
+        enforcedServer.ownerToken,
+        enforcedServer.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         enabled: true,
         filesystem: {

@@ -2,14 +2,12 @@ import assert from 'node:assert/strict';
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -31,7 +29,6 @@ import type {
   CliSlashCommand,
   Settings,
 } from '@tiny-bunny/shared-contract';
-import { assertSafeIsolatedDataDir } from './data-dir.js';
 import {
   createPinnedSkillLookup,
   createSafeRemoteSkillFetch,
@@ -43,118 +40,23 @@ import {
 } from './server/cli-extensions-service.js';
 import { type RunningCoreServer, startCoreServer } from './server/index.js';
 import { HttpError } from './server/validation.js';
+import {
+  authHeaders,
+  parseVerifyArgs,
+  rawHttpRequest,
+  resolveVerifyWorkspace,
+  type VerifyCliOptions,
+} from './verify-shared/primitives.js';
 
-interface VerifyCliOptions {
-  readonly dataDir?: string;
-  readonly keepDataDir: boolean;
-}
+const VERIFY_HTTP_DEFAULTS = {
+  defaultHostHeader: true,
+  defaultBodyContentType: 'application/json',
+} as const;
 
-function parseVerifyArgs(argv: readonly string[]): VerifyCliOptions {
-  let dataDir: string | undefined;
-  let keepDataDir = false;
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--data-dir') {
-      const next = argv[i + 1];
-      if (!next) throw new Error('--data-dir requires a path value.');
-      dataDir = next;
-      i += 1;
-    } else if (arg?.startsWith('--data-dir=')) {
-      dataDir = arg.slice('--data-dir='.length);
-    } else if (arg === '--keep-data-dir') {
-      keepDataDir = true;
-    }
-  }
-  return { dataDir, keepDataDir };
-}
-
-function resolveVerifyWorkspace(explicitDataDir?: string): {
-  readonly runRoot: string;
-  readonly dataDir: string;
-  readonly scratchDir: string;
-} {
-  const baseRoot =
-    explicitDataDir?.trim() ||
-    process.env.TINY_BUNNY_DATA_DIR?.trim() ||
-    process.env.MINIMAX_DATA_DIR?.trim() ||
-    (process.platform === 'win32' && existsSync('H:\\')
-      ? 'H:\\Temp\\tiny-bunny-dev\\p1-extensions-verify'
-      : path.join(os.tmpdir(), 'tiny-bunny-dev', 'p1-extensions-verify'));
-  // Validate isolation BEFORE any filesystem creation or writes so `~/.minimax` is never touched.
-  assertSafeIsolatedDataDir(baseRoot);
-  mkdirSync(baseRoot, { recursive: true });
-  const runRoot = mkdtempSync(path.join(baseRoot, 'p1-extensions-run-'));
-  const dataDir = path.join(runRoot, 'data');
-  const scratchDir = path.join(runRoot, 'scratch');
-  mkdirSync(dataDir, { recursive: true });
-  mkdirSync(scratchDir, { recursive: true });
-  return { runRoot, dataDir, scratchDir };
-}
-
-interface HttpResult {
-  readonly status: number;
-  readonly body: string;
-  json<T>(): T;
-}
-
-function rawHttpRequest(options: {
-  readonly port: number;
-  readonly method: string;
-  readonly path: string;
-  readonly headers?: Readonly<Record<string, string>>;
-  readonly body?: string;
-}): Promise<HttpResult> {
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port: options.port,
-        method: options.method,
-        path: options.path,
-        headers: {
-          Host: `127.0.0.1:${options.port}`,
-          ...(options.body !== undefined
-            ? {
-                'Content-Type': 'application/json',
-                'Content-Length': String(
-                  Buffer.byteLength(options.body, 'utf8'),
-                ),
-              }
-            : {}),
-          ...options.headers,
-        },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk) =>
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)),
-        );
-        res.on('end', () => {
-          const text = Buffer.concat(chunks).toString('utf8');
-          resolve({
-            status: res.statusCode ?? 0,
-            body: text,
-            json<T>() {
-              return JSON.parse(text) as T;
-            },
-          });
-        });
-      },
-    );
-    req.on('error', reject);
-    if (options.body !== undefined) {
-      req.write(options.body);
-    }
-    req.end();
-  });
-}
-
-function authHeaders(ownerToken: string, port: number): Record<string, string> {
-  return {
-    Authorization: `Bearer ${ownerToken}`,
-    Origin: `http://127.0.0.1:${port}`,
-  };
-}
+const VERIFY_AUTH_OPTIONS = {
+  includeHost: false,
+  includeContentType: false,
+} as const;
 
 async function runP1ExtensionsVerify(
   cliOptions: VerifyCliOptions,
@@ -170,9 +72,15 @@ async function runP1ExtensionsVerify(
     ? statSync(homeMinimaxDir).mtimeMs
     : null;
 
-  const { runRoot, dataDir, scratchDir } = resolveVerifyWorkspace(
-    cliOptions.dataDir,
-  );
+  const {
+    runRoot,
+    subdirs: { dataDir, scratchDir },
+  } = resolveVerifyWorkspace({
+    prefix: 'p1-extensions',
+    explicitDir: cliOptions.dataDir,
+    baseMode: 'dev-subdir',
+    subdirs: { dataDir: 'data', scratchDir: 'scratch' },
+  });
   let server1: RunningCoreServer | undefined;
   let server2: RunningCoreServer | undefined;
 
@@ -206,10 +114,15 @@ async function runP1ExtensionsVerify(
 
     // 1. MCP CRUD, strict validation, non-user 403, secret non-echo & partial secret preservation
     const badTransportRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         name: 'bad-srv',
         transport: 'ftp',
@@ -219,10 +132,15 @@ async function runP1ExtensionsVerify(
     assert.equal(badTransportRes.status, 400);
 
     const badUrlRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         name: 'bad-url',
         transport: 'http',
@@ -232,10 +150,15 @@ async function runP1ExtensionsVerify(
     assert.equal(badUrlRes.status, 400);
 
     const crossFieldRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         name: 'bad-cross',
         transport: 'stdio',
@@ -246,10 +169,15 @@ async function runP1ExtensionsVerify(
     assert.equal(crossFieldRes.status, 400);
 
     const createStdioRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         name: 'local-tool',
         transport: 'stdio',
@@ -274,10 +202,15 @@ async function runP1ExtensionsVerify(
     assert.equal(createdStdio.timeoutMs, 15_000);
 
     const createRemoteRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         name: 'remote-api',
         transport: 'streamable-http',
@@ -299,10 +232,15 @@ async function runP1ExtensionsVerify(
 
     // Check list & Main-only edit-meta never echo secret values
     const listMcpRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/extensions/mcp/servers',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(listMcpRes.status, 200);
     assert.ok(
@@ -320,10 +258,15 @@ async function runP1ExtensionsVerify(
     );
 
     const editMetaRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/extensions/mcp/servers/local-tool/edit-meta',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(editMetaRes.status, 200);
     assert.ok(
@@ -335,10 +278,15 @@ async function runP1ExtensionsVerify(
 
     // Partial env update preserves untouched `KEEP_ME` while rotating `API_TOKEN`
     const updateStdioRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/servers/local-tool',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         timeoutMs: 25_000,
         env: { API_TOKEN: 'rotated-secret-2' },
@@ -349,10 +297,15 @@ async function runP1ExtensionsVerify(
 
     // Partial header removal preserves untouched `Authorization`
     const updateRemoteRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/servers/remote-api',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         removeHeaderKeys: ['X-Org'],
       }),
@@ -361,10 +314,15 @@ async function runP1ExtensionsVerify(
 
     // Regression (#1 CRITICAL): switching remote transport (streamable-http -> sse) MUST preserve existing headers & timeoutMs
     const switchRemoteTransportRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/servers/remote-api',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         transport: 'sse',
       }),
@@ -413,10 +371,15 @@ async function runP1ExtensionsVerify(
 
     // Regression (#9): reserved origin prefix in user server name MUST be rejected
     const reservedPrefixRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         name: 'project:proj-srv',
         transport: 'http',
@@ -431,10 +394,15 @@ async function runP1ExtensionsVerify(
 
     // Toggle enabled & delete a temporary server
     const createTempRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         name: 'temp-srv',
         transport: 'sse',
@@ -443,20 +411,30 @@ async function runP1ExtensionsVerify(
     });
     assert.equal(createTempRes.status, 200);
     const disableTempRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/servers/temp-srv/enabled',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ enabled: false }),
     });
     assert.equal(disableTempRes.status, 200);
     assert.equal(disableTempRes.json<CliMcpServer>().enabled, false);
 
     const deleteTempRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'DELETE',
       path: '/v1/cli/extensions/mcp/servers/temp-srv',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(deleteTempRes.status, 204);
 
@@ -491,10 +469,15 @@ async function runP1ExtensionsVerify(
     })) as unknown as typeof liveHost.cliService.listMcpServers;
 
     const builtinEditRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/servers/builtin:builtin-matrix/enabled',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ enabled: false }),
     });
     assert.equal(
@@ -504,10 +487,15 @@ async function runP1ExtensionsVerify(
     );
 
     const projDeleteRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'DELETE',
       path: '/v1/cli/extensions/mcp/servers/project:proj-srv',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(
       projDeleteRes.status,
@@ -517,10 +505,15 @@ async function runP1ExtensionsVerify(
 
     // Regression (#11): bare name must NEVER cross-match builtin/project server by name fallback
     const bareCrossOriginProbe = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers/builtin-matrix/probe',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(
       bareCrossOriginProbe.status,
@@ -533,10 +526,15 @@ async function runP1ExtensionsVerify(
 
     // 2. MCP session override & honest probe
     const hiddenSessionReject = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/sessions/miniapp:secret-app',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ kind: 'replace', serverIds: ['local-tool'] }),
     });
     assert.equal(
@@ -546,19 +544,29 @@ async function runP1ExtensionsVerify(
     );
 
     const unknownServerReject = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/sessions/bunny',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ kind: 'replace', serverIds: ['does-not-exist'] }),
     });
     assert.equal(unknownServerReject.status, 400);
 
     const setSessMcpRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/sessions/bunny',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         kind: 'replace',
         serverIds: ['local-tool', 'local-tool', 'remote-api'],
@@ -571,10 +579,15 @@ async function runP1ExtensionsVerify(
     });
 
     const getSessMcpRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/extensions/mcp/sessions/bunny',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(getSessMcpRes.status, 200);
     assert.deepEqual(getSessMcpRes.json<CliMcpSessionOverride>(), {
@@ -584,10 +597,15 @@ async function runP1ExtensionsVerify(
 
     // Regression (#13): deleting a server referenced in a session's `replace` override prunes stale ID
     const createPruneSrv = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         name: 'prune-me',
         transport: 'http',
@@ -596,10 +614,15 @@ async function runP1ExtensionsVerify(
     });
     assert.equal(createPruneSrv.status, 200);
     const setWithPrune = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/sessions/bunny',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         kind: 'replace',
         serverIds: ['prune-me', 'local-tool'],
@@ -607,18 +630,28 @@ async function runP1ExtensionsVerify(
     });
     assert.equal(setWithPrune.status, 200);
     const delPruneSrv = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'DELETE',
       path: '/v1/cli/extensions/mcp/servers/prune-me',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(delPruneSrv.status, 204);
     const afterPruneOverride = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/extensions/mcp/sessions/bunny',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliMcpSessionOverride>();
     assert.deepEqual(
@@ -629,10 +662,15 @@ async function runP1ExtensionsVerify(
 
     // Regression (#10): globally disabled user server must stay `enabled: false` in session override
     await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/servers/local-tool/enabled',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ enabled: false }),
     });
     const origCfgSessionMcp =
@@ -644,10 +682,15 @@ async function runP1ExtensionsVerify(
       return origCfgSessionMcp(req);
     }) as typeof liveHost.cliService.configureSessionMcpServers;
     await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/sessions/bunny',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ kind: 'replace', serverIds: ['local-tool'] }),
     });
     assert.equal(
@@ -657,18 +700,28 @@ async function runP1ExtensionsVerify(
     );
     liveHost.cliService.configureSessionMcpServers = origCfgSessionMcp;
     await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/servers/local-tool/enabled',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ enabled: true }),
     });
 
     const clearSessMcpRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/sessions/bunny',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ kind: 'inherit' }),
     });
     assert.equal(clearSessMcpRes.status, 200);
@@ -679,10 +732,15 @@ async function runP1ExtensionsVerify(
     // Honest probe checks
     const probeStdio = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/mcp/servers/local-tool/probe',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliMcpProbeResult>();
     assert.equal(
@@ -693,10 +751,15 @@ async function runP1ExtensionsVerify(
 
     const probeBuiltinWithTools = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/mcp/servers/builtin:builtin-matrix/probe',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliMcpProbeResult>();
     assert.deepEqual(probeBuiltinWithTools, {
@@ -716,10 +779,15 @@ async function runP1ExtensionsVerify(
     })) as typeof liveHost.cliService.testMcpAuthTarget;
     const probeRemoteAuthReq = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/mcp/servers/remote-api/probe',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliMcpProbeResult>();
     assert.equal(probeRemoteAuthReq.state, 'failed');
@@ -732,10 +800,15 @@ async function runP1ExtensionsVerify(
     })) as typeof liveHost.cliService.testMcpAuthTarget;
     const probeRemoteOkNoTools = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/mcp/servers/remote-api/probe',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliMcpProbeResult>();
     assert.equal(
@@ -834,10 +907,15 @@ async function runP1ExtensionsVerify(
     ) => Boolean(secret)) as typeof liveHost.cliService.setMcpUserClientSecret;
 
     const authStartRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers/remote-api/auth/start',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({}),
     });
     assert.equal(authStartRes.status, 200);
@@ -855,10 +933,15 @@ async function runP1ExtensionsVerify(
       throw new Error('transient auth state lookup timeout');
     }) as typeof liveHost.cliService.listMcpAuthStates;
     const transientAuthGetRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/extensions/mcp/servers/remote-api/auth',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.ok(
       transientAuthGetRes.status >= 500,
@@ -867,10 +950,15 @@ async function runP1ExtensionsVerify(
     liveHost.cliService.listMcpAuthStates = curListAuthStates;
 
     const authCancelRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers/remote-api/auth/cancel',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ attemptId: 'mcp-att-1' }),
     });
     assert.equal(authCancelRes.status, 200);
@@ -880,17 +968,27 @@ async function runP1ExtensionsVerify(
     );
 
     await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers/remote-api/auth/start',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({}),
     });
     const authCompleteRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers/remote-api/auth/complete',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         attemptId: 'mcp-att-1',
         callbackUrl: 'http://127.0.0.1:43210/callback?code=ok&state=xyz',
@@ -900,19 +998,29 @@ async function runP1ExtensionsVerify(
     assert.equal(authCompleteRes.json<CliMcpAuthAttempt>().state, 'connected');
 
     const authClearRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'DELETE',
       path: '/v1/cli/extensions/mcp/servers/remote-api/auth',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(authClearRes.status, 200);
     assert.equal(authClearRes.json<CliMcpAuthAttempt>().state, 'not-connected');
 
     const secretSetRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/servers/remote-api/auth/client-secret',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ secret: 'oauth-client-secret-xyz' }),
     });
     assert.equal(secretSetRes.status, 200);
@@ -923,19 +1031,29 @@ async function runP1ExtensionsVerify(
     // Official plugin MUST be `not-required` and reject user OAuth start with 403
     const officialAuthGet = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/extensions/mcp/servers/plugin:official-suite:official-srv/auth',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliMcpAuthAttempt>();
     assert.equal(officialAuthGet.state, 'not-required');
 
     const officialAuthStart = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/mcp/servers/plugin:official-suite:official-srv/auth/start',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({}),
     });
     assert.equal(
@@ -1018,10 +1136,15 @@ async function runP1ExtensionsVerify(
       'utf8',
     );
     const insideReject = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/plugins/install',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         source: 'local',
         localDirectoryPath: insideDataDirPlugin,
@@ -1037,10 +1160,15 @@ async function runP1ExtensionsVerify(
     const emptyDir = path.join(scratchDir, 'no-manifest-dir');
     mkdirSync(emptyDir, { recursive: true });
     const noManifestReject = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/plugins/install',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ source: 'local', localDirectoryPath: emptyDir }),
     });
     assert.equal(noManifestReject.status, 400);
@@ -1069,10 +1197,15 @@ async function runP1ExtensionsVerify(
     }
     if (createdSymlink) {
       const symlinkReject = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/plugins/install',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           source: 'local',
           localDirectoryPath: symlinkDir,
@@ -1087,10 +1220,15 @@ async function runP1ExtensionsVerify(
 
     // Install valid local plugin directory
     const installLocalRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/plugins/install',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         source: 'local',
         localDirectoryPath: validLocalPluginSrc,
@@ -1115,10 +1253,15 @@ async function runP1ExtensionsVerify(
 
     // Verify local discovery & installed list
     const localListRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/extensions/plugins/local',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(localListRes.status, 200);
     assert.ok(
@@ -1130,10 +1273,15 @@ async function runP1ExtensionsVerify(
     // #49 Single authoritative switch: PUT /v1/settings { kind: 'connection' } MUST reject plugin IDs with 409
     // instead of duplicating toggles or double-writing settings.json.
     const rejectedConnToggleRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/settings',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         kind: 'connection',
         id: 'p1d-demo-plugin',
@@ -1149,10 +1297,15 @@ async function runP1ExtensionsVerify(
     // Disable via the SINGLE authoritative Extensions API -> verify runtime plugin disabled,
     // read-only Settings projection updated, and settings.json on disk NOT written with plugin state!
     const disableRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/plugins/p1d-demo-plugin/enabled',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ enabled: false }),
     });
     assert.equal(disableRes.status, 200, disableRes.body);
@@ -1160,10 +1313,15 @@ async function runP1ExtensionsVerify(
 
     const settingsAfterDisable = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/settings',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<Settings>();
     const connDisabled = settingsAfterDisable.connections.find(
@@ -1196,10 +1354,15 @@ async function runP1ExtensionsVerify(
 
     const installedAfterDisable = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/extensions/plugins/installed',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliInstalledPlugin[]>();
     assert.equal(
@@ -1210,20 +1373,30 @@ async function runP1ExtensionsVerify(
 
     // Re-enable via Extensions API & confirm read-only projection updates cleanly
     const enableRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/plugins/p1d-demo-plugin/enabled',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ enabled: true }),
     });
     assert.equal(enableRes.status, 200, enableRes.body);
     assert.equal(enableRes.json<CliInstalledPlugin>().state, 'enabled');
 
     const refreshRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/plugins/refresh',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(refreshRes.status, 200);
 
@@ -1251,10 +1424,15 @@ async function runP1ExtensionsVerify(
       return origListMarket(req as never);
     }) as unknown as typeof liveHost.cliService.listMarketplacePlugins;
     const marketRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/extensions/plugins/marketplace',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(marketRes.status, 200);
     assert.equal(
@@ -1265,18 +1443,28 @@ async function runP1ExtensionsVerify(
 
     // Uninstall local plugin -> removed from installed, Settings connections AND launchable board (#3)
     const uninstallRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'DELETE',
       path: '/v1/cli/extensions/plugins/p1d-demo-plugin',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(uninstallRes.status, 204);
     const settingsAfterUninstall = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/settings',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<Settings>();
     assert.ok(
@@ -1287,10 +1475,15 @@ async function runP1ExtensionsVerify(
     );
     const miniappsAfterUninstall = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/miniapps',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<Array<{ id: string }>>();
     assert.ok(
@@ -1314,10 +1507,15 @@ async function runP1ExtensionsVerify(
       return origRefreshPlugins();
     }) as typeof liveHost.cliService.refreshPlugins;
     const failedImportRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/plugins/install',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         source: 'local',
         localDirectoryPath: validLocalPluginSrc,
@@ -1343,10 +1541,15 @@ async function runP1ExtensionsVerify(
 
     // Regression (91239a75da37): resetting session MCP override to `inherit` must NOT depend on personal MCP list
     const setBeforeInherit = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/sessions/bunny',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ kind: 'replace', serverIds: ['local-tool'] }),
     });
     assert.equal(setBeforeInherit.status, 200);
@@ -1364,10 +1567,15 @@ async function runP1ExtensionsVerify(
       };
     }) as typeof mcpSvc.createMavisAdapter;
     const inheritRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/extensions/mcp/sessions/bunny',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ kind: 'inherit' }),
     });
     assert.equal(
@@ -1385,10 +1593,15 @@ async function runP1ExtensionsVerify(
 
     // 5. Skills classification, builtin protection, SkillHub honest states, previewId single-use & dynamic `/` refresh
     const skillsRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/extensions/skills',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(skillsRes.status, 200);
     assert.ok(
@@ -1408,10 +1621,15 @@ async function runP1ExtensionsVerify(
 
     // Builtin skill protection -> 403
     const builtinToggleRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: `/v1/cli/extensions/skills/${encodeURIComponent(builtinSkill.id)}/enabled`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ enabled: false }),
     });
     assert.equal(
@@ -1422,10 +1640,15 @@ async function runP1ExtensionsVerify(
 
     // User skill toggle off & back on
     const disableSkillRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: `/v1/cli/extensions/skills/${encodeURIComponent(userSkill.id)}/enabled`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ enabled: false }),
     });
     assert.equal(disableSkillRes.status, 200, disableSkillRes.body);
@@ -1433,10 +1656,15 @@ async function runP1ExtensionsVerify(
 
     const cmdsWhileDisabled = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/chat/conversations/bunny/commands',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliSlashCommand[]>();
     assert.ok(
@@ -1445,10 +1673,15 @@ async function runP1ExtensionsVerify(
     );
 
     const enableSkillRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: `/v1/cli/extensions/skills/${encodeURIComponent(userSkill.id)}/enabled`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ enabled: true }),
     });
     assert.equal(enableSkillRes.status, 200);
@@ -1456,10 +1689,15 @@ async function runP1ExtensionsVerify(
 
     const cmdsAfterEnable = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/chat/conversations/bunny/commands',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliSlashCommand[]>();
     assert.ok(
@@ -1480,10 +1718,15 @@ async function runP1ExtensionsVerify(
     }) as typeof skillSvc.listSkillHub;
     const hubUnavail = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/extensions/skills/hub',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliSkillHubCatalog>();
     assert.equal(hubUnavail.state, 'unavailable');
@@ -1534,10 +1777,15 @@ async function runP1ExtensionsVerify(
 
     const hubAvail = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/extensions/skills/hub?q=sum',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliSkillHubCatalog>();
     assert.equal(hubAvail.state, 'available');
@@ -1552,10 +1800,15 @@ async function runP1ExtensionsVerify(
       'http://example.com/skill',
     ]) {
       const badPreviewRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/skills/preview',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ url: badUrl }),
       });
       assert.equal(
@@ -1567,10 +1820,15 @@ async function runP1ExtensionsVerify(
 
     // Preview from catalogId + real upstream single-use install & exact readback (#23, #24)
     const catPreviewRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/skills/preview',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ catalogId: '901' }),
     });
     assert.equal(catPreviewRes.status, 200);
@@ -1578,10 +1836,15 @@ async function runP1ExtensionsVerify(
     assert.ok(catPreview.previewId.startsWith('skprv-'));
 
     const installSkillRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/skills/install',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ previewId: catPreview.previewId }),
     });
     assert.equal(installSkillRes.status, 200, installSkillRes.body);
@@ -1595,18 +1858,28 @@ async function runP1ExtensionsVerify(
 
     // Prove the returned ID is genuinely registered in Core (disable + re-enable succeeds with 200)
     const toggleInstalledHubOff = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: `/v1/cli/extensions/skills/${encodeURIComponent(installedHubSkill.id)}/enabled`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ enabled: false }),
     });
     assert.equal(toggleInstalledHubOff.status, 200, toggleInstalledHubOff.body);
     const toggleInstalledHubOn = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PUT',
       path: `/v1/cli/extensions/skills/${encodeURIComponent(installedHubSkill.id)}/enabled`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ enabled: true }),
     });
     assert.equal(toggleInstalledHubOn.status, 200, toggleInstalledHubOn.body);
@@ -1614,10 +1887,15 @@ async function runP1ExtensionsVerify(
     // Regression (#24): if installSkill returns an unregistered skill name, MUST fail with 502 instead of fabricating a fake CliSkill
     const catPreviewUnverified = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/skills/preview',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ catalogId: '901' }),
       })
     ).json<CliSkillPreview>();
@@ -1626,10 +1904,15 @@ async function runP1ExtensionsVerify(
       skill: { name: 'ghost-unregistered-skill' },
     })) as typeof skillSvc.installSkill;
     const unverifiedInstallRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/skills/install',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ previewId: catPreviewUnverified.previewId }),
     });
     assert.equal(
@@ -1641,10 +1924,15 @@ async function runP1ExtensionsVerify(
 
     // Reusing the same previewId MUST be rejected with 409
     const replaySkillRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/skills/install',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ previewId: catPreview.previewId }),
     });
     assert.equal(
@@ -2035,10 +2323,15 @@ async function runP1ExtensionsVerify(
         'https://nxdomain.example.test/skill.zip',
       ]) {
         const ssrfRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server1.port,
           method: 'POST',
           path: '/v1/cli/extensions/skills/preview',
-          headers: authHeaders(server1.ownerToken, server1.port),
+          headers: authHeaders(
+            server1.ownerToken,
+            server1.port,
+            VERIFY_AUTH_OPTIONS,
+          ),
           body: JSON.stringify({ url: ssrfUrl }),
         });
         assert.equal(
@@ -2064,10 +2357,15 @@ async function runP1ExtensionsVerify(
       );
 
       const urlPreviewRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/skills/preview',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           url: 'https://fcode.example.org/skills/remote-one',
         }),
@@ -2081,10 +2379,15 @@ async function runP1ExtensionsVerify(
 
       // Re-validation on installSkill: preview succeeds while DNS is public, then DNS rebinds to 127.0.0.1 before install.
       const rebindPreviewRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/skills/preview',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           url: 'https://rebind.example.test/skills/remote-one',
         }),
@@ -2101,10 +2404,15 @@ async function runP1ExtensionsVerify(
         return { ok: true, skill: { name: 'should-not-install' } };
       }) as typeof skillSvc.installSkill;
       const rebindInstallRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/skills/install',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ previewId: rebindPreview.previewId }),
       });
       assert.equal(
@@ -2135,10 +2443,15 @@ async function runP1ExtensionsVerify(
         repo_info: { source_url: 'https://github.com/example/multi-skills' },
       })) as typeof skillSvc.previewSkill;
       const ambiguousPreviewRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/skills/preview',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           url: 'https://github.com/example/multi-skills',
         }),
@@ -2179,10 +2492,15 @@ async function runP1ExtensionsVerify(
       );
 
       const hubRebindRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/skills/preview',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           url: 'https://hub-rebind.example.test/skill.zip',
         }),
@@ -2203,10 +2521,15 @@ async function runP1ExtensionsVerify(
       );
 
       const hubTimeoutRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/extensions/skills/preview',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           url: 'https://hub-timeout.example.test/skill.zip',
         }),
@@ -2234,10 +2557,15 @@ async function runP1ExtensionsVerify(
       try {
         apiHostRecord.skillHubStore = {};
         const guardMissingRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server1.port,
           method: 'POST',
           path: '/v1/cli/extensions/skills/preview',
-          headers: authHeaders(server1.ownerToken, server1.port),
+          headers: authHeaders(
+            server1.ownerToken,
+            server1.port,
+            VERIFY_AUTH_OPTIONS,
+          ),
           body: JSON.stringify({
             url: 'https://fcode.example.org/skills/remote-one',
           }),
@@ -2278,10 +2606,15 @@ async function runP1ExtensionsVerify(
     });
 
     const restartedMcpRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server2.port,
       method: 'GET',
       path: '/v1/cli/extensions/mcp/servers',
-      headers: authHeaders(server2.ownerToken, server2.port),
+      headers: authHeaders(
+        server2.ownerToken,
+        server2.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(restartedMcpRes.status, 200);
     assert.ok(
@@ -2298,10 +2631,15 @@ async function runP1ExtensionsVerify(
 
     // Regression (#45): actually read back skills after restart and assert expected persisted states
     const restartedSkillsRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server2.port,
       method: 'GET',
       path: '/v1/cli/extensions/skills',
-      headers: authHeaders(server2.ownerToken, server2.port),
+      headers: authHeaders(
+        server2.ownerToken,
+        server2.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(restartedSkillsRes.status, 200);
     const restartedSkills = restartedSkillsRes.json<CliSkill[]>();
@@ -2373,12 +2711,14 @@ async function runP1ExtensionsVerify(
     });
     try {
       const pluginKindToggle = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: connOfflineServer.port,
         method: 'PUT',
         path: '/v1/settings',
         headers: authHeaders(
           connOfflineServer.ownerToken,
           connOfflineServer.port,
+          VERIFY_AUTH_OPTIONS,
         ),
         body: JSON.stringify({
           kind: 'connection',
@@ -2392,12 +2732,14 @@ async function runP1ExtensionsVerify(
         'PUT /v1/settings connection toggle for plugin-kind entry must return 409',
       );
       const diskPluginToggle = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: connOfflineServer.port,
         method: 'PUT',
         path: '/v1/settings',
         headers: authHeaders(
           connOfflineServer.ownerToken,
           connOfflineServer.port,
+          VERIFY_AUTH_OPTIONS,
         ),
         body: JSON.stringify({
           kind: 'connection',
@@ -2411,12 +2753,14 @@ async function runP1ExtensionsVerify(
         'PUT /v1/settings connection toggle for on-disk plugin directory must return 409',
       );
       const standaloneToggle = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: connOfflineServer.port,
         method: 'PUT',
         path: '/v1/settings',
         headers: authHeaders(
           connOfflineServer.ownerToken,
           connOfflineServer.port,
+          VERIFY_AUTH_OPTIONS,
         ),
         body: JSON.stringify({
           kind: 'connection',
@@ -2496,7 +2840,9 @@ async function runP1ExtensionsVerify(
   }
 }
 
-const parsedArgs = parseVerifyArgs(process.argv.slice(2));
+const parsedArgs = parseVerifyArgs(process.argv.slice(2), {
+  dataDirValidation: 'require-value',
+});
 const strippedArgv: string[] = process.argv.slice(0, 2);
 for (let i = 2; i < process.argv.length; i += 1) {
   const arg = process.argv[i];

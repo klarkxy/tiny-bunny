@@ -39,139 +39,17 @@ import {
   sanitizeFallbackNativeQueueText,
   startCoreServer,
 } from './server/index.js';
+import {
+  authHeaders,
+  createDeferred,
+  rawHttpRequest,
+  waitUntil,
+  withTimeout,
+} from './verify-shared/primitives.js';
 
-interface RawHttpResult {
-  readonly status: number;
-  readonly body: string;
-  json<T = unknown>(): T;
-}
-
-function rawHttpRequest(options: {
-  readonly port: number;
-  readonly method: string;
-  readonly path: string;
-  readonly headers?: Record<string, string>;
-  readonly body?: string;
-}): Promise<RawHttpResult> {
-  return new Promise((resolve, reject) => {
-    const headers: Record<string, string> = { ...(options.headers ?? {}) };
-    if (
-      options.body !== undefined &&
-      !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')
-    ) {
-      headers['Content-Length'] = String(
-        Buffer.byteLength(options.body, 'utf8'),
-      );
-    }
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port: options.port,
-        method: options.method,
-        path: options.path,
-        headers,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () => {
-          clearTimeout(timer);
-          const body = Buffer.concat(chunks).toString('utf8');
-          resolve({
-            status: res.statusCode ?? 0,
-            body,
-            json<T = unknown>(): T {
-              return JSON.parse(body) as T;
-            },
-          });
-        });
-      },
-    );
-    const timer = setTimeout(() => {
-      req.destroy(
-        new Error(
-          `HTTP request timed out after 20s: ${options.method} ${options.path}`,
-        ),
-      );
-    }, 20_000);
-    req.on('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    if (options.body !== undefined) {
-      req.write(options.body);
-    }
-    req.end();
-  });
-}
-
-function authHeaders(token: string, port: number): Record<string, string> {
-  return {
-    Host: `127.0.0.1:${port}`,
-    Origin: `http://127.0.0.1:${port}`,
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-  };
-}
-
-interface Deferred<T = void> {
-  readonly promise: Promise<T>;
-  resolve(value: T | PromiseLike<T>): void;
-  readonly settled: () => boolean;
-}
-
-function createDeferred<T = void>(): Deferred<T> {
-  let done = false;
-  let resolveFn!: (value: T | PromiseLike<T>) => void;
-  const promise = new Promise<T>((resolve) => {
-    resolveFn = (v) => {
-      if (done) return;
-      done = true;
-      resolve(v);
-    };
-  });
-  return { promise, resolve: resolveFn, settled: () => done };
-}
-
-async function withTimeout<T>(
-  promise: Promise<T>,
-  description: string,
-  timeoutMs = 20_000,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () =>
-            reject(
-              new Error(
-                `Timed out after ${timeoutMs}ms waiting for: ${description}`,
-              ),
-            ),
-          timeoutMs,
-        );
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-async function waitUntil(
-  predicate: () => boolean | Promise<boolean>,
-  description: string,
-  timeoutMs = 20_000,
-  intervalMs = 40,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${description}`);
-}
+const VERIFY_HTTP_DEFAULTS = {
+  timeoutMs: 20_000,
+} as const;
 
 interface SseCollector<T> {
   readonly events: T[];
@@ -720,6 +598,7 @@ export async function runW2QueueVerification(): Promise<void> {
       try {
         // Authorize workspace folder & register attachment handle.
         const grantRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/folders/grants',
@@ -737,6 +616,7 @@ export async function runW2QueueVerification(): Promise<void> {
         );
 
         const regAttRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/attachments/register',
@@ -799,6 +679,7 @@ export async function runW2QueueVerification(): Promise<void> {
         // Start Bunny T1 AND MiniApp T1 concurrently.
         const [bSend, mSend] = await Promise.all([
           rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/messages',
@@ -812,6 +693,7 @@ export async function runW2QueueVerification(): Promise<void> {
             }),
           }),
           rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/miniapp%3Aalpha-queue/messages',
@@ -834,6 +716,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // Plain send while busy MUST return 409 without mutating messages.
         const busySend = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -851,6 +734,7 @@ export async function runW2QueueVerification(): Promise<void> {
         // Enqueue Q1 (with attachment + folder), Q2, Q3 on Bunny and MINI-Q1 on MiniApp.
         const enqQ1 = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/messages',
@@ -869,6 +753,7 @@ export async function runW2QueueVerification(): Promise<void> {
         // Replay same requestId is idempotent and returns exact same native queue itemId.
         const enqQ1Replay = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/messages',
@@ -887,6 +772,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         const enqQ2 = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/messages',
@@ -902,6 +788,7 @@ export async function runW2QueueVerification(): Promise<void> {
         ).json<SendConversationResult>();
         const enqQ3 = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/messages',
@@ -917,6 +804,7 @@ export async function runW2QueueVerification(): Promise<void> {
         ).json<SendConversationResult>();
         const enqMini1 = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/miniapp%3Aalpha-queue/messages',
@@ -949,6 +837,7 @@ export async function runW2QueueVerification(): Promise<void> {
         // Verify GET /queue returns clean public metadata (ZERO raw host path leak!) & isolation.
         const bQueue = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'GET',
             path: '/v1/conversations/bunny/queue',
@@ -968,6 +857,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         const mQueue = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'GET',
             path: '/v1/conversations/miniapp%3Aalpha-queue/queue',
@@ -981,6 +871,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // Revision conflict (409) and stale reorder membership (409).
         const stalePatch = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'PATCH',
           path: `/v1/conversations/bunny/queue/${encodeURIComponent(enqQ2.message.id)}`,
@@ -993,6 +884,7 @@ export async function runW2QueueVerification(): Promise<void> {
         assert.equal(stalePatch.status, 409);
 
         const badReorder = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'PUT',
           path: '/v1/conversations/bunny/queue/order',
@@ -1006,6 +898,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // Edit Q2 -> Reorder [Q2, Q1, Q3] -> Delete Q3 directly against native SQLite queue!
         const patchRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'PATCH',
           path: `/v1/conversations/bunny/queue/${encodeURIComponent(enqQ2.message.id)}`,
@@ -1024,6 +917,7 @@ export async function runW2QueueVerification(): Promise<void> {
         assert.equal(afterPatch.messages[1]?.text, 'G1-BUNNY-Q2-EDITED');
 
         const reorderRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'PUT',
           path: '/v1/conversations/bunny/queue/order',
@@ -1045,6 +939,7 @@ export async function runW2QueueVerification(): Promise<void> {
         );
 
         const deleteRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'DELETE',
           path: `/v1/conversations/bunny/queue/${encodeURIComponent(enqQ3.message.id)}`,
@@ -1152,6 +1047,7 @@ export async function runW2QueueVerification(): Promise<void> {
         // Verify both queues settled to empty via `session.queue.updated` + SSE.
         const finalBunnyQueue = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'GET',
             path: '/v1/conversations/bunny/queue',
@@ -1238,6 +1134,7 @@ export async function runW2QueueVerification(): Promise<void> {
         });
 
         const s1 = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -1298,6 +1195,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         inSteerCall = true;
         const steerRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -1375,6 +1273,7 @@ export async function runW2QueueVerification(): Promise<void> {
           return bunnyOrPlainReply(isBunny, 'G2-OK');
         });
         await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -1394,6 +1293,7 @@ export async function runW2QueueVerification(): Promise<void> {
           return { turnId: 'turn_prior_receipt', mode: 'duplicate' };
         };
         const dupRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -1589,6 +1489,7 @@ export async function runW2QueueVerification(): Promise<void> {
         try {
           // 1. Start Bunny Turn 1 and hold it open.
           const startT1 = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/messages',
@@ -1626,6 +1527,7 @@ export async function runW2QueueVerification(): Promise<void> {
           // 3. Enqueue user message Q1 into native queue AND finish the background worker WHILE Turn 1 is still active
           // so BOTH `QueueDispatcher` (Q1) and `report.service.ts` (`<task-report>`) wake on Turn 1's finish!
           const q1Res = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/messages',
@@ -1656,6 +1558,7 @@ export async function runW2QueueVerification(): Promise<void> {
           );
           const qBeforeRelease = (
             await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: server.port,
               method: 'GET',
               path: '/v1/conversations/bunny/queue',
@@ -1687,6 +1590,7 @@ export async function runW2QueueVerification(): Promise<void> {
             async () => {
               const snap = (
                 await rawHttpRequest({
+                  ...VERIFY_HTTP_DEFAULTS,
                   port: server.port,
                   method: 'GET',
                   path: '/v1/snapshot',
@@ -1699,6 +1603,7 @@ export async function runW2QueueVerification(): Promise<void> {
             10_000,
           );
           const busyDuringReport = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/messages',
@@ -1718,6 +1623,7 @@ export async function runW2QueueVerification(): Promise<void> {
           );
 
           const q2DuringReport = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/messages',
@@ -1829,6 +1735,7 @@ export async function runW2QueueVerification(): Promise<void> {
             async () => {
               const snap = (
                 await rawHttpRequest({
+                  ...VERIFY_HTTP_DEFAULTS,
                   port: server.port,
                   method: 'GET',
                   path: '/v1/snapshot',
@@ -1852,6 +1759,7 @@ export async function runW2QueueVerification(): Promise<void> {
           );
 
           const q3DuringIdleWake = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/messages',
@@ -1937,6 +1845,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // Grant revokable folder
         const grantRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/folders/grants',
@@ -1983,6 +1892,7 @@ export async function runW2QueueVerification(): Promise<void> {
         });
 
         await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -1999,6 +1909,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // Enqueue 1 item referencing `f-revokable` and 1 clean item without folders.
         const revEnq = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -2016,6 +1927,7 @@ export async function runW2QueueVerification(): Promise<void> {
         assert.equal(revEnq.status, 200);
 
         const cleanEnq = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -2036,6 +1948,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // Revoke `f-revokable` BEFORE Turn 1 ends!
         const revokeRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'PUT',
           path: '/v1/settings',
@@ -2050,6 +1963,7 @@ export async function runW2QueueVerification(): Promise<void> {
         // Verify queue now contains ONLY the clean item (revoked item immediately cancelled in native SQLite!).
         const qAfterRevoke = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'GET',
             path: '/v1/conversations/bunny/queue',
@@ -2064,6 +1978,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // Attempt to PATCH clean item to attach the now-revoked folder -> MUST reject with 403!
         const unauthorizedPatch = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'PATCH',
           path: `/v1/conversations/bunny/queue/${encodeURIComponent(cleanItemId)}`,
@@ -2138,6 +2053,7 @@ export async function runW2QueueVerification(): Promise<void> {
         // Switch security mode to 'default' and create an explicit `ask` rule for `bash`
         // so the MiniApp bash tool call deterministically triggers a real `permission.ask` card!
         const setModeRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'PUT',
           path: '/v1/cli/security/permission-mode',
@@ -2151,6 +2067,7 @@ export async function runW2QueueVerification(): Promise<void> {
         );
         const rules0 = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'GET',
             path: '/v1/cli/security/rules',
@@ -2158,6 +2075,7 @@ export async function runW2QueueVerification(): Promise<void> {
           })
         ).json<{ revision: string }>();
         const addAskRule = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/cli/security/rules/change',
@@ -2175,6 +2093,7 @@ export async function runW2QueueVerification(): Promise<void> {
         );
 
         const permSend = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Aperm-app/messages',
@@ -2217,6 +2136,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // Enqueue Q_AFTER_APPROVAL while waiting on approval!
         const qDuringPerm = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Aperm-app/messages',
@@ -2240,6 +2160,7 @@ export async function runW2QueueVerification(): Promise<void> {
         );
         const permQueueBeforeReply = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'GET',
             path: '/v1/conversations/miniapp%3Aperm-app/queue',
@@ -2250,6 +2171,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // Deny the destructive probe command cleanly so Turn 1 settles -> queued item MUST auto-drain!
         const replyPerm = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: `/v1/permissions/${encodeURIComponent(permCard.id)}`,
@@ -2359,6 +2281,7 @@ export async function runW2QueueVerification(): Promise<void> {
           // GET /queue must expose ONLY the 2 `source: 'api'` items (hiding `bg-sys-item-1`).
           const visibleQ = (
             await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: server.port,
               method: 'GET',
               path: '/v1/conversations/bunny/queue',
@@ -2373,6 +2296,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
           // Reorder [api-item-2, api-item-1] -> upstream order must preserve `bg-sys-item-1` in slot 1!
           const reorderWithSys = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'PUT',
             path: '/v1/conversations/bunny/queue/order',
@@ -2391,6 +2315,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
           // Direct DELETE on non-api item must fail with 404!
           const delSys = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'DELETE',
             path: '/v1/conversations/bunny/queue/bg-sys-item-1',
@@ -2409,6 +2334,7 @@ export async function runW2QueueVerification(): Promise<void> {
           // Turn-over Bunny -> MUST delete ONLY `api-item-2` and `api-item-1`, NEVER `bg-sys-item-1`!
           const prep = (
             await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: server.port,
               method: 'POST',
               path: '/v1/conversations/bunny/turn-over/prepare',
@@ -2417,6 +2343,7 @@ export async function runW2QueueVerification(): Promise<void> {
           ).json<TurnOverConfirmation>();
           const turned = (
             await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: server.port,
               method: 'POST',
               path: '/v1/conversations/bunny/turn-over',
@@ -2520,6 +2447,7 @@ export async function runW2QueueVerification(): Promise<void> {
         });
 
         const sendStop = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server1.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -2537,6 +2465,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         const enqSurvive = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server1.port,
             method: 'POST',
             path: '/v1/conversations/bunny/messages',
@@ -2555,6 +2484,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // Stop current turn -> queued item MUST NOT auto-run and MUST stay preserved!
         const stopRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server1.port,
           method: 'POST',
           path: '/v1/conversations/bunny/stop',
@@ -2572,6 +2502,7 @@ export async function runW2QueueVerification(): Promise<void> {
         );
         const queueBeforeRestart = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server1.port,
             method: 'GET',
             path: '/v1/conversations/bunny/queue',
@@ -2669,6 +2600,7 @@ export async function runW2QueueVerification(): Promise<void> {
         // 1. Paused queued item survived restart in SQLite with clean public metadata!
         const queueAfterRestart = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server2.port,
             method: 'GET',
             path: '/v1/conversations/bunny/queue',
@@ -2690,6 +2622,7 @@ export async function runW2QueueVerification(): Promise<void> {
           'Unchanged paused non-empty queue must preserve revision across restart (Margo P2 #18)',
         );
         const editWithPreRestartRev = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server2.port,
           method: 'PATCH',
           path: `/v1/conversations/bunny/queue/${encodeURIComponent(savedQueuedId)}`,
@@ -2748,6 +2681,7 @@ export async function runW2QueueVerification(): Promise<void> {
         // 4. Sending a new immediate message while paused/pending succeeds via pausedQueueAction:'keep'
         //    AND automatically resumes draining `G5-SURVIVE-RESTART-ITEM`!
         const keepRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server2.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -2867,6 +2801,7 @@ export async function runW2QueueVerification(): Promise<void> {
         // P1-3: Same requestId across Bunny and MiniApp concurrently must create distinct inFlightOpIds!
         const [bRes, mRes] = await Promise.all([
           rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/messages',
@@ -2880,6 +2815,7 @@ export async function runW2QueueVerification(): Promise<void> {
             }),
           }),
           rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/miniapp%3Ag6-iso/messages',
@@ -2930,6 +2866,7 @@ export async function runW2QueueVerification(): Promise<void> {
         }) as typeof host.cliService.steer;
         try {
           const steer4xx = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/messages',
@@ -3008,6 +2945,7 @@ export async function runW2QueueVerification(): Promise<void> {
         try {
           const read1 = (
             await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: server.port,
               method: 'GET',
               path: '/v1/conversations/bunny/queue',
@@ -3017,6 +2955,7 @@ export async function runW2QueueVerification(): Promise<void> {
           await new Promise((r) => setTimeout(r, 25));
           const read2 = (
             await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: server.port,
               method: 'GET',
               path: '/v1/conversations/bunny/queue',
@@ -3033,6 +2972,7 @@ export async function runW2QueueVerification(): Promise<void> {
             read1.messages[0]?.enqueuedAt,
           );
           const patchNoTs = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'PATCH',
             path: '/v1/conversations/bunny/queue/g6-no-ts-item',
@@ -3078,6 +3018,7 @@ export async function runW2QueueVerification(): Promise<void> {
         try {
           const prepFlip = (
             await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: server.port,
               method: 'POST',
               path: '/v1/conversations/bunny/turn-over/prepare',
@@ -3085,6 +3026,7 @@ export async function runW2QueueVerification(): Promise<void> {
             })
           ).json<TurnOverConfirmation>();
           const flipPromise = rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/turn-over',
@@ -3147,6 +3089,7 @@ export async function runW2QueueVerification(): Promise<void> {
         }) as typeof host.cliService.enqueueMessage;
         try {
           const enqReqPromise = rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/messages',
@@ -3174,6 +3117,7 @@ export async function runW2QueueVerification(): Promise<void> {
             },
           });
           const stopPromise = rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/stop',
@@ -3230,6 +3174,7 @@ export async function runW2QueueVerification(): Promise<void> {
           );
         });
         const holdForPauseRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -3245,6 +3190,7 @@ export async function runW2QueueVerification(): Promise<void> {
         assert.equal(holdForPauseRes.status, 200);
         await withTimeout(pauseHoldStarted.promise, 'G6 P0 hold turn to start');
         const enqRollbackA = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -3259,6 +3205,7 @@ export async function runW2QueueVerification(): Promise<void> {
         });
         assert.equal(enqRollbackA.status, 200);
         const enqRollbackB = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -3273,6 +3220,7 @@ export async function runW2QueueVerification(): Promise<void> {
         });
         assert.equal(enqRollbackB.status, 200);
         const stopToPauseRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/stop',
@@ -3309,6 +3257,7 @@ export async function runW2QueueVerification(): Promise<void> {
         try {
           const prepFailFlip = (
             await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: server.port,
               method: 'POST',
               path: '/v1/conversations/bunny/turn-over/prepare',
@@ -3316,6 +3265,7 @@ export async function runW2QueueVerification(): Promise<void> {
             })
           ).json<TurnOverConfirmation>();
           const failFlipRes = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'POST',
             path: '/v1/conversations/bunny/turn-over',
@@ -3345,6 +3295,7 @@ export async function runW2QueueVerification(): Promise<void> {
         }
         const qAfterPartialFail = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'GET',
             path: '/v1/conversations/bunny/queue',
@@ -3407,6 +3358,7 @@ export async function runW2QueueVerification(): Promise<void> {
         try {
           const prepUnattr = (
             await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: server.port,
               method: 'POST',
               path: '/v1/conversations/bunny/turn-over/prepare',
@@ -3415,6 +3367,7 @@ export async function runW2QueueVerification(): Promise<void> {
           ).json<TurnOverConfirmation>();
           const failUnattr = (
             await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: server.port,
               method: 'POST',
               path: '/v1/conversations/bunny/turn-over',
@@ -3433,6 +3386,7 @@ export async function runW2QueueVerification(): Promise<void> {
         }
         const qAfterUnattrRollback = (
           await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'GET',
             path: '/v1/conversations/bunny/queue',
@@ -3457,6 +3411,7 @@ export async function runW2QueueVerification(): Promise<void> {
         let cleanQ = qAfterUnattrRollback;
         for (const m of cleanQ.messages) {
           const delRes = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: server.port,
             method: 'DELETE',
             path: `/v1/conversations/bunny/queue/${encodeURIComponent(m.id)}`,
@@ -3488,6 +3443,7 @@ export async function runW2QueueVerification(): Promise<void> {
           );
         });
         const abortFailSend = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -3974,6 +3930,7 @@ export async function runW2QueueVerification(): Promise<void> {
             .mainSessionId;
 
           const gRes = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: s1.port,
             method: 'POST',
             path: '/v1/folders/grants',
@@ -3986,6 +3943,7 @@ export async function runW2QueueVerification(): Promise<void> {
           });
           assert.equal(gRes.status, 200);
           const aRes = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: s1.port,
             method: 'POST',
             path: '/v1/attachments/register',
@@ -4013,6 +3971,7 @@ export async function runW2QueueVerification(): Promise<void> {
           // Hold a MiniApp turn on `miniapp:g6b-paused`, enqueue items, and stop to pause its SQLite queue
           // independently of Bunny's direct-send mid-turn close check below!
           const holdRes = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: s1.port,
             method: 'POST',
             path: '/v1/conversations/miniapp%3Ag6b-paused/messages',
@@ -4040,6 +3999,7 @@ export async function runW2QueueVerification(): Promise<void> {
           // Enqueue item to test P2 #14 crash-between-updateQueueItem-and-setItemMeta
           const enqEdit = (
             await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: s1.port,
               method: 'POST',
               path: '/v1/conversations/miniapp%3Ag6b-paused/messages',
@@ -4072,6 +4032,7 @@ export async function runW2QueueVerification(): Promise<void> {
           }) as typeof host1.cliService.enqueueMessage;
           try {
             const raceRes = await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: s1.port,
               method: 'POST',
               path: '/v1/conversations/miniapp%3Ag6b-paused/messages',
@@ -4095,6 +4056,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
           // Stop MiniApp turn to durably pause its SQLite queue, then enqueue item under current folderB grant.
           const stop1 = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: s1.port,
             method: 'POST',
             path: '/v1/conversations/miniapp%3Ag6b-paused/stop',
@@ -4106,6 +4068,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
           const enqA2 = (
             await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: s1.port,
               method: 'POST',
               path: '/v1/conversations/miniapp%3Ag6b-paused/messages',
@@ -4146,6 +4109,7 @@ export async function runW2QueueVerification(): Promise<void> {
             return bunnyOrPlainReply(isBunny, 'G6B-OK');
           });
           const directRes = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: s1.port,
             method: 'POST',
             path: '/v1/conversations/bunny/messages',
@@ -4353,6 +4317,7 @@ export async function runW2QueueVerification(): Promise<void> {
           // 3. P1 #4 + P2 #14: Queue recovered folder/attachment metadata for A AND reconciled edited text for editItem!
           const q2 = (
             await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: s2.port,
               method: 'GET',
               path: '/v1/conversations/miniapp%3Ag6b-paused/queue',
@@ -4395,6 +4360,7 @@ export async function runW2QueueVerification(): Promise<void> {
           }) as typeof host2.cliService.deleteQueueItem;
           try {
             const failRevoke = await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: s2.port,
               method: 'PUT',
               path: '/v1/settings',
@@ -4411,6 +4377,7 @@ export async function runW2QueueVerification(): Promise<void> {
             );
             // While cancellation is unresolved, immediate direct send MUST NOT resume the paused queue!
             const blockedResume = await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: s2.port,
               method: 'POST',
               path: '/v1/conversations/miniapp%3Ag6b-paused/messages',
@@ -4434,6 +4401,7 @@ export async function runW2QueueVerification(): Promise<void> {
           // Now upstream recovered -> next `GET /queue` refresh MUST automatically retry and cancel item A!
           const qAfterRetry = (
             await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: s2.port,
               method: 'GET',
               path: '/v1/conversations/miniapp%3Ag6b-paused/queue',
@@ -4468,6 +4436,7 @@ export async function runW2QueueVerification(): Promise<void> {
           try {
             const qUnattr = (
               await rawHttpRequest({
+                ...VERIFY_HTTP_DEFAULTS,
                 port: s2.port,
                 method: 'GET',
                 path: '/v1/conversations/miniapp%3Ag6b-paused/queue',
@@ -4475,6 +4444,7 @@ export async function runW2QueueVerification(): Promise<void> {
               })
             ).json<ConversationQueue>();
             const refuseEdit = await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: s2.port,
               method: 'PATCH',
               path: '/v1/conversations/miniapp%3Ag6b-paused/queue/g6b-unattributed-att-item',
@@ -4503,6 +4473,7 @@ export async function runW2QueueVerification(): Promise<void> {
           const g6bFolder2Dir = path.join(runRoot, 'g6b-folder-2');
           mkdirSync(g6bFolder2Dir, { recursive: true });
           const grantF2Res = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: s2.port,
             method: 'POST',
             path: '/v1/folders/grants',
@@ -4515,6 +4486,7 @@ export async function runW2QueueVerification(): Promise<void> {
           });
           assert.equal(grantF2Res.status, 200);
           const enqF2Res = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: s2.port,
             method: 'POST',
             path: '/v1/conversations/miniapp%3Ag6b-paused/messages',
@@ -4583,6 +4555,7 @@ export async function runW2QueueVerification(): Promise<void> {
           );
           // Now revoke `f-g6b-2` AND refresh queue -> MUST recover folder metadata from retained op & cancel item!
           const revokeF2 = await rawHttpRequest({
+            ...VERIFY_HTTP_DEFAULTS,
             port: s2.port,
             method: 'PUT',
             path: '/v1/settings',
@@ -4595,6 +4568,7 @@ export async function runW2QueueVerification(): Promise<void> {
           assert.equal(revokeF2.status, 200);
           const qAfterF2Recover = (
             await rawHttpRequest({
+              ...VERIFY_HTTP_DEFAULTS,
               port: s2.port,
               method: 'GET',
               path: '/v1/conversations/miniapp%3Ag6b-paused/queue',
@@ -4732,6 +4706,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // 3. Prior terminal `stopped` status MUST be preserved across silent/error wake & untracked finish.
         const stopRes = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: s1.port,
           method: 'POST',
           path: '/v1/conversations/bunny/stop',
@@ -4837,6 +4812,7 @@ export async function runW2QueueVerification(): Promise<void> {
           'waiting',
         );
         const stopWithPendingCard = await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: s1.port,
           method: 'POST',
           path: '/v1/conversations/bunny/stop',

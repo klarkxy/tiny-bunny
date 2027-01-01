@@ -32,6 +32,7 @@ import {
   type TinyBunnyRuntimeHost,
 } from './runtime-host.js';
 import { isLoopbackUrl, validateProviderBaseUrl } from './server/validation.js';
+import { formatError } from './verify-shared/primitives.js';
 
 export interface M2VerifyCheckResult {
   readonly id: string;
@@ -664,10 +665,6 @@ async function executeBunnyAssignmentCreate(input: {
   }
 
   return { sessionId: extractAssignmentSessionId(raw), raw };
-}
-
-function formatError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 /**

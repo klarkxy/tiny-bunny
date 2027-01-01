@@ -8,7 +8,6 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import http from 'node:http';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { CoreCliGoalState } from '@tiny-bunny/core-contract';
@@ -28,120 +27,23 @@ import type {
   CliUsageSummary,
   SendConversationResult,
 } from '@tiny-bunny/shared-contract';
-import {
-  assertSafeIsolatedDataDir,
-  resolveIsolatedDataDir,
-} from './data-dir.js';
 import { startCoreServer } from './server/http-server.js';
+import {
+  authHeaders,
+  parseVerifyArgs,
+  rawHttpRequest,
+  resolveVerifyWorkspace,
+} from './verify-shared/primitives.js';
 
-interface RawHttpResponse {
-  readonly status: number;
-  readonly headers: http.IncomingHttpHeaders;
-  readonly body: string;
-  json<T>(): T;
-}
+const VERIFY_HTTP_DEFAULTS = {
+  defaultHostHeader: true,
+  defaultBodyContentType: 'application/json',
+} as const;
 
-function rawHttpRequest(options: {
-  readonly port: number;
-  readonly method: string;
-  readonly path: string;
-  readonly headers?: Record<string, string>;
-  readonly body?: string;
-}): Promise<RawHttpResponse> {
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        host: '127.0.0.1',
-        port: options.port,
-        method: options.method,
-        path: options.path,
-        headers: {
-          Host: `127.0.0.1:${options.port}`,
-          ...(options.body !== undefined
-            ? {
-                'Content-Type': 'application/json',
-                'Content-Length': String(
-                  Buffer.byteLength(options.body, 'utf8'),
-                ),
-              }
-            : {}),
-          ...options.headers,
-        },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () => {
-          const body = Buffer.concat(chunks).toString('utf8');
-          resolve({
-            status: res.statusCode ?? 0,
-            headers: res.headers,
-            body,
-            json<T>() {
-              return JSON.parse(body) as T;
-            },
-          });
-        });
-      },
-    );
-    req.on('error', reject);
-    if (options.body !== undefined) {
-      req.write(options.body);
-    }
-    req.end();
-  });
-}
-
-function authHeaders(token: string, port: number): Record<string, string> {
-  return {
-    Authorization: `Bearer ${token}`,
-    Origin: `http://127.0.0.1:${port}`,
-  };
-}
-
-function parseVerifyArgs(argv: readonly string[]): {
-  readonly dataDir?: string;
-  readonly keepDataDir: boolean;
-} {
-  let dataDir: string | undefined;
-  let keepDataDir = false;
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--data-dir') {
-      dataDir = argv[++i];
-    } else if (arg?.startsWith('--data-dir=')) {
-      dataDir = arg.slice('--data-dir='.length);
-    } else if (arg === '--keep-data-dir') {
-      keepDataDir = true;
-    }
-  }
-  return { dataDir, keepDataDir };
-}
-
-/**
- * Resolves a 100% exclusive per-run workspace under a safe parent directory:
- * - Treats externally supplied `--data-dir`, `TINY_BUNNY_DATA_DIR`, or `MINIMAX_DATA_DIR` strictly
- *   as a parent directory and creates a unique `p1-chat-run-*` child via `mkdtempSync`.
- * - Never writes into, overwrites, or deletes pre-existing files in the caller's external directory.
- */
-function resolveVerifyWorkspace(options: {
-  readonly explicitDir?: string;
-  readonly env?: NodeJS.ProcessEnv;
-}): { readonly parentDir: string; readonly runRoot: string } {
-  const env = options.env ?? process.env;
-  const externalDir =
-    options.explicitDir?.trim() ||
-    env.TINY_BUNNY_DATA_DIR?.trim() ||
-    env.MINIMAX_DATA_DIR?.trim();
-  const parentDir = externalDir
-    ? assertSafeIsolatedDataDir(externalDir)
-    : path.dirname(resolveIsolatedDataDir(undefined, 'p1-chat-base'));
-  mkdirSync(parentDir, { recursive: true });
-  const runRoot = assertSafeIsolatedDataDir(
-    mkdtempSync(path.join(parentDir, 'p1-chat-run-')),
-  );
-  return { parentDir, runRoot };
-}
+const VERIFY_AUTH_OPTIONS = {
+  includeHost: false,
+  includeContentType: false,
+} as const;
 
 export async function runP1ChatVerify(
   cliOptions: {
@@ -150,6 +52,7 @@ export async function runP1ChatVerify(
   } = {},
 ): Promise<void> {
   const { runRoot } = resolveVerifyWorkspace({
+    prefix: 'p1-chat',
     explicitDir: cliOptions.dataDir,
   });
 
@@ -170,6 +73,7 @@ export async function runP1ChatVerify(
     const sentinelFile = path.join(simExternalParent, 'notes.txt');
     writeFileSync(sentinelFile, 'pre-existing-chat-notes-intact\n', 'utf8');
     const probeWorkspace = resolveVerifyWorkspace({
+      prefix: 'p1-chat',
       env: { MINIMAX_DATA_DIR: simExternalParent },
     });
     assert.notEqual(
@@ -269,10 +173,15 @@ export async function runP1ChatVerify(
 
     // 1. Typed Plan & Review send + Plan state
     const badBothRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/chat/conversations/bunny/send',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         requestId: 'req-p1c-bad-both',
         text: 'both',
@@ -289,10 +198,15 @@ export async function runP1ChatVerify(
     );
 
     const planEntryRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/chat/conversations/bunny/send',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         requestId: 'req-p1c-plan-entry',
         text: 'Plan the migration carefully',
@@ -311,20 +225,30 @@ export async function runP1ChatVerify(
 
     const planStateAfterEntry = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/chat/conversations/bunny/plan',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliPlanState>();
     assert.equal(typeof planStateAfterEntry.available, 'boolean');
     assert.equal(planStateAfterEntry.active, true);
 
     const planExitRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/chat/conversations/bunny/send',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         requestId: 'req-p1c-plan-exit',
         text: 'Exit plan mode',
@@ -338,10 +262,15 @@ export async function runP1ChatVerify(
     assert.equal(sentPayloads.at(-1)?.clientIntent, 'plan-exit');
 
     const reviewSendRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/chat/conversations/bunny/send',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         requestId: 'req-p1c-review',
         text: 'Check edge cases',
@@ -363,20 +292,30 @@ export async function runP1ChatVerify(
     // 2. Goal lifecycle: create, get, pause, budget clear, resume, wrong goalId 404, delete
     const goalState0 = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/chat/conversations/bunny/goal',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CoreCliGoalState>();
     assert.equal(typeof goalState0.enabled, 'boolean');
 
     if (goalState0.enabled) {
       const createdGoalRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/chat/conversations/bunny/goal',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           objective: 'Ship P1-C cleanly',
           tokenBudget: 50_000,
@@ -389,10 +328,15 @@ export async function runP1ChatVerify(
       assert.equal(goal.state, 'active');
 
       const pausedGoalRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'PATCH',
         path: `/v1/cli/chat/conversations/bunny/goal/${encodeURIComponent(goal.id)}`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ state: 'paused', tokenBudget: null }),
       });
       assert.equal(pausedGoalRes.status, 200);
@@ -405,10 +349,15 @@ export async function runP1ChatVerify(
       );
 
       const resumedGoalRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'PATCH',
         path: `/v1/cli/chat/conversations/bunny/goal/${encodeURIComponent(goal.id)}`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           state: 'active',
           objective: 'Ship P1-C with zero defects',
@@ -418,27 +367,42 @@ export async function runP1ChatVerify(
       assert.equal(resumedGoalRes.json<CliGoal>().state, 'active');
 
       const wrongGoalIdRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'DELETE',
         path: '/v1/cli/chat/conversations/bunny/goal/nonexistent-goal-id',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       });
       assert.equal(wrongGoalIdRes.status, 404);
 
       const deleteGoalRes = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'DELETE',
         path: `/v1/cli/chat/conversations/bunny/goal/${encodeURIComponent(goal.id)}`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       });
       assert.equal(deleteGoalRes.status, 204);
 
       const goalAfterDelete = (
         await rawHttpRequest({
+          ...VERIFY_HTTP_DEFAULTS,
           port: server1.port,
           method: 'GET',
           path: '/v1/cli/chat/conversations/bunny/goal',
-          headers: authHeaders(server1.ownerToken, server1.port),
+          headers: authHeaders(
+            server1.ownerToken,
+            server1.port,
+            VERIFY_AUTH_OPTIONS,
+          ),
         })
       ).json<CoreCliGoalState>();
       assert.equal(goalAfterDelete.goal, undefined);
@@ -479,10 +443,15 @@ export async function runP1ChatVerify(
     })) as typeof liveHost.cliService.getSessionUsageSummary;
 
     const unpricedUsageRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/chat/conversations/bunny/usage',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(unpricedUsageRes.status, 200);
     const unpricedUsage = unpricedUsageRes.json<CliUsageSummary>();
@@ -518,10 +487,15 @@ export async function runP1ChatVerify(
 
     const pricedUsage = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/chat/conversations/bunny/usage',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliUsageSummary>();
     assert.equal(pricedUsage.totals.costUsd, 0.042);
@@ -546,10 +520,15 @@ export async function runP1ChatVerify(
       .mainSessionId;
 
     const listRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/chat/sessions',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(listRes.status, 200);
     assert.ok(
@@ -572,10 +551,15 @@ export async function runP1ChatVerify(
 
     // Direct raw runtime session ID must be rejected with 404
     const rawIdAttemptRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: `/v1/cli/chat/sessions/${encodeURIComponent(rawVisibleId)}/messages`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(
       rawIdAttemptRes.status,
@@ -585,10 +569,15 @@ export async function runP1ChatVerify(
 
     // Rename & archive/unarchive
     const renameRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PATCH',
       path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ title: 'Renamed P1C Session', archived: true }),
     });
     assert.equal(renameRes.status, 200);
@@ -599,20 +588,30 @@ export async function runP1ChatVerify(
     // Archived session excluded by default, included with includeArchived=true
     const listActiveOnly = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/chat/sessions',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliSessionList>();
     assert.ok(!listActiveOnly.sessions.some((s) => s.id === visibleSession.id));
 
     const listWithArchived = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/chat/sessions?includeArchived=true&q=Renamed',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliSessionList>();
     assert.ok(
@@ -620,10 +619,15 @@ export async function runP1ChatVerify(
     );
 
     await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PATCH',
       path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ archived: false }),
     });
 
@@ -747,19 +751,29 @@ export async function runP1ChatVerify(
     // Read messages & tree + fork
     const readMsgs = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/messages`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<ChatMessage[]>();
     assert.equal(readMsgs.length, 3);
 
     const forkRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/fork`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ messageId: 'a-msg-1', isolateWorktree: false }),
     });
     assert.equal(forkRes.status, 200);
@@ -771,10 +785,15 @@ export async function runP1ChatVerify(
     assert.ok(forkedView.id.startsWith('session:'));
 
     const treeRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/tree`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(treeRes.status, 200);
     const tree = treeRes.json<CliSessionTree>();
@@ -786,10 +805,15 @@ export async function runP1ChatVerify(
 
     // Rewind preview with conflict -> sanitize path label & reject apply with `conflict`
     const conflictPreviewRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ messageId: 'u-msg-2', includeFileChanges: true }),
     });
     assert.equal(conflictPreviewRes.status, 200);
@@ -804,10 +828,15 @@ export async function runP1ChatVerify(
 
     const applyConflictRes = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ previewId: conflictPreview.previewId }),
       })
     ).json<CliRewindResult>();
@@ -820,10 +849,15 @@ export async function runP1ChatVerify(
     mockMultiTurnLateConflict = true;
     const multiTurnConflictPreview = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           messageId: 'u-msg-2',
           includeFileChanges: true,
@@ -839,10 +873,15 @@ export async function runP1ChatVerify(
     );
     const applyMultiTurnConflict = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ previewId: multiTurnConflictPreview.previewId }),
       })
     ).json<CliRewindResult>();
@@ -856,10 +895,15 @@ export async function runP1ChatVerify(
     mockConflict = false;
     const equalLenPreview = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           messageId: 'u-msg-2',
           includeFileChanges: true,
@@ -872,10 +916,15 @@ export async function runP1ChatVerify(
     secondUserMsg.msgContent = 'Second questioX';
     const applyEqualLenStale = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ previewId: equalLenPreview.previewId }),
       })
     ).json<CliRewindResult>();
@@ -887,10 +936,15 @@ export async function runP1ChatVerify(
 
     const editContentPreview = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           messageId: 'u-msg-2',
           includeFileChanges: true,
@@ -900,10 +954,15 @@ export async function runP1ChatVerify(
     secondUserMsg.editContent = 'Edited variant';
     const applyEditContentStale = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ previewId: editContentPreview.previewId }),
       })
     ).json<CliRewindResult>();
@@ -916,10 +975,15 @@ export async function runP1ChatVerify(
     // Stale preview rejection when session messages mutate between preview and apply
     const stalePreview = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           messageId: 'u-msg-2',
           includeFileChanges: true,
@@ -934,10 +998,15 @@ export async function runP1ChatVerify(
     });
     const applyStaleRes = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ previewId: stalePreview.previewId }),
       })
     ).json<CliRewindResult>();
@@ -946,10 +1015,15 @@ export async function runP1ChatVerify(
     // Clean preview & apply -> `applied`
     const freshPreview = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           messageId: 'u-msg-2',
           includeFileChanges: true,
@@ -959,10 +1033,15 @@ export async function runP1ChatVerify(
     assert.equal(freshPreview.files[0]?.state, 'ready');
     const applyOkRes = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ previewId: freshPreview.previewId }),
       })
     ).json<CliRewindResult>();
@@ -970,10 +1049,15 @@ export async function runP1ChatVerify(
 
     // Edit user message
     const editRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'PATCH',
       path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/messages/u-msg-1`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ text: 'Edited first question' }),
     });
     assert.equal(editRes.status, 204);
@@ -986,10 +1070,15 @@ export async function runP1ChatVerify(
     const parentMsgCountBefore =
       server1.engine.getSnapshot().state.bunny.messages.length;
     const btwRes1 = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/chat/conversations/bunny/btw',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         requestId: 'btw-req-1',
         text: 'Quick clarification on schema?',
@@ -1006,10 +1095,15 @@ export async function runP1ChatVerify(
 
     // Same requestId + same text -> idempotent return of same ID
     const btwResDup = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/chat/conversations/bunny/btw',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         requestId: 'btw-req-1',
         text: 'Quick clarification on schema?',
@@ -1020,19 +1114,29 @@ export async function runP1ChatVerify(
 
     // Same requestId + different text -> 409 conflict
     const btwResConflict = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/chat/conversations/bunny/btw',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ requestId: 'btw-req-1', text: 'Different text' }),
     });
     assert.equal(btwResConflict.status, 409);
 
     const btwGetRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: `/v1/cli/chat/conversations/bunny/btw/${encodeURIComponent(btw1.id)}`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(btwGetRes.status, 200);
     assert.equal(btwGetRes.json<CliBtwResult>().id, btw1.id);
@@ -1121,10 +1225,15 @@ export async function runP1ChatVerify(
     })) as unknown as typeof liveHost.cliService.listRuntimeSkills;
 
     const cmdsRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/chat/conversations/bunny/commands',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(cmdsRes.status, 200);
     const commands = cmdsRes.json<CliSlashCommand[]>();
@@ -1199,10 +1308,15 @@ export async function runP1ChatVerify(
         `Removed/hidden command /${removedName} must NOT appear in slash catalog`,
       );
       const rejectedResp = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/chat/conversations/bunny/commands/execute',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ commandId: removedName, args: '' }),
       });
       const rejectedExec = rejectedResp.json<CliCommandResult>();
@@ -1232,10 +1346,15 @@ export async function runP1ChatVerify(
     // Real navigation assertions: /usage (/cost), /tasks, /library
     const costExec = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/chat/conversations/bunny/commands/execute',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ commandId: 'cost', args: '' }),
       })
     ).json<CliCommandResult>();
@@ -1243,10 +1362,15 @@ export async function runP1ChatVerify(
 
     const tasksExec = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/chat/conversations/bunny/commands/execute',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ commandId: 'tasks', args: '' }),
       })
     ).json<CliCommandResult>();
@@ -1254,10 +1378,15 @@ export async function runP1ChatVerify(
 
     const libraryExec = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/chat/conversations/bunny/commands/execute',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ commandId: 'library', args: '' }),
       })
     ).json<CliCommandResult>();
@@ -1266,10 +1395,15 @@ export async function runP1ChatVerify(
     // Real action assertions: /plan rejects missing/invalid args, executes on/off via typed clientIntent
     const planEmptyExec = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/chat/conversations/bunny/commands/execute',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ commandId: 'plan', args: '' }),
       })
     ).json<CliCommandResult>();
@@ -1281,10 +1415,15 @@ export async function runP1ChatVerify(
     const sentBeforePlan = sentPayloads.length;
     const planOnExec = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/chat/conversations/bunny/commands/execute',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ commandId: 'plan', args: 'on' }),
       })
     ).json<CliCommandResult>();
@@ -1294,10 +1433,15 @@ export async function runP1ChatVerify(
     // /steer unavailable when idle
     const steerIdleExec = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/chat/conversations/bunny/commands/execute',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ commandId: 'steer', args: 'change direction' }),
       })
     ).json<CliCommandResult>();
@@ -1319,10 +1463,15 @@ export async function runP1ChatVerify(
     }) as unknown as typeof liveHost.cliService.requestCompaction;
     try {
       const compactIdleResp = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/chat/conversations/bunny/commands/execute',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           commandId: 'compact',
           args: 'keep key decisions',
@@ -1382,10 +1531,15 @@ export async function runP1ChatVerify(
     }) as unknown as typeof liveHost.cliService.sendMessage;
 
     const busySendPromise = rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'POST',
       path: '/v1/conversations/bunny/messages',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({
         requestId: 'p1c-busy-turn-1',
         text: 'Hold bunny busy for slash test',
@@ -1396,10 +1550,15 @@ export async function runP1ChatVerify(
     try {
       await busyTurnStartedPromise;
       const busyCmdsResp = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/chat/conversations/bunny/commands',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       });
       assert.equal(busyCmdsResp.status, 200);
       const busyCmds = busyCmdsResp.json<CliSlashCommand[]>();
@@ -1421,10 +1580,15 @@ export async function runP1ChatVerify(
       );
 
       const compactBusyResp = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/chat/conversations/bunny/commands/execute',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ commandId: 'compact', args: '' }),
       });
       assert.deepEqual(compactBusyResp.json<CliCommandResult>(), {
@@ -1433,10 +1597,15 @@ export async function runP1ChatVerify(
       });
 
       const steerEmptyResp = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/chat/conversations/bunny/commands/execute',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ commandId: 'steer', args: '' }),
       });
       assert.deepEqual(steerEmptyResp.json<CliCommandResult>(), {
@@ -1445,10 +1614,15 @@ export async function runP1ChatVerify(
       });
 
       const steerBusyResp = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/chat/conversations/bunny/commands/execute',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ commandId: 'steer', args: 'focus on step 2' }),
       });
       assert.deepEqual(steerBusyResp.json<CliCommandResult>(), {
@@ -1475,10 +1649,15 @@ export async function runP1ChatVerify(
     const sentBeforeSkill = sentPayloads.length;
     const skillExec = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/chat/conversations/bunny/commands/execute',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({
           commandId: 'skill:deploy-preview',
           args: 'staging',
@@ -1506,10 +1685,15 @@ export async function runP1ChatVerify(
       'stop',
     ]) {
       const guardedResp = await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: '/v1/cli/chat/conversations/bunny/commands/execute',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ commandId: guarded, args: '' }),
       });
       const guardedExec = guardedResp.json<CliCommandResult>();
@@ -1522,18 +1706,28 @@ export async function runP1ChatVerify(
 
     // Restricted / detached session guard: unknown session handle returns 404, visible session disables live-only commands
     const unknownSessCmdsRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: '/v1/cli/chat/conversations/session%3A0000000000000000/commands',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(unknownSessCmdsRes.status, 404);
 
     const detachedCmdsRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server1.port,
       method: 'GET',
       path: `/v1/cli/chat/conversations/${encodeURIComponent(visibleSession.id)}/commands`,
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: authHeaders(
+        server1.ownerToken,
+        server1.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
     });
     assert.equal(detachedCmdsRes.status, 200);
     const detachedCmds = detachedCmdsRes.json<CliSlashCommand[]>();
@@ -1554,10 +1748,15 @@ export async function runP1ChatVerify(
     );
     const detachedSkillExec = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'POST',
         path: `/v1/cli/chat/conversations/${encodeURIComponent(visibleSession.id)}/commands/execute`,
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ commandId: 'skill:deploy-preview', args: '' }),
       })
     ).json<CliCommandResult>();
@@ -1578,10 +1777,15 @@ export async function runP1ChatVerify(
     // 7. Feature flags (ptc / promptSuggestion) persistence across Core restart & ~/.minimax zero-touch
     const setPtcRes = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'PUT',
         path: '/v1/cli/chat/flags/ptc',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ enabled: false }),
       })
     ).json<CliChatFlagState>();
@@ -1590,10 +1794,15 @@ export async function runP1ChatVerify(
 
     const setSuggRes = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'PUT',
         path: '/v1/cli/chat/flags/promptSuggestion',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
         body: JSON.stringify({ enabled: true }),
       })
     ).json<CliChatFlagState>();
@@ -1602,10 +1811,15 @@ export async function runP1ChatVerify(
 
     const getSuggRes = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server1.port,
         method: 'GET',
         path: '/v1/cli/chat/flags/promptSuggestion',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: authHeaders(
+          server1.ownerToken,
+          server1.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliChatFlagState>();
     assert.equal(getSuggRes.configured, true);
@@ -1624,10 +1838,15 @@ export async function runP1ChatVerify(
 
     const restartedPtc = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server2.port,
         method: 'GET',
         path: '/v1/cli/chat/flags/ptc',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: authHeaders(
+          server2.ownerToken,
+          server2.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliChatFlagState>();
     assert.equal(
@@ -1644,10 +1863,15 @@ export async function runP1ChatVerify(
 
     const restartedSugg = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server2.port,
         method: 'GET',
         path: '/v1/cli/chat/flags/promptSuggestion',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: authHeaders(
+          server2.ownerToken,
+          server2.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliChatFlagState>();
     assert.equal(
@@ -1717,10 +1941,15 @@ export async function runP1ChatVerify(
       throw new Error('simulated runtime promptSuggestion failure');
     }) as typeof liveHost2.cliService.setPromptSuggestionEnabled;
     const failedSuggRes = await rawHttpRequest({
+      ...VERIFY_HTTP_DEFAULTS,
       port: server2.port,
       method: 'PUT',
       path: '/v1/cli/chat/flags/promptSuggestion',
-      headers: authHeaders(server2.ownerToken, server2.port),
+      headers: authHeaders(
+        server2.ownerToken,
+        server2.port,
+        VERIFY_AUTH_OPTIONS,
+      ),
       body: JSON.stringify({ enabled: false }),
     });
     assert.ok(
@@ -1730,10 +1959,15 @@ export async function runP1ChatVerify(
     liveHost2.cliService.setPromptSuggestionEnabled = origSetSugg2;
     const afterFailedSugg = (
       await rawHttpRequest({
+        ...VERIFY_HTTP_DEFAULTS,
         port: server2.port,
         method: 'GET',
         path: '/v1/cli/chat/flags/promptSuggestion',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: authHeaders(
+          server2.ownerToken,
+          server2.port,
+          VERIFY_AUTH_OPTIONS,
+        ),
       })
     ).json<CliChatFlagState>();
     assert.equal(

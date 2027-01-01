@@ -54,64 +54,11 @@ import {
   TinyBunnyCoreEngine,
 } from './server/index.js';
 import { HttpError } from './server/validation.js';
-
-interface RawHttpResult {
-  readonly status: number;
-  readonly headers: http.IncomingHttpHeaders;
-  readonly body: string;
-  json<T = unknown>(): T;
-}
-
-function rawHttpRequest(options: {
-  readonly port: number;
-  readonly method: string;
-  readonly path: string;
-  readonly headers?: Record<string, string>;
-  readonly body?: string;
-}): Promise<RawHttpResult> {
-  return new Promise((resolve, reject) => {
-    const headers: Record<string, string> = { ...(options.headers ?? {}) };
-    if (
-      options.body !== undefined &&
-      !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')
-    ) {
-      headers['Content-Length'] = String(
-        Buffer.byteLength(options.body, 'utf8'),
-      );
-    }
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port: options.port,
-        method: options.method,
-        path: options.path,
-        headers,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk) =>
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)),
-        );
-        res.on('end', () => {
-          const body = Buffer.concat(chunks).toString('utf8');
-          resolve({
-            status: res.statusCode ?? 0,
-            headers: res.headers,
-            body,
-            json<T = unknown>(): T {
-              return JSON.parse(body) as T;
-            },
-          });
-        });
-      },
-    );
-    req.once('error', reject);
-    if (options.body !== undefined) {
-      req.write(options.body);
-    }
-    req.end();
-  });
-}
+import {
+  authHeaders,
+  parseVerifyArgs,
+  rawHttpRequest,
+} from './verify-shared/primitives.js';
 
 async function confirmConversationTurnOver(options: {
   readonly port: number;
@@ -282,16 +229,11 @@ export async function runM1ServerVerify(
   let server2: Awaited<ReturnType<typeof startCoreServer>> | undefined;
 
   try {
-    const authHeaders = (
+    const serverAuthHeaders = (
       token: string,
       port: number,
       extra: Record<string, string> = {},
-    ) => ({
-      Host: `127.0.0.1:${port}`,
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      ...extra,
-    });
+    ) => authHeaders(token, port, { includeOrigin: false, extra });
 
     // 1. ipc.json atomic write & structure
     verifyAtomicWrite(dataDir);
@@ -328,7 +270,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'GET',
       path: '/v1/snapshot',
-      headers: authHeaders('wrong-token', server1.port),
+      headers: serverAuthHeaders('wrong-token', server1.port),
     });
     assert.equal(badAuth.status, 401);
 
@@ -404,7 +346,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'GET',
       path: '/v1/snapshot',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
     });
     assert.equal(snapRes.status, 200);
     assert.ok(
@@ -423,7 +365,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'PUT',
       path: '/v1/settings',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
         kind: 'preferences',
         preferences: { theme: 'dark', keepInTray: true, telemetry: true },
@@ -435,7 +377,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'PUT',
       path: '/v1/settings',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
         kind: 'preferences',
         preferences: {
@@ -451,7 +393,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'PUT',
       path: '/v1/settings',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({ kind: 'disable-security' }),
     });
     assert.equal(badKind.status, 400);
@@ -460,7 +402,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/folders/grants',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
         folder: { id: 'f1', name: 'Workspace', kind: 'repository' },
         path: dataDir,
@@ -474,7 +416,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/folders/grants',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
         folder: { id: 'f1', name: 'Workspace', kind: 'repository' },
         path: './relative/path',
@@ -487,7 +429,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'PUT',
       path: '/v1/settings',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
         kind: 'preferences',
         preferences: { theme: 'dark', keepInTray: true },
@@ -517,7 +459,7 @@ export async function runM1ServerVerify(
         port: server1.port,
         method: 'PUT',
         path: '/v1/settings',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: serverAuthHeaders(server1.ownerToken, server1.port),
         body: JSON.stringify(legacyPayload),
       });
       assert.equal(
@@ -535,7 +477,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/folders/grants',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
         folder: { id: 'f1', name: 'Workspace', kind: 'repository' },
         path: dataDir,
@@ -563,7 +505,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/miniapps/notes/open',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
     });
     assert.equal(openRes.status, 200);
     const { viewToken } = openRes.json<{ viewToken: string }>();
@@ -573,7 +515,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'GET',
       path: '/v1/snapshot',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
     });
     assert.ok(
       !snapAfterOpen.body.includes(viewToken),
@@ -584,7 +526,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'PUT',
       path: '/v1/miniapps/notes/plugins',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({ pluginIds: ['notes', 'calendar'] }),
     });
     assert.equal(stagePlugins.status, 204);
@@ -594,7 +536,7 @@ export async function runM1ServerVerify(
         port: server1.port,
         method: 'GET',
         path: '/v1/miniapps/notes/detail',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: serverAuthHeaders(server1.ownerToken, server1.port),
       })
     ).json<DetailState>();
     const calBefore = detailBeforeTurnOver.plugins.find(
@@ -611,7 +553,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/conversations/miniapp%3Anotes/messages',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
         requestId: 'm1-notes-send-1',
         deliveryMode: 'send',
@@ -628,7 +570,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/miniapps/notes/turn-over',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({}),
     });
     assert.equal(legacyMiniAppTurnOver.status, 404);
@@ -645,7 +587,7 @@ export async function runM1ServerVerify(
         port: server1.port,
         method: 'GET',
         path: '/v1/miniapps/notes/detail',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: serverAuthHeaders(server1.ownerToken, server1.port),
       })
     ).json<DetailState>();
     const calAfter = detailAfterTurnOver.plugins.find(
@@ -666,7 +608,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/conversations/bunny/messages',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
         requestId: 'm1-bunny-send-1',
         deliveryMode: 'send',
@@ -720,7 +662,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/permissions/perm-1',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({ reply: 'allow-once' }),
     });
     assert.equal(permReply.status, 204);
@@ -728,7 +670,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/permissions/perm-1',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({ reply: 'deny' }),
     });
     assert.equal(permDup.status, 409);
@@ -737,7 +679,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/questions/q-1',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
         answers: [{ questionId: 'aud', kind: 'single', optionId: 'team' }],
       }),
@@ -748,7 +690,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/notices/notice-1/read',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
     });
     assert.equal(noticeRead.status, 204);
 
@@ -757,7 +699,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/turn-over',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
     });
     assert.equal(legacyTurnOverRes.status, 404);
 
@@ -773,7 +715,7 @@ export async function runM1ServerVerify(
         port: server1.port,
         method: 'GET',
         path: '/v1/history/search?q=alphareport',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: serverAuthHeaders(server1.ownerToken, server1.port),
       })
     ).json<HistoryEntry[]>();
     assert.ok(
@@ -786,7 +728,7 @@ export async function runM1ServerVerify(
         port: server1.port,
         method: 'GET',
         path: '/v1/history/search?q=SPRING%20LAUNCH',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: serverAuthHeaders(server1.ownerToken, server1.port),
       })
     ).json<HistoryEntry[]>();
     assert.ok(
@@ -799,7 +741,7 @@ export async function runM1ServerVerify(
         port: server1.port,
         method: 'GET',
         path: '/v1/history/search?q=miniappdraft',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: serverAuthHeaders(server1.ownerToken, server1.port),
       })
     ).json<HistoryEntry[]>();
     assert.ok(
@@ -814,7 +756,7 @@ export async function runM1ServerVerify(
         port: server1.port,
         method: 'GET',
         path: '/v1/history/search?q=',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: serverAuthHeaders(server1.ownerToken, server1.port),
       })
     ).json<HistoryEntry[]>();
     for (const entry of allHistory) {
@@ -847,7 +789,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/conversations/bunny/messages',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
         requestId: 'm1-h5-before-disconnect',
         deliveryMode: 'send',
@@ -883,7 +825,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/conversations/bunny/messages',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
         requestId: 'm1-h5-while-closed',
         deliveryMode: 'send',
@@ -899,7 +841,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/miniapps/notes/stop',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
     });
     assert.equal(stopMiniAppRes.status, 204);
 
@@ -972,7 +914,7 @@ export async function runM1ServerVerify(
       port: server1.port,
       method: 'POST',
       path: '/v1/miniapps/notes/open',
-      headers: authHeaders(server1.ownerToken, server1.port),
+      headers: serverAuthHeaders(server1.ownerToken, server1.port),
     });
     assert.equal(liveReopen.status, 200);
     await sse2.waitFor((evts) =>
@@ -991,7 +933,7 @@ export async function runM1ServerVerify(
         port: server1.port,
         method: 'GET',
         path: '/v1/snapshot',
-        headers: authHeaders(server1.ownerToken, server1.port),
+        headers: serverAuthHeaders(server1.ownerToken, server1.port),
       })
     ).json<CoreSnapshot>();
     const oldToken = server1.ownerToken;
@@ -1018,7 +960,7 @@ export async function runM1ServerVerify(
       port: server2.port,
       method: 'GET',
       path: '/v1/snapshot',
-      headers: authHeaders(oldToken, server2.port),
+      headers: serverAuthHeaders(oldToken, server2.port),
     });
     assert.equal(
       oldTokenRejected.status,
@@ -1031,7 +973,7 @@ export async function runM1ServerVerify(
         port: server2.port,
         method: 'GET',
         path: '/v1/snapshot',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: serverAuthHeaders(server2.ownerToken, server2.port),
       })
     ).json<CoreSnapshot>();
     assert.notEqual(
@@ -1048,7 +990,7 @@ export async function runM1ServerVerify(
       port: server2.port,
       method: 'GET',
       path: `/v1/events?afterCursor=${encodeURIComponent(cursorBeforeRestart)}`,
-      headers: authHeaders(server2.ownerToken, server2.port),
+      headers: serverAuthHeaders(server2.ownerToken, server2.port),
     });
     assert.equal(
       staleCursorAfterRestart.status,
@@ -1069,7 +1011,7 @@ export async function runM1ServerVerify(
         port: server2.port,
         method: 'GET',
         path: '/v1/history/search?q=alphareport',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: serverAuthHeaders(server2.ownerToken, server2.port),
       })
     ).json<HistoryEntry[]>();
     assert.ok(
@@ -1082,7 +1024,7 @@ export async function runM1ServerVerify(
       port: server2.port,
       method: 'POST',
       path: '/v1/stop',
-      headers: authHeaders(server2.ownerToken, server2.port),
+      headers: serverAuthHeaders(server2.ownerToken, server2.port),
     });
     assert.equal(postRestartStop.status, 204);
     const snapPostEvent = (
@@ -1090,7 +1032,7 @@ export async function runM1ServerVerify(
         port: server2.port,
         method: 'GET',
         path: '/v1/snapshot',
-        headers: authHeaders(server2.ownerToken, server2.port),
+        headers: serverAuthHeaders(server2.ownerToken, server2.port),
       })
     ).json<CoreSnapshot>();
     assert.ok(
@@ -1104,7 +1046,7 @@ export async function runM1ServerVerify(
       port: server2.port,
       method: 'POST',
       path: '/v1/shutdown',
-      headers: authHeaders(server2.ownerToken, server2.port),
+      headers: serverAuthHeaders(server2.ownerToken, server2.port),
     });
     assert.equal(shutdownRes.status, 202);
     // Wait briefly for server2 close sequence to finish.
@@ -1132,7 +1074,7 @@ export async function runM1ServerVerify(
         port: raceServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(raceServer.ownerToken, raceServer.port),
+        headers: serverAuthHeaders(raceServer.ownerToken, raceServer.port),
         body: JSON.stringify({
           requestId: 'm1-race-send-1',
           deliveryMode: 'send',
@@ -1151,7 +1093,7 @@ export async function runM1ServerVerify(
           port: raceServer.port,
           method: 'GET',
           path: '/v1/snapshot',
-          headers: authHeaders(raceServer.ownerToken, raceServer.port),
+          headers: serverAuthHeaders(raceServer.ownerToken, raceServer.port),
         })
       ).json<CoreSnapshot>();
       assert.equal(raceSnap.state.bunny.segmentId, 'bunny-seg-2');
@@ -1249,7 +1191,7 @@ export async function runM1ServerVerify(
         port: rtServer.port,
         method: 'POST',
         path: '/v1/permissions/rt-perm-1',
-        headers: authHeaders(rtServer.ownerToken, rtServer.port),
+        headers: serverAuthHeaders(rtServer.ownerToken, rtServer.port),
         body: JSON.stringify({ reply: 'allow-once' }),
       });
       assert.equal(permFail.status, 502);
@@ -1265,7 +1207,7 @@ export async function runM1ServerVerify(
         port: rtServer.port,
         method: 'POST',
         path: '/v1/permissions/rt-perm-1',
-        headers: authHeaders(rtServer.ownerToken, rtServer.port),
+        headers: serverAuthHeaders(rtServer.ownerToken, rtServer.port),
         body: JSON.stringify({ reply: 'allow-once' }),
       });
       assert.equal(permOk.status, 204);
@@ -1282,7 +1224,7 @@ export async function runM1ServerVerify(
         port: rtServer.port,
         method: 'POST',
         path: '/v1/questions/rt-q-1',
-        headers: authHeaders(rtServer.ownerToken, rtServer.port),
+        headers: serverAuthHeaders(rtServer.ownerToken, rtServer.port),
         body: JSON.stringify({
           answers: [{ questionId: 'tone', kind: 'single', optionId: 'brief' }],
         }),
@@ -1299,7 +1241,7 @@ export async function runM1ServerVerify(
         port: rtServer.port,
         method: 'POST',
         path: '/v1/questions/rt-q-1',
-        headers: authHeaders(rtServer.ownerToken, rtServer.port),
+        headers: serverAuthHeaders(rtServer.ownerToken, rtServer.port),
         body: JSON.stringify({
           answers: [{ questionId: 'tone', kind: 'single', optionId: 'brief' }],
         }),
@@ -2348,7 +2290,7 @@ export async function runM1ServerVerify(
         port: winServer.port,
         method: 'GET',
         path: `/v1/events?afterCursor=${encodeURIComponent(initialWinCursor)}`,
-        headers: authHeaders(winServer.ownerToken, winServer.port),
+        headers: serverAuthHeaders(winServer.ownerToken, winServer.port),
       });
       assert.equal(
         evictedRes.status,
@@ -2364,7 +2306,7 @@ export async function runM1ServerVerify(
         port: winServer.port,
         method: 'GET',
         path: `/v1/events?afterCursor=${encodeURIComponent(aheadCursor)}`,
-        headers: authHeaders(winServer.ownerToken, winServer.port),
+        headers: serverAuthHeaders(winServer.ownerToken, winServer.port),
       });
       assert.equal(
         aheadRes.status,
@@ -2377,7 +2319,7 @@ export async function runM1ServerVerify(
         port: winServer.port,
         method: 'POST',
         path: '/v1/folders/grants',
-        headers: authHeaders(winServer.ownerToken, winServer.port),
+        headers: serverAuthHeaders(winServer.ownerToken, winServer.port),
         body: JSON.stringify({
           folder: { id: 'bad-home', name: '.minimax', kind: 'folder' },
           path:
@@ -2423,7 +2365,7 @@ export async function runM1ServerVerify(
         port: wpdServer.port,
         method: 'GET',
         path: '/v1/events?afterCursor=ev-1',
-        headers: authHeaders(wpdServer.ownerToken, wpdServer.port),
+        headers: serverAuthHeaders(wpdServer.ownerToken, wpdServer.port),
       });
       assert.equal(
         legacyCursorRes.status,
@@ -2435,7 +2377,7 @@ export async function runM1ServerVerify(
         port: wpdServer.port,
         method: 'GET',
         path: '/v1/events?afterCursor=ev-staleepoch00-1001',
-        headers: authHeaders(wpdServer.ownerToken, wpdServer.port),
+        headers: serverAuthHeaders(wpdServer.ownerToken, wpdServer.port),
       });
       assert.equal(
         staleEpochRes.status,
@@ -2477,7 +2419,7 @@ export async function runM1ServerVerify(
           port: wpdServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
-          headers: authHeaders(wpdServer.ownerToken, wpdServer.port),
+          headers: serverAuthHeaders(wpdServer.ownerToken, wpdServer.port),
           body: JSON.stringify({
             requestId: 'wpd-ephemeral-delta-req',
             deliveryMode: 'send',
@@ -2668,7 +2610,7 @@ export async function runM1ServerVerify(
           port: byokServer1.port,
           method: 'GET',
           path: '/v1/settings',
-          headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+          headers: serverAuthHeaders(byokServer1.ownerToken, byokServer1.port),
         })
       ).json<Settings>();
       assert.deepEqual(
@@ -2699,7 +2641,7 @@ export async function runM1ServerVerify(
         port: byokServer1.port,
         method: 'GET',
         path: '/v1/settings',
-        headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+        headers: serverAuthHeaders(byokServer1.ownerToken, byokServer1.port),
       });
       assert.equal(envSettingsRes.status, 200);
       assert.ok(
@@ -2724,7 +2666,7 @@ export async function runM1ServerVerify(
         port: byokServer1.port,
         method: 'PUT',
         path: '/v1/settings',
-        headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+        headers: serverAuthHeaders(byokServer1.ownerToken, byokServer1.port),
         body: JSON.stringify({
           kind: 'models',
           roles: {
@@ -2762,7 +2704,7 @@ export async function runM1ServerVerify(
           port: byokServer2.port,
           method: 'GET',
           path: '/v1/settings',
-          headers: authHeaders(byokServer2.ownerToken, byokServer2.port),
+          headers: serverAuthHeaders(byokServer2.ownerToken, byokServer2.port),
         })
       ).json<Settings>();
       assert.equal(
@@ -2907,7 +2849,7 @@ export async function runM1ServerVerify(
         port: p0LiveServer.port,
         method: 'GET',
         path: `/v1/conversations/${encodeURIComponent(alphaBinding.runtimeSessionId)}/queue`,
-        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        headers: serverAuthHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
       });
       assert.equal(
         rejectHiddenRoute.status,
@@ -2921,7 +2863,7 @@ export async function runM1ServerVerify(
         port: p0LiveServer.port,
         method: 'PUT',
         path: '/v1/miniapps/alpha-app/plugins',
-        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        headers: serverAuthHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
         body: JSON.stringify({ pluginIds: ['extra-rollback-mcp'] }),
       });
       assert.equal(stageExtraRes.status, 204);
@@ -2932,7 +2874,10 @@ export async function runM1ServerVerify(
           port: p0LiveServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Aalpha-app/turn-over/prepare',
-          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+          headers: serverAuthHeaders(
+            p0LiveServer.ownerToken,
+            p0LiveServer.port,
+          ),
         })
       ).json<TurnOverConfirmation>();
       const alphaFailTurnOver = (
@@ -2940,7 +2885,10 @@ export async function runM1ServerVerify(
           port: p0LiveServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Aalpha-app/turn-over',
-          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+          headers: serverAuthHeaders(
+            p0LiveServer.ownerToken,
+            p0LiveServer.port,
+          ),
           body: JSON.stringify({
             confirmationId: prepAlphaFail.confirmationId,
           }),
@@ -2971,7 +2919,10 @@ export async function runM1ServerVerify(
           port: p0LiveServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Aalpha-app/turn-over/prepare',
-          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+          headers: serverAuthHeaders(
+            p0LiveServer.ownerToken,
+            p0LiveServer.port,
+          ),
         })
       ).json<TurnOverConfirmation>();
       const alphaTurnOver = (
@@ -2979,7 +2930,10 @@ export async function runM1ServerVerify(
           port: p0LiveServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Aalpha-app/turn-over',
-          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+          headers: serverAuthHeaders(
+            p0LiveServer.ownerToken,
+            p0LiveServer.port,
+          ),
           body: JSON.stringify({ confirmationId: prepAlpha.confirmationId }),
         })
       ).json<TurnOverResult>();
@@ -3031,7 +2985,7 @@ export async function runM1ServerVerify(
         port: p0LiveServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Aconstructor/turn-over/prepare',
-        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        headers: serverAuthHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
       });
       assert.equal(protoRes.status, 400);
 
@@ -3055,7 +3009,7 @@ export async function runM1ServerVerify(
         port: p0LiveServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        headers: serverAuthHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
         body: JSON.stringify({
           requestId: 'req-live-queue-no-model',
           deliveryMode: 'enqueue',
@@ -3074,7 +3028,10 @@ export async function runM1ServerVerify(
           port: p0LiveServer.port,
           method: 'GET',
           path: '/v1/conversations/bunny/queue',
-          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+          headers: serverAuthHeaders(
+            p0LiveServer.ownerToken,
+            p0LiveServer.port,
+          ),
         })
       ).json<ConversationQueue>();
       assert.equal(
@@ -3089,7 +3046,7 @@ export async function runM1ServerVerify(
         port: p0LiveServer.port,
         method: 'POST',
         path: '/v1/cli/account/providers',
-        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        headers: serverAuthHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
         body: JSON.stringify({
           name: 'Roles Override Local Provider',
           protocol: 'openai-completions',
@@ -3113,7 +3070,7 @@ export async function runM1ServerVerify(
         port: p0LiveServer.port,
         method: 'PUT',
         path: '/v1/settings',
-        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        headers: serverAuthHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
         body: JSON.stringify({
           kind: 'models',
           roles: {
@@ -3148,7 +3105,7 @@ export async function runM1ServerVerify(
         port: p0LiveServer.port,
         method: 'PUT',
         path: '/v1/settings',
-        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        headers: serverAuthHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
         body: JSON.stringify({
           kind: 'models',
           roles: {
@@ -3188,7 +3145,7 @@ export async function runM1ServerVerify(
             port: p0LiveRestarted.port,
             method: 'GET',
             path: '/v1/conversations/bunny/queue',
-            headers: authHeaders(
+            headers: serverAuthHeaders(
               p0LiveRestarted.ownerToken,
               p0LiveRestarted.port,
             ),
@@ -3254,7 +3211,7 @@ export async function runM1ServerVerify(
           port: p0AttServer.port,
           method: 'POST',
           path: '/v1/attachments/register',
-          headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+          headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
           body: JSON.stringify({ source: 'picker', paths: [forbiddenPath] }),
         });
         assert.equal(
@@ -3271,7 +3228,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/attachments/register',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({
           source: 'picker',
           paths: [pngPath, mp4Path, txtPath],
@@ -3310,7 +3267,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/attachments/register',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({
           source: 'picker',
           paths: [mkvPath, disguisedPdfPath],
@@ -3332,7 +3289,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/attachments/register',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({ source: 'drop', paths: [p0SubFolder] }),
       });
       assert.equal(dirAsAttRes.status, 400);
@@ -3342,7 +3299,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/attachments/register',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({
           source: 'picker',
           paths: [path.join(p0FixturesDir, 'does-not-exist.png')],
@@ -3355,7 +3312,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({
           requestId: 'req-spoof-att',
           text: 'Check spoof',
@@ -3377,7 +3334,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({
           requestId: 'req-smuggle-path',
           text: 'Check path smuggling',
@@ -3392,7 +3349,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/folders/grants',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({
           folder: { id: 'f-p0', name: 'GrantedWorkspace', kind: 'folder' },
           path: p0SubFolder,
@@ -3406,7 +3363,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({
           requestId: 'req-valid-att-folder',
           text: 'Inspect attached files',
@@ -3441,7 +3398,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'PUT',
         path: '/v1/settings',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({ kind: 'revoke-folder', folderId: 'f-p0' }),
       });
       assert.equal(revokeP0.status, 200);
@@ -3457,7 +3414,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({
           requestId: 'req-revoked-folder',
           text: 'Should be rejected',
@@ -3478,7 +3435,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/wish',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({
           text: 'Removed legacy wish route',
           attachments: [],
@@ -3495,7 +3452,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/miniapps/notes/chat',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({
           text: 'Removed legacy miniapp chat route',
           attachments: [],
@@ -3512,7 +3469,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Anotes/messages',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({
           requestId: 'req-miniapp-revoked-folder',
           deliveryMode: 'send',
@@ -3539,7 +3496,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Anotes/messages',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: miniAppSendBody,
       });
       assert.equal(miniAppSend1.status, 200, miniAppSend1.body);
@@ -3547,7 +3504,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Anotes/messages',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: miniAppSendBody,
       });
       assert.equal(miniAppSendDup.status, 200, miniAppSendDup.body);
@@ -3557,7 +3514,7 @@ export async function runM1ServerVerify(
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Anotes/messages',
-        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({
           requestId: 'req-miniapp-unified-1',
           deliveryMode: 'send',
@@ -3577,7 +3534,7 @@ export async function runM1ServerVerify(
           port: p0AttServer.port,
           method: 'GET',
           path: '/v1/miniapps/notes/detail',
-          headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+          headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         })
       ).json<DetailState>();
       const notesUserMsgs = notesDetailAfterDup.messages.filter(
@@ -3593,7 +3550,7 @@ export async function runM1ServerVerify(
           port: p0AttServer.port,
           method: 'GET',
           path: '/v1/snapshot',
-          headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+          headers: serverAuthHeaders(p0AttServer.ownerToken, p0AttServer.port),
         })
       ).json<CoreSnapshot>();
       assert.equal(
@@ -3676,7 +3633,10 @@ export async function runM1ServerVerify(
         port: p0QueueServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        headers: serverAuthHeaders(
+          p0QueueServer.ownerToken,
+          p0QueueServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-turn-1',
           deliveryMode: 'send',
@@ -3696,7 +3656,10 @@ export async function runM1ServerVerify(
         port: p0QueueServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        headers: serverAuthHeaders(
+          p0QueueServer.ownerToken,
+          p0QueueServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-turn-1',
           deliveryMode: 'send',
@@ -3710,7 +3673,10 @@ export async function runM1ServerVerify(
         port: p0QueueServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        headers: serverAuthHeaders(
+          p0QueueServer.ownerToken,
+          p0QueueServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-turn-1',
           deliveryMode: 'send',
@@ -3726,7 +3692,10 @@ export async function runM1ServerVerify(
         port: p0QueueServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        headers: serverAuthHeaders(
+          p0QueueServer.ownerToken,
+          p0QueueServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-plain-busy',
           deliveryMode: 'send',
@@ -3742,7 +3711,10 @@ export async function runM1ServerVerify(
         port: p0QueueServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        headers: serverAuthHeaders(
+          p0QueueServer.ownerToken,
+          p0QueueServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-steer-1',
           deliveryMode: 'steer',
@@ -3763,7 +3735,10 @@ export async function runM1ServerVerify(
           port: p0QueueServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
-          headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+          headers: serverAuthHeaders(
+            p0QueueServer.ownerToken,
+            p0QueueServer.port,
+          ),
           body: JSON.stringify({
             requestId: 'req-q-1',
             deliveryMode: 'enqueue',
@@ -3778,7 +3753,10 @@ export async function runM1ServerVerify(
           port: p0QueueServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
-          headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+          headers: serverAuthHeaders(
+            p0QueueServer.ownerToken,
+            p0QueueServer.port,
+          ),
           body: JSON.stringify({
             requestId: 'req-q-2',
             deliveryMode: 'enqueue',
@@ -3793,7 +3771,10 @@ export async function runM1ServerVerify(
           port: p0QueueServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
-          headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+          headers: serverAuthHeaders(
+            p0QueueServer.ownerToken,
+            p0QueueServer.port,
+          ),
           body: JSON.stringify({
             requestId: 'req-q-3',
             deliveryMode: 'enqueue',
@@ -3815,7 +3796,10 @@ export async function runM1ServerVerify(
           port: p0QueueServer.port,
           method: 'GET',
           path: '/v1/conversations/bunny/queue',
-          headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+          headers: serverAuthHeaders(
+            p0QueueServer.ownerToken,
+            p0QueueServer.port,
+          ),
         })
       ).json<ConversationQueue>();
       assert.deepEqual(
@@ -3828,7 +3812,10 @@ export async function runM1ServerVerify(
         port: p0QueueServer.port,
         method: 'PATCH',
         path: `/v1/conversations/bunny/queue/${encodeURIComponent(q2Id)}`,
-        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        headers: serverAuthHeaders(
+          p0QueueServer.ownerToken,
+          p0QueueServer.port,
+        ),
         body: JSON.stringify({
           expectedRevision: 'qrev-0',
           content: { text: 'StaleEdit', attachments: [], folders: [] },
@@ -3840,7 +3827,10 @@ export async function runM1ServerVerify(
         port: p0QueueServer.port,
         method: 'PUT',
         path: '/v1/conversations/bunny/queue/order',
-        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        headers: serverAuthHeaders(
+          p0QueueServer.ownerToken,
+          p0QueueServer.port,
+        ),
         body: JSON.stringify({
           expectedRevision: listedQueue.revision,
           messageIds: [q2Id, q1Id],
@@ -3853,7 +3843,10 @@ export async function runM1ServerVerify(
         port: p0QueueServer.port,
         method: 'PATCH',
         path: `/v1/conversations/bunny/queue/${encodeURIComponent(q2Id)}`,
-        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        headers: serverAuthHeaders(
+          p0QueueServer.ownerToken,
+          p0QueueServer.port,
+        ),
         body: JSON.stringify({
           expectedRevision: listedQueue.revision,
           content: { text: 'QueuedSecondEdited', attachments: [], folders: [] },
@@ -3871,7 +3864,10 @@ export async function runM1ServerVerify(
         port: p0QueueServer.port,
         method: 'PUT',
         path: '/v1/conversations/bunny/queue/order',
-        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        headers: serverAuthHeaders(
+          p0QueueServer.ownerToken,
+          p0QueueServer.port,
+        ),
         body: JSON.stringify({
           expectedRevision: editedQueue.revision,
           messageIds: [q2Id, q1Id, q3Id],
@@ -3892,7 +3888,10 @@ export async function runM1ServerVerify(
         port: p0QueueServer.port,
         method: 'DELETE',
         path: `/v1/conversations/bunny/queue/${encodeURIComponent(q3Id)}`,
-        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        headers: serverAuthHeaders(
+          p0QueueServer.ownerToken,
+          p0QueueServer.port,
+        ),
         body: JSON.stringify({ expectedRevision: reorderedQueue.revision }),
       });
       assert.equal(
@@ -3914,7 +3913,10 @@ export async function runM1ServerVerify(
           port: p0QueueServer.port,
           method: 'GET',
           path: '/v1/conversations/bunny/queue',
-          headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+          headers: serverAuthHeaders(
+            p0QueueServer.ownerToken,
+            p0QueueServer.port,
+          ),
         })
       ).json<ConversationQueue>();
       assert.equal(
@@ -3958,7 +3960,10 @@ export async function runM1ServerVerify(
         port: p0QueueServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Anotes/messages',
-        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        headers: serverAuthHeaders(
+          p0QueueServer.ownerToken,
+          p0QueueServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-miniapp-turn-1',
           deliveryMode: 'send',
@@ -3978,7 +3983,10 @@ export async function runM1ServerVerify(
         port: p0QueueServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Anotes/messages',
-        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        headers: serverAuthHeaders(
+          p0QueueServer.ownerToken,
+          p0QueueServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-miniapp-turn-1',
           deliveryMode: 'send',
@@ -3994,7 +4002,10 @@ export async function runM1ServerVerify(
         port: p0QueueServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Anotes/messages',
-        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        headers: serverAuthHeaders(
+          p0QueueServer.ownerToken,
+          p0QueueServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-miniapp-busy-fail',
           deliveryMode: 'send',
@@ -4010,7 +4021,10 @@ export async function runM1ServerVerify(
         port: p0QueueServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Anotes/messages',
-        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        headers: serverAuthHeaders(
+          p0QueueServer.ownerToken,
+          p0QueueServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-miniapp-steer-1',
           deliveryMode: 'steer',
@@ -4029,7 +4043,10 @@ export async function runM1ServerVerify(
         port: p0QueueServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Anotes/messages',
-        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        headers: serverAuthHeaders(
+          p0QueueServer.ownerToken,
+          p0QueueServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-miniapp-enq-1',
           deliveryMode: 'enqueue',
@@ -4119,7 +4136,7 @@ export async function runM1ServerVerify(
         port: p0StopServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+        headers: serverAuthHeaders(p0StopServer.ownerToken, p0StopServer.port),
         body: JSON.stringify({
           requestId: 'req-stop-bunny-1',
           deliveryMode: 'send',
@@ -4132,7 +4149,7 @@ export async function runM1ServerVerify(
         port: p0StopServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+        headers: serverAuthHeaders(p0StopServer.ownerToken, p0StopServer.port),
         body: JSON.stringify({
           requestId: 'req-stop-bunny-q1',
           deliveryMode: 'enqueue',
@@ -4145,7 +4162,7 @@ export async function runM1ServerVerify(
         port: p0StopServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Anotes/messages',
-        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+        headers: serverAuthHeaders(p0StopServer.ownerToken, p0StopServer.port),
         body: JSON.stringify({
           requestId: 'req-stop-notes-1',
           deliveryMode: 'send',
@@ -4160,7 +4177,7 @@ export async function runM1ServerVerify(
         port: p0StopServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/stop',
-        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+        headers: serverAuthHeaders(p0StopServer.ownerToken, p0StopServer.port),
       });
       assert.equal(stopBunnyRes.status, 204);
       await p0StopServer.engine.waitForIdle();
@@ -4191,7 +4208,10 @@ export async function runM1ServerVerify(
           port: p0StopServer.port,
           method: 'GET',
           path: '/v1/conversations/bunny/queue',
-          headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+          headers: serverAuthHeaders(
+            p0StopServer.ownerToken,
+            p0StopServer.port,
+          ),
         })
       ).json<ConversationQueue>();
       assert.equal(
@@ -4205,7 +4225,7 @@ export async function runM1ServerVerify(
         port: p0StopServer.port,
         method: 'POST',
         path: '/v1/tasks/no-such-task/stop',
-        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+        headers: serverAuthHeaders(p0StopServer.ownerToken, p0StopServer.port),
       });
       assert.equal(stopUnknownTask.status, 404);
 
@@ -4213,7 +4233,7 @@ export async function runM1ServerVerify(
         port: p0StopServer.port,
         method: 'POST',
         path: '/v1/tasks/task-stop-a/stop',
-        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+        headers: serverAuthHeaders(p0StopServer.ownerToken, p0StopServer.port),
       });
       assert.equal(stopTaskARes.status, 204);
       const tasksAfterStopA = p0StopServer.engine.listTasks();
@@ -4231,7 +4251,7 @@ export async function runM1ServerVerify(
         port: p0StopServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+        headers: serverAuthHeaders(p0StopServer.ownerToken, p0StopServer.port),
         body: JSON.stringify({
           requestId: 'req-stop-all-bunny',
           deliveryMode: 'send',
@@ -4244,7 +4264,7 @@ export async function runM1ServerVerify(
         port: p0StopServer.port,
         method: 'POST',
         path: '/v1/stop',
-        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+        headers: serverAuthHeaders(p0StopServer.ownerToken, p0StopServer.port),
       });
       assert.equal(stopAllRes.status, 204);
       assert.equal(
@@ -4257,7 +4277,10 @@ export async function runM1ServerVerify(
           port: p0StopServer.port,
           method: 'GET',
           path: '/v1/conversations/bunny/queue',
-          headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+          headers: serverAuthHeaders(
+            p0StopServer.ownerToken,
+            p0StopServer.port,
+          ),
         })
       ).json<ConversationQueue>();
       assert.equal(
@@ -4333,7 +4356,7 @@ export async function runM1ServerVerify(
         port: p0LifecycleServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(
+        headers: serverAuthHeaders(
           p0LifecycleServer.ownerToken,
           p0LifecycleServer.port,
         ),
@@ -4350,7 +4373,7 @@ export async function runM1ServerVerify(
         port: p0LifecycleServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(
+        headers: serverAuthHeaders(
           p0LifecycleServer.ownerToken,
           p0LifecycleServer.port,
         ),
@@ -4369,7 +4392,7 @@ export async function runM1ServerVerify(
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/compact',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0LifecycleServer.ownerToken,
             p0LifecycleServer.port,
           ),
@@ -4399,7 +4422,7 @@ export async function runM1ServerVerify(
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/turn-over/prepare',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0LifecycleServer.ownerToken,
             p0LifecycleServer.port,
           ),
@@ -4410,7 +4433,7 @@ export async function runM1ServerVerify(
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/turn-over',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0LifecycleServer.ownerToken,
             p0LifecycleServer.port,
           ),
@@ -4440,7 +4463,7 @@ export async function runM1ServerVerify(
           port: p0LifecycleServer.port,
           method: 'GET',
           path: '/v1/conversations/bunny/queue',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0LifecycleServer.ownerToken,
             p0LifecycleServer.port,
           ),
@@ -4468,7 +4491,7 @@ export async function runM1ServerVerify(
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/turn-over',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0LifecycleServer.ownerToken,
             p0LifecycleServer.port,
           ),
@@ -4483,7 +4506,7 @@ export async function runM1ServerVerify(
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/turn-over/prepare',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0LifecycleServer.ownerToken,
             p0LifecycleServer.port,
           ),
@@ -4495,7 +4518,7 @@ export async function runM1ServerVerify(
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/turn-over',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0LifecycleServer.ownerToken,
             p0LifecycleServer.port,
           ),
@@ -4510,7 +4533,7 @@ export async function runM1ServerVerify(
         port: p0LifecycleServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Adraftapp/messages',
-        headers: authHeaders(
+        headers: serverAuthHeaders(
           p0LifecycleServer.ownerToken,
           p0LifecycleServer.port,
         ),
@@ -4527,7 +4550,7 @@ export async function runM1ServerVerify(
         port: p0LifecycleServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Adraftapp/messages',
-        headers: authHeaders(
+        headers: serverAuthHeaders(
           p0LifecycleServer.ownerToken,
           p0LifecycleServer.port,
         ),
@@ -4543,7 +4566,7 @@ export async function runM1ServerVerify(
         port: p0LifecycleServer.port,
         method: 'POST',
         path: '/v1/miniapps/draftapp/bridge',
-        headers: authHeaders(
+        headers: serverAuthHeaders(
           p0LifecycleServer.ownerToken,
           p0LifecycleServer.port,
         ),
@@ -4557,7 +4580,7 @@ export async function runM1ServerVerify(
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Adraftapp/turn-over/prepare',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0LifecycleServer.ownerToken,
             p0LifecycleServer.port,
           ),
@@ -4568,7 +4591,7 @@ export async function runM1ServerVerify(
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Adraftapp/turn-over',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0LifecycleServer.ownerToken,
             p0LifecycleServer.port,
           ),
@@ -4598,7 +4621,7 @@ export async function runM1ServerVerify(
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/turn-over/prepare',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0LifecycleServer.ownerToken,
             p0LifecycleServer.port,
           ),
@@ -4609,7 +4632,7 @@ export async function runM1ServerVerify(
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/turn-over',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0LifecycleServer.ownerToken,
             p0LifecycleServer.port,
           ),
@@ -4631,7 +4654,7 @@ export async function runM1ServerVerify(
           port: p0LifecycleServer.port,
           method: 'GET',
           path: '/v1/conversations/bunny/queue',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0LifecycleServer.ownerToken,
             p0LifecycleServer.port,
           ),
@@ -4675,7 +4698,7 @@ export async function runM1ServerVerify(
           port: p0R1Server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/compact',
-          headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+          headers: serverAuthHeaders(p0R1Server.ownerToken, p0R1Server.port),
           body: JSON.stringify({}),
         })
       ).json<CompactionResult>();
@@ -4687,7 +4710,7 @@ export async function runM1ServerVerify(
           port: p0R1Server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
-          headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+          headers: serverAuthHeaders(p0R1Server.ownerToken, p0R1Server.port),
           body: JSON.stringify({
             requestId: 'req-idle-steer',
             deliveryMode: 'steer',
@@ -4705,7 +4728,7 @@ export async function runM1ServerVerify(
           port: p0R1Server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/compact',
-          headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+          headers: serverAuthHeaders(p0R1Server.ownerToken, p0R1Server.port),
           body: JSON.stringify({}),
         })
       ).json<CompactionResult>();
@@ -4720,7 +4743,7 @@ export async function runM1ServerVerify(
         port: p0R1Server.port,
         method: 'POST',
         path: '/v1/folders/grants',
-        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        headers: serverAuthHeaders(p0R1Server.ownerToken, p0R1Server.port),
         body: JSON.stringify({
           folder: { id: 'f-r1', name: 'FolderA', kind: 'folder' },
           path: p0R1FolderA,
@@ -4731,7 +4754,7 @@ export async function runM1ServerVerify(
         port: p0R1Server.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        headers: serverAuthHeaders(p0R1Server.ownerToken, p0R1Server.port),
         body: JSON.stringify({
           requestId: 'req-folder-fp',
           deliveryMode: 'enqueue',
@@ -4745,7 +4768,7 @@ export async function runM1ServerVerify(
         port: p0R1Server.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        headers: serverAuthHeaders(p0R1Server.ownerToken, p0R1Server.port),
         body: JSON.stringify({
           requestId: 'req-folder-fp',
           deliveryMode: 'enqueue',
@@ -4761,7 +4784,7 @@ export async function runM1ServerVerify(
         port: p0R1Server.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Adraftkeep/messages',
-        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        headers: serverAuthHeaders(p0R1Server.ownerToken, p0R1Server.port),
         body: JSON.stringify({
           requestId: 'req-dk-1',
           deliveryMode: 'send',
@@ -4774,7 +4797,7 @@ export async function runM1ServerVerify(
         port: p0R1Server.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Adraftkeep/messages',
-        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        headers: serverAuthHeaders(p0R1Server.ownerToken, p0R1Server.port),
         body: JSON.stringify({
           requestId: 'req-dk-broken',
           deliveryMode: 'enqueue',
@@ -4787,7 +4810,7 @@ export async function runM1ServerVerify(
         port: p0R1Server.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Adraftkeep/messages',
-        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        headers: serverAuthHeaders(p0R1Server.ownerToken, p0R1Server.port),
         body: JSON.stringify({
           requestId: 'req-dk-valid',
           deliveryMode: 'enqueue',
@@ -4801,7 +4824,7 @@ export async function runM1ServerVerify(
         port: p0R1Server.port,
         method: 'POST',
         path: '/v1/miniapps/draftkeep/bridge',
-        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        headers: serverAuthHeaders(p0R1Server.ownerToken, p0R1Server.port),
         body: JSON.stringify({
           method: 'message.append',
           args: { text: 'FreshLaterDraftMustSurvive', confirmed: true },
@@ -4811,7 +4834,7 @@ export async function runM1ServerVerify(
         port: p0R1Server.port,
         method: 'PUT',
         path: '/v1/settings',
-        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        headers: serverAuthHeaders(p0R1Server.ownerToken, p0R1Server.port),
         body: JSON.stringify({ kind: 'revoke-folder', folderId: 'f-r1' }),
       });
       await p0R1Server.engine.waitForIdle();
@@ -4835,7 +4858,7 @@ export async function runM1ServerVerify(
         port: p0R1Server.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        headers: serverAuthHeaders(p0R1Server.ownerToken, p0R1Server.port),
         body: JSON.stringify({
           requestId: 'req-card-working',
           deliveryMode: 'send',
@@ -4862,7 +4885,7 @@ export async function runM1ServerVerify(
         port: p0R1Server.port,
         method: 'POST',
         path: '/v1/permissions/card-mid-turn',
-        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        headers: serverAuthHeaders(p0R1Server.ownerToken, p0R1Server.port),
         body: JSON.stringify({ reply: 'allow-once' }),
       });
       assert.equal(
@@ -4877,7 +4900,7 @@ export async function runM1ServerVerify(
         port: p0R1Server.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        headers: serverAuthHeaders(p0R1Server.ownerToken, p0R1Server.port),
         body: JSON.stringify({
           requestId: 'req-restart-dedupe',
           deliveryMode: 'enqueue',
@@ -4897,7 +4920,10 @@ export async function runM1ServerVerify(
         port: p0R1Restarted.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0R1Restarted.ownerToken, p0R1Restarted.port),
+        headers: serverAuthHeaders(
+          p0R1Restarted.ownerToken,
+          p0R1Restarted.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-restart-dedupe',
           deliveryMode: 'enqueue',
@@ -4911,7 +4937,10 @@ export async function runM1ServerVerify(
         port: p0R1Restarted.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0R1Restarted.ownerToken, p0R1Restarted.port),
+        headers: serverAuthHeaders(
+          p0R1Restarted.ownerToken,
+          p0R1Restarted.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-restart-dedupe',
           deliveryMode: 'enqueue',
@@ -4926,7 +4955,10 @@ export async function runM1ServerVerify(
           port: p0R1Restarted.port,
           method: 'GET',
           path: '/v1/conversations/bunny/queue',
-          headers: authHeaders(p0R1Restarted.ownerToken, p0R1Restarted.port),
+          headers: serverAuthHeaders(
+            p0R1Restarted.ownerToken,
+            p0R1Restarted.port,
+          ),
         })
       ).json<ConversationQueue>();
       assert.equal(
@@ -4982,7 +5014,7 @@ export async function runM1ServerVerify(
         port: p0R2AtomicServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Aatomicapp/messages',
-        headers: authHeaders(
+        headers: serverAuthHeaders(
           p0R2AtomicServer.ownerToken,
           p0R2AtomicServer.port,
         ),
@@ -5000,7 +5032,7 @@ export async function runM1ServerVerify(
           port: p0R2AtomicServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Aatomicapp/turn-over/prepare',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0R2AtomicServer.ownerToken,
             p0R2AtomicServer.port,
           ),
@@ -5011,7 +5043,7 @@ export async function runM1ServerVerify(
           port: p0R2AtomicServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Aatomicapp/turn-over',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0R2AtomicServer.ownerToken,
             p0R2AtomicServer.port,
           ),
@@ -5032,7 +5064,7 @@ export async function runM1ServerVerify(
         port: p0R2AtomicServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Aatomicapp/messages',
-        headers: authHeaders(
+        headers: serverAuthHeaders(
           p0R2AtomicServer.ownerToken,
           p0R2AtomicServer.port,
         ),
@@ -5049,7 +5081,7 @@ export async function runM1ServerVerify(
         port: p0R2AtomicServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Aatomicapp/messages',
-        headers: authHeaders(
+        headers: serverAuthHeaders(
           p0R2AtomicServer.ownerToken,
           p0R2AtomicServer.port,
         ),
@@ -5070,7 +5102,7 @@ export async function runM1ServerVerify(
           port: p0R2AtomicServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Aatomicapp/turn-over/prepare',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0R2AtomicServer.ownerToken,
             p0R2AtomicServer.port,
           ),
@@ -5082,7 +5114,7 @@ export async function runM1ServerVerify(
           port: p0R2AtomicServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Aatomicapp/turn-over',
-          headers: authHeaders(
+          headers: serverAuthHeaders(
             p0R2AtomicServer.ownerToken,
             p0R2AtomicServer.port,
           ),
@@ -5235,7 +5267,7 @@ export async function runM1ServerVerify(
         port: p0R2Live1.port,
         method: 'POST',
         path: '/v1/cli/account/providers',
-        headers: authHeaders(p0R2Live1.ownerToken, p0R2Live1.port),
+        headers: serverAuthHeaders(p0R2Live1.ownerToken, p0R2Live1.port),
         body: JSON.stringify({
           name: 'Replay Local Provider',
           protocol: 'openai-completions',
@@ -5286,7 +5318,7 @@ export async function runM1ServerVerify(
         port: p0R2Live1.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Areplayapp/messages',
-        headers: authHeaders(p0R2Live1.ownerToken, p0R2Live1.port),
+        headers: serverAuthHeaders(p0R2Live1.ownerToken, p0R2Live1.port),
         body: JSON.stringify({
           requestId: 'req-r2-replay-t1',
           deliveryMode: 'send',
@@ -5369,7 +5401,7 @@ export async function runM1ServerVerify(
         port: p0R2Live2.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Areplayapp/messages',
-        headers: authHeaders(p0R2Live2.ownerToken, p0R2Live2.port),
+        headers: serverAuthHeaders(p0R2Live2.ownerToken, p0R2Live2.port),
         body: JSON.stringify({
           requestId: 'req-r2-replay-t2',
           deliveryMode: 'send',
@@ -5419,7 +5451,7 @@ export async function runM1ServerVerify(
         port: p0R2Live2.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Areplayapp/messages',
-        headers: authHeaders(p0R2Live2.ownerToken, p0R2Live2.port),
+        headers: serverAuthHeaders(p0R2Live2.ownerToken, p0R2Live2.port),
         body: JSON.stringify({
           requestId: 'req-r2-replay-t3',
           deliveryMode: 'send',
@@ -5518,7 +5550,10 @@ export async function runM1ServerVerify(
         port: p0R2AttServer.port,
         method: 'POST',
         path: '/v1/attachments/register',
-        headers: authHeaders(p0R2AttServer.ownerToken, p0R2AttServer.port),
+        headers: serverAuthHeaders(
+          p0R2AttServer.ownerToken,
+          p0R2AttServer.port,
+        ),
         body: JSON.stringify({
           source: 'picker',
           paths: [heifMsf1Path, m4aUnknownBrandPath, origSwapPath],
@@ -5563,7 +5598,10 @@ export async function runM1ServerVerify(
         port: p0R2AttServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0R2AttServer.ownerToken, p0R2AttServer.port),
+        headers: serverAuthHeaders(
+          p0R2AttServer.ownerToken,
+          p0R2AttServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-r2-symlink-swap',
           deliveryMode: 'send',
@@ -6762,7 +6800,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?q=THINK_SENTINEL_NEVER_ARCHIVE',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -6775,7 +6813,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?q=TOOL_SENTINEL_NEVER_ARCHIVE',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -6860,7 +6898,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         body: JSON.stringify({
           requestId: 'w3-bunny-auto-1',
           deliveryMode: 'send',
@@ -6874,7 +6912,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Anotes/messages',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         body: JSON.stringify({
           requestId: 'w3-miniapp-auto-1',
           deliveryMode: 'send',
@@ -6894,7 +6932,7 @@ export async function runM1ServerVerify(
             '/v1/history/query?q=' +
             encodeURIComponent('跨终端 审批 #42') +
             '&scope=bunny',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.ok(
@@ -6916,7 +6954,7 @@ export async function runM1ServerVerify(
           path:
             '/v1/history/query?scope=miniapp&appId=notes&q=' +
             encodeURIComponent('随手写版本说明'),
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -6929,7 +6967,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?q=UNEXECUTED_DRAFT_NEVER_ARCHIVE',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -6956,7 +6994,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'POST',
         path: '/v1/folders/grants',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         body: JSON.stringify({
           folder: {
             id: 'f-unrelated-w3',
@@ -6972,7 +7010,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         body: JSON.stringify({
           requestId: 'w3-bunny-pinned-proj-2',
           deliveryMode: 'send',
@@ -6988,7 +7026,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?q=W3_PINNED_PROJECT_STAYS_STABLE_AFTER_GRANT&role=user',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -7007,7 +7045,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         body: JSON.stringify({
           requestId: 'w3-bunny-abort-1',
           deliveryMode: 'send',
@@ -7021,7 +7059,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'POST',
         path: '/v1/conversations/bunny/stop',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         body: '{}',
       });
       assert.equal(stopRes.status, 204);
@@ -7032,7 +7070,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?entryKind=termination&terminationReason=aborted',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -7045,7 +7083,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?q=W3_ABORTED_TURN_PROMPT&role=user',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -7060,7 +7098,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?q=&limit=500',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>().totalMatched;
       const w3TurnOver = await confirmConversationTurnOver({
@@ -7074,7 +7112,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?q=&limit=500',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>().totalMatched;
       assert.equal(
@@ -7089,7 +7127,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?limit=2',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(page1.items.length, 2);
@@ -7103,7 +7141,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: `/v1/history/query?limit=2&cursor=${encodeURIComponent(page1.nextCursor)}`,
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.ok(page2.items.length >= 1);
@@ -7118,7 +7156,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'GET',
         path: '/v1/history/query?cursor=not-valid-cursor!!!',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
       });
       assert.equal(
         badCursorRes.status,
@@ -7130,7 +7168,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'GET',
         path: '/v1/history/query?scope=unknown-scope',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
       });
       assert.equal(
         badScopeRes.status,
@@ -7144,7 +7182,7 @@ export async function runM1ServerVerify(
         path:
           '/v1/history/query?since=' +
           encodeURIComponent('2026-02-30T00:00:00Z'),
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
       });
       assert.equal(
         badRolledDateRes.status,
@@ -7156,7 +7194,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'GET',
         path: '/v1/history/query?until=' + encodeURIComponent('2026-04-04'),
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
       });
       assert.equal(
         badNoTzDateRes.status,
@@ -7170,7 +7208,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Aother-notes/messages',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         body: JSON.stringify({
           requestId: 'w3-other-miniapp-src-1',
           deliveryMode: 'send',
@@ -7191,7 +7229,7 @@ export async function runM1ServerVerify(
             encodeURIComponent('miniapp:notes') +
             '&q=' +
             encodeURIComponent('随手写版本说明'),
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -7212,7 +7250,7 @@ export async function runM1ServerVerify(
           path:
             '/v1/history/query?source=bunny&q=' +
             encodeURIComponent('跨终端 审批 #42'),
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.ok(
@@ -7225,7 +7263,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?source=bunny&scope=miniapp',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -7237,7 +7275,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'GET',
         path: '/v1/history/query?source=invalid',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
       });
       assert.equal(
         badSourceRes.status,
@@ -7250,7 +7288,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?hasArtifacts=true',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.deepEqual(
@@ -7267,7 +7305,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'GET',
         path: `/v1/history/entries/${encodeURIComponent(firstAbortedUser.id)}/context?radius=2`,
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
       });
       assert.equal(locatedRes.status, 200);
       const locatedCtx = locatedRes.json<HistoryEntryContext>();
@@ -7281,7 +7319,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'GET',
         path: '/v1/history/entries/non-existent-entry-id/context',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
       });
       assert.equal(missingCtxRes.status, 404);
 
@@ -7289,7 +7327,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'DELETE',
         path: '/v1/history/entries/w3-sentinel-mixed',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
       });
       assert.equal(deleteRes.status, 200);
       assert.equal(deleteRes.json<{ deleted: number }>().deleted, 1);
@@ -7298,7 +7336,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?hasArtifacts=true',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -7313,7 +7351,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         body: JSON.stringify({
           requestId: 'w3-active-delete-1',
           deliveryMode: 'send',
@@ -7329,7 +7367,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?q=W3_DELETE_ACTIVE_SEGMENT_NO_RESURRECT&role=user',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(activeToDelete.items.length, 1);
@@ -7342,7 +7380,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'DELETE',
         path: `/v1/history/entries/${encodeURIComponent(deletedActiveEntryId)}`,
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
       });
       assert.equal(deleteActiveRes.status, 200);
       assert.equal(deleteActiveRes.json<{ deleted: number }>().deleted, 1);
@@ -7352,7 +7390,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         body: JSON.stringify({
           requestId: 'w3-active-delete-followup-1',
           deliveryMode: 'send',
@@ -7368,7 +7406,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?q=W3_DELETE_ACTIVE_SEGMENT_NO_RESURRECT&role=user',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -7387,7 +7425,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?q=W3_DELETE_ACTIVE_SEGMENT_NO_RESURRECT&role=user',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -7407,7 +7445,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
           body: JSON.stringify({
             requestId: 'w3-disk-fail-retry-1',
             deliveryMode: 'send',
@@ -7422,7 +7460,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/stop',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
           body: '{}',
         });
         assert.equal(failDiskStop.status, 204);
@@ -7452,7 +7490,7 @@ export async function runM1ServerVerify(
         port: w3Server.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Anotes/messages',
-        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         body: JSON.stringify({
           requestId: 'w3-trigger-retry-other-conv-1',
           deliveryMode: 'send',
@@ -7469,7 +7507,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?q=W3_DISK_RETRY_RECOVERED&role=user',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -7488,7 +7526,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: `/v1/history/entries/${encodeURIComponent(firstRetryRecovered.id)}/context?radius=2`,
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistoryEntryContext>();
       assert.ok(
@@ -7534,7 +7572,7 @@ export async function runM1ServerVerify(
           port: w3Server.port,
           method: 'GET',
           path: '/v1/history/query?q=SAMETS_TOKEN&limit=2',
-          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          headers: serverAuthHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.deepEqual(
@@ -7600,7 +7638,7 @@ export async function runM1ServerVerify(
           port: w3Restarted.port,
           method: 'GET',
           path: `/v1/history/query?q=SAMETS_TOKEN&limit=2&cursor=${encodeURIComponent(sameTsCursor)}`,
-          headers: authHeaders(w3Restarted.ownerToken, w3Restarted.port),
+          headers: serverAuthHeaders(w3Restarted.ownerToken, w3Restarted.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -7613,7 +7651,7 @@ export async function runM1ServerVerify(
           port: w3Restarted.port,
           method: 'GET',
           path: '/v1/history/query?q=W3_CRASH_PENDING_TERM_REPLAYED&entryKind=termination&terminationReason=interrupted',
-          headers: authHeaders(w3Restarted.ownerToken, w3Restarted.port),
+          headers: serverAuthHeaders(w3Restarted.ownerToken, w3Restarted.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -7626,7 +7664,7 @@ export async function runM1ServerVerify(
           port: w3Restarted.port,
           method: 'GET',
           path: '/v1/history/query?q=W3_DISK_RETRY_RECOVERED&role=user',
-          headers: authHeaders(w3Restarted.ownerToken, w3Restarted.port),
+          headers: serverAuthHeaders(w3Restarted.ownerToken, w3Restarted.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -7639,7 +7677,7 @@ export async function runM1ServerVerify(
           port: w3Restarted.port,
           method: 'GET',
           path: '/v1/history/query?q=W3_CRASH_BACKFILL_RECOVERED&role=user',
-          headers: authHeaders(w3Restarted.ownerToken, w3Restarted.port),
+          headers: serverAuthHeaders(w3Restarted.ownerToken, w3Restarted.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -7652,7 +7690,7 @@ export async function runM1ServerVerify(
           port: w3Restarted.port,
           method: 'GET',
           path: '/v1/history/query?hasArtifacts=true',
-          headers: authHeaders(w3Restarted.ownerToken, w3Restarted.port),
+          headers: serverAuthHeaders(w3Restarted.ownerToken, w3Restarted.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -7665,7 +7703,7 @@ export async function runM1ServerVerify(
           port: w3Restarted.port,
           method: 'GET',
           path: '/v1/history/query?q=W3_DELETE_ACTIVE_SEGMENT_NO_RESURRECT&role=user',
-          headers: authHeaders(w3Restarted.ownerToken, w3Restarted.port),
+          headers: serverAuthHeaders(w3Restarted.ownerToken, w3Restarted.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
@@ -7695,7 +7733,7 @@ export async function runM1ServerVerify(
           port: pinServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
-          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          headers: serverAuthHeaders(pinServer.ownerToken, pinServer.port),
           body: JSON.stringify({
             requestId: 'pin-iso-1',
             deliveryMode: 'send',
@@ -7711,7 +7749,7 @@ export async function runM1ServerVerify(
           port: pinServer.port,
           method: 'POST',
           path: '/v1/folders/grants',
-          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          headers: serverAuthHeaders(pinServer.ownerToken, pinServer.port),
           body: JSON.stringify({
             folder: { id: 'f-proj-a', name: 'ProjA', kind: 'repository' },
             path: projADir,
@@ -7723,7 +7761,7 @@ export async function runM1ServerVerify(
           port: pinServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
-          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          headers: serverAuthHeaders(pinServer.ownerToken, pinServer.port),
           body: JSON.stringify({
             requestId: 'pin-iso-2',
             deliveryMode: 'send',
@@ -7739,7 +7777,7 @@ export async function runM1ServerVerify(
             port: pinServer.port,
             method: 'GET',
             path: '/v1/history/query?q=PIN_ISO_TURN_2_MUST_STAY_UNATTACHED&role=user',
-            headers: authHeaders(pinServer.ownerToken, pinServer.port),
+            headers: serverAuthHeaders(pinServer.ownerToken, pinServer.port),
           })
         ).json<HistorySearchPage>();
         assert.equal(
@@ -7769,7 +7807,7 @@ export async function runM1ServerVerify(
           port: pinServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
-          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          headers: serverAuthHeaders(pinServer.ownerToken, pinServer.port),
           body: JSON.stringify({
             requestId: 'pin-seg2-1',
             deliveryMode: 'send',
@@ -7785,13 +7823,13 @@ export async function runM1ServerVerify(
           port: pinServer.port,
           method: 'DELETE',
           path: '/v1/folders/grants/f-proj-a',
-          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          headers: serverAuthHeaders(pinServer.ownerToken, pinServer.port),
         });
         await rawHttpRequest({
           port: pinServer.port,
           method: 'POST',
           path: '/v1/folders/grants',
-          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          headers: serverAuthHeaders(pinServer.ownerToken, pinServer.port),
           body: JSON.stringify({
             folder: { id: 'f-proj-b', name: 'ProjB', kind: 'repository' },
             path: projBDir,
@@ -7807,7 +7845,7 @@ export async function runM1ServerVerify(
           port: pinServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
-          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          headers: serverAuthHeaders(pinServer.ownerToken, pinServer.port),
           body: JSON.stringify({
             requestId: 'pin-seg2-2',
             deliveryMode: 'send',
@@ -7823,7 +7861,7 @@ export async function runM1ServerVerify(
             port: pinServer.port,
             method: 'GET',
             path: '/v1/history/query?q=PIN_SEG2_TURN_2_STAYS_PROJA&role=user',
-            headers: authHeaders(pinServer.ownerToken, pinServer.port),
+            headers: serverAuthHeaders(pinServer.ownerToken, pinServer.port),
           })
         ).json<HistorySearchPage>();
         assert.equal(
@@ -7843,7 +7881,7 @@ export async function runM1ServerVerify(
             port: pinServer.port,
             method: 'GET',
             path: '/v1/history/query?projectId=__default__',
-            headers: authHeaders(pinServer.ownerToken, pinServer.port),
+            headers: serverAuthHeaders(pinServer.ownerToken, pinServer.port),
           })
         ).json<HistorySearchPage>();
         assert.ok(
@@ -7889,25 +7927,6 @@ export async function runM1ServerVerify(
       }
     }
   }
-}
-
-function parseVerifyArgs(argv: readonly string[]): {
-  dataDir?: string;
-  keepDataDir: boolean;
-} {
-  let dataDir: string | undefined;
-  let keepDataDir = false;
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--data-dir') {
-      dataDir = argv[++i];
-    } else if (arg?.startsWith('--data-dir=')) {
-      dataDir = arg.slice('--data-dir='.length);
-    } else if (arg === '--keep-data-dir') {
-      keepDataDir = true;
-    }
-  }
-  return { dataDir, keepDataDir };
 }
 
 const parsed = parseVerifyArgs(process.argv.slice(2));

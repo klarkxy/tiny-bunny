@@ -22,6 +22,7 @@ import type {
 import { enforceZeroTelemetryEnvironment } from './data-dir.js';
 import type { RunnableCliModelCatalog } from './server/cli-account-service.js';
 import { HttpError } from './server/validation.js';
+import { waitForCondition } from './verify-shared/primitives.js';
 import {
   AcpWorkerAdapter,
   type AdapterStreamEvent,
@@ -217,19 +218,6 @@ function writeFakeExecutable(
     scriptPath,
     nodeExecutable: nodeExe,
   };
-}
-
-async function waitForCondition(
-  predicate: () => boolean | Promise<boolean>,
-  timeoutMs = 5_000,
-  stepMs = 30,
-): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return true;
-    await new Promise((r) => setTimeout(r, stepMs));
-  }
-  return predicate();
 }
 
 function createFakeAcpServerScript(acpSdkUrl: string): string {
