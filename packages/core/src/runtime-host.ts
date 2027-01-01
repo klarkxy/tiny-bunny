@@ -39,6 +39,7 @@ import {
   markSelfAppliedDataDir,
   resolveIsolatedDataDir,
 } from './data-dir.js';
+import { createProviderGate } from './provider-gate.js';
 
 export type {
   LocalRuntimeHostToolContributionContext,
@@ -406,7 +407,9 @@ export async function createTinyBunnyRuntimeHost(
   const capabilityProfile: 'cli' | undefined =
     profile === 'cli' ? 'cli' : undefined;
 
+  const providerGate = createProviderGate();
   const hostOptions: CreateLocalRuntimeHostOptions = {
+    fetchImpl: providerGate.fetchImpl,
     dataDir,
     runtimeOwnerKind,
     ...(capabilityProfile ? { capabilityProfile } : {}),
@@ -462,7 +465,10 @@ export async function createTinyBunnyRuntimeHost(
           },
   };
 
-  const host = await createLocalRuntimeHostV2(hostOptions);
+  const host = await createLocalRuntimeHostV2(hostOptions).catch((error) => {
+    providerGate.close();
+    throw error;
+  });
 
   try {
     await host.ready;
@@ -601,6 +607,7 @@ export async function createTinyBunnyRuntimeHost(
       close: async () => {
         if (closed) return;
         if (!closingPromise) {
+          providerGate.close();
           closingPromise = host.apiHost
             .close()
             .then(() => {
@@ -614,6 +621,7 @@ export async function createTinyBunnyRuntimeHost(
       },
     };
   } catch (error) {
+    providerGate.close();
     try {
       await host.apiHost.close();
     } catch (cleanupError) {

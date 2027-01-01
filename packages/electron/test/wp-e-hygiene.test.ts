@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -21,6 +28,7 @@ import {
   resolveElectronDataDir,
   resolveShellFallbackDataDir,
 } from '../src/core-manager.ts';
+import { createDraftStore } from '../src/draft-store.ts';
 import {
   buildMiniAppPartition,
   clearMiniAppPartitionStorage,
@@ -134,6 +142,75 @@ describe('WP-E Electron hygiene (dataDir, two-step turn-over compat, IPC gating,
     cleanupDirs.push(dir);
     return dir;
   };
+
+  const encryption = {
+    isEncryptionAvailable: () => true,
+    getSelectedStorageBackend: () => 'gnome_libsecret' as const,
+    encryptString: (value: string) => Buffer.from(value).reverse(),
+    decryptString: (value: Buffer) => value.reverse().toString(),
+  };
+
+  it('isolates encrypted draft snapshots and removes admitted sends before a renderer receipt', () => {
+    const dir = makeTempDir('bunny-drafts-');
+    const store = createDraftStore(dir, encryption);
+    const row = {
+      key: 'bunny',
+      draft: '',
+      sends: [
+        { requestId: 'first', draft: 'secret message', folders: ['grant'] },
+      ],
+    };
+    store.save(row);
+    const file = path.join(dir, 'composer-drafts-v1.enc');
+    const bytes = readFileSync(file);
+    assert.ok(!bytes.includes('secret message'));
+    assert.ok(!encryption.decryptString(bytes).includes('grant'));
+    assert.equal(
+      createDraftStore(dir, encryption).load()[0]?.sends[0]?.draft,
+      'secret message',
+    );
+    assert.deepEqual(
+      createDraftStore(makeTempDir('other-drafts-'), encryption).load(),
+      [],
+    );
+    store.admit('miniapp:other', 'first');
+    assert.equal(store.load()[0]?.sends.length, 1);
+    store.admit('bunny', 'first');
+    assert.deepEqual(createDraftStore(dir, encryption).load(), []);
+    store.save({ ...row, draft: 'new edit' });
+    store.save({ ...row, draft: 'latest edit' });
+    store.dispose();
+    const restored = createDraftStore(dir, encryption).load();
+    assert.equal(restored[0]?.draft, 'latest edit');
+    assert.deepEqual(restored[0]?.sends, []);
+  });
+
+  it('rejects malformed and oversized drafts and never writes a plaintext fallback', () => {
+    const dir = makeTempDir('bunny-drafts-');
+    const file = path.join(dir, 'composer-drafts-v1.enc');
+    const unavailable = createDraftStore(dir, {
+      ...encryption,
+      isEncryptionAvailable: () => false,
+    });
+    unavailable.save({ key: 'bunny', draft: 'private', sends: [] });
+    assert.ok(!existsSync(file));
+    writeFileSync(file, 'corrupt');
+    const store = createDraftStore(dir, encryption);
+    store.save({ key: '../../other', draft: 'private', sends: [] });
+    store.save({ key: 'bunny', draft: 'x'.repeat(131073), sends: [] });
+    store.save({ key: 'bunny', draft: 'x', sends: [null] });
+    assert.deepEqual(store.load(), []);
+    store.save({ key: 'bunny', draft: 'valid', sends: [] });
+    assert.equal(createDraftStore(dir, encryption).load()[0]?.draft, 'valid');
+    store.save({ key: 'miniapp:other', draft: 'separate', sends: [] });
+    store.save({ key: 'bunny', draft: 'y'.repeat(131073), sends: [] });
+    assert.deepEqual(
+      createDraftStore(dir, encryption)
+        .load()
+        .map((row) => row.draft),
+      ['separate'],
+    );
+  });
 
   afterEach(async () => {
     while (cleanupManagers.length > 0) {

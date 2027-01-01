@@ -1,3 +1,7 @@
+import type {
+  BunnyBridge,
+  ConversationDraft,
+} from '@tiny-bunny/shared-contract';
 import {
   createContext,
   createElement,
@@ -15,6 +19,7 @@ import {
   createConversationStore,
 } from './conversation-store';
 import { useExternalStore } from './create-store';
+import { connectDrafts } from './draft-persistence';
 import {
   createExtensionsStore,
   type ExtensionsStore,
@@ -58,9 +63,14 @@ export interface AppStores {
   dispose(): void;
 }
 
-export function createAppStores(): AppStores {
+export function createAppStores(
+  drafts?: BunnyBridge['drafts'],
+  initialDrafts: readonly ConversationDraft[] = [],
+): AppStores {
   const shell = createShellStore();
   const conversation = createConversationStore();
+  const stopDrafts =
+    drafts && connectDrafts(conversation, drafts, initialDrafts);
   const navigation = createNavigationStore();
   const history = createHistoryStore();
   const swarm = createSwarmStore();
@@ -78,6 +88,7 @@ export function createAppStores(): AppStores {
     extensions,
     account,
     dispose() {
+      stopDrafts?.();
       history.dispose();
       swarm.dispose();
       account.dispose();

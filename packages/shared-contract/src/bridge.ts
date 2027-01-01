@@ -51,8 +51,21 @@ export interface DetailTurnOver {
   pluginIds?: readonly string[];
 }
 
+/** Text only. File and folder capabilities never survive a renderer restart. */
+export interface ConversationDraft {
+  key: 'bunny' | `miniapp:${string}`;
+  draft: string;
+  detailDraft?: string;
+  previousDetailDraft?: string;
+  sends: readonly { requestId: string; draft: string }[];
+}
+
 /** Narrow preload API for the shell. No generic invoke/fetch, arbitrary channels or view handles. */
 export interface BunnyBridge {
+  drafts?: {
+    load(): Promise<readonly ConversationDraft[]>;
+    save(entry: ConversationDraft): Promise<void>;
+  };
   /** Unified Realtime send/queue/stop/turn-over bridge shared by Bunny and MiniApp conversations. */
   realtime: import('./realtime-chat.js').RealtimeChatBridge;
   cliAccount?: import('./cli-account.js').CliAccountBridge;

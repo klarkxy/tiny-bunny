@@ -29,6 +29,59 @@ function Harness({
 }
 
 describe('draft recovery', () => {
+  it('persists only text and restores interrupted, failed and newer edits independently', () => {
+    const save = vi
+      .fn<NonNullable<BunnyBridge['drafts']>['save']>()
+      .mockResolvedValue(undefined);
+    const bridge = { save, load: vi.fn() };
+    const stores = createAppStores(bridge);
+    const store = stores.conversation;
+    store.setDraft('bunny', '  hello\n');
+    store.addAttachments('bunny', [file]);
+    store.addFolders('bunny', [folder]);
+    store.beginSend('bunny', 'pending');
+    const interrupted = save.mock.calls.at(-1)?.[0];
+    expect(interrupted?.sends).toEqual([
+      { requestId: 'pending', draft: '  hello\n' },
+    ]);
+    expect(JSON.stringify(interrupted)).not.toContain('folder');
+    store.restoreDetailDrafts({ notes: 'original' });
+    store.beginSend(key, 'failed');
+    store.setDraft(key, 'newer');
+    store.finishSend(key, 'failed', false);
+    const failed = save.mock.calls.at(-1)?.[0];
+    if (!interrupted || !failed) throw new Error('Missing snapshots');
+    stores.dispose();
+    save.mockClear();
+    const reopened = createAppStores(bridge, [interrupted, failed]);
+    const restored = reopened.conversation;
+    expect(save).not.toHaveBeenCalled();
+    expect(restored.getConversation('bunny')).toMatchObject({
+      draft: '  hello\n',
+      attachments: [],
+      folders: [],
+      sends: [],
+    });
+    expect(restored.getConversation(key)).toMatchObject({
+      draft: 'newer',
+      sends: [{ status: 'failed', draft: 'original' }],
+    });
+    restored.resolveFailedDraft(key, 'failed', true);
+    restored.beginSend(key, 'ack');
+    restored.finishSend(key, 'ack', true);
+    const admitted = save.mock.calls.at(-1)?.[0];
+    if (!admitted) throw new Error('Missing acknowledgement');
+    const again = createAppStores(bridge, [admitted]);
+    again.conversation.restoreDetailDrafts({ notes: 'original' });
+    expect(again.conversation.getConversation(key).draft).toBe('');
+    restored.reset();
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({ key: 'bunny', draft: '', sends: [] }),
+    );
+    reopened.dispose();
+    again.dispose();
+  });
+
   it('keeps edits and attachments separate after a late rejection in another conversation', async () => {
     const stores = createAppStores();
     const store = stores.conversation;

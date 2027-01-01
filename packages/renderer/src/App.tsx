@@ -2,6 +2,7 @@ import type {
   AgentStatus,
   BunnyBridge,
   ChatMessage,
+  ConversationDraft,
   ConversationId,
   PluginSelection,
   QueuedMessage,
@@ -794,7 +795,11 @@ function LiveApp() {
   );
 }
 
-export function App() {
+export function App({
+  initialDrafts,
+}: {
+  initialDrafts?: readonly ConversationDraft[];
+} = {}) {
   const liveBridge = useMemo(
     () => (typeof window !== 'undefined' ? window.tinyBunny : undefined),
     [],
@@ -805,7 +810,7 @@ export function App() {
   );
   const storesRef = useRef<AppStores | null>(null);
   if (!storesRef.current) {
-    storesRef.current = createAppStores();
+    storesRef.current = createAppStores(liveBridge?.drafts, initialDrafts);
   }
   const stores = storesRef.current;
 
