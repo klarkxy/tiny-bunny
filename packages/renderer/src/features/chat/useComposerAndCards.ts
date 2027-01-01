@@ -43,7 +43,7 @@ export function useComposerAndCards({
   notify,
 }: UseComposerAndCardsArgs) {
   const send = useCallback(
-    (requestedMode?: DeliveryMode) => {
+    async (requestedMode?: DeliveryMode) => {
       const {
         key: targetKey,
         conversationId: targetConversationId,
@@ -57,42 +57,35 @@ export function useComposerAndCards({
 
       const effectiveMode: DeliveryMode =
         requestedMode ?? (currentBusy ? conv.deliveryMode : 'send');
-      stores.conversation.clearComposerInputs(targetKey);
-
-      const restoreOnFailure = (err: unknown) => {
-        if (text) stores.conversation.prependDraftOnFailure(targetKey, text);
-        if (sendAttachments.length > 0) {
-          stores.conversation.addAttachments(targetKey, sendAttachments);
-        }
-        if (sendFolders.length > 0) {
-          stores.conversation.addFolders(targetKey, sendFolders);
-        }
-        notify(formatUserFacingError(err, `发送失败，${SERVICE_NAME}暂不可用`));
-      };
-
       const realtime = liveBridge.realtime;
-      void realtime
-        .send(targetConversationId, {
-          requestId: nextRequestId(),
+      const requestId = nextRequestId();
+      stores.conversation.beginSend(targetKey, requestId);
+      let result: Awaited<ReturnType<typeof realtime.send>>;
+      try {
+        result = await realtime.send(targetConversationId, {
+          requestId,
           text,
           attachments: sendAttachments,
           folders: sendFolders,
           deliveryMode: effectiveMode,
-        })
-        .then((result) => {
-          if (result.deliveryMode === 'enqueue') {
-            notify('已加入排队，稍后按序发送');
-            void realtime
-              .listQueue(targetConversationId)
-              .then((queue) =>
-                stores.conversation.applyQueueSnapshot(targetKey, queue),
-              )
-              .catch(() => undefined);
-          } else if (result.deliveryMode === 'steer') {
-            notify('已插话到当前回复');
-          }
-        })
-        .catch(restoreOnFailure);
+        });
+      } catch (err) {
+        stores.conversation.finishSend(targetKey, requestId, false);
+        notify(formatUserFacingError(err, `发送失败，${SERVICE_NAME}暂不可用`));
+        return;
+      }
+      stores.conversation.finishSend(targetKey, requestId, true);
+      if (result.deliveryMode === 'enqueue') {
+        notify('已加入排队，稍后按序发送');
+        void realtime
+          .listQueue(targetConversationId)
+          .then((queue) =>
+            stores.conversation.applyQueueSnapshot(targetKey, queue),
+          )
+          .catch(() => undefined);
+      } else if (result.deliveryMode === 'steer') {
+        notify('已插话到当前回复');
+      }
     },
     [liveBridge, stores, getCurrentConversationMeta, notify],
   );

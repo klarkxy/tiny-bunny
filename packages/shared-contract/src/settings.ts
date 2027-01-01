@@ -42,7 +42,12 @@ export interface ColorPalette {
 }
 
 export interface Settings {
-  models: { roles: ModelSettings; providers: readonly ProviderStatus[] };
+  models: {
+    roles: ModelSettings;
+    providers: readonly ProviderStatus[];
+    /** Runnable catalog default used when a saved role is unavailable. */
+    readonly fallbackModel?: ModelRef;
+  };
   connections: readonly Connection[];
   files: {
     folders: readonly FolderGrant[];

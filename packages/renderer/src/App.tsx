@@ -341,7 +341,6 @@ function LiveApp() {
     activeSegmentId,
     navigationGuard,
     getCurrentConversationMeta,
-    handleCompact: turnOverAndCompact.handleCompact,
     refreshSnapshotFromCore: shellActions.refreshSnapshotFromCore,
     handleOpenUsage: shellActions.handleOpenUsage,
     handleOpenBoard: shellActions.handleOpenBoard,
@@ -389,12 +388,6 @@ function LiveApp() {
     },
     [liveBridge, stores, shellActions],
   );
-
-  const handleTriggerTurnOverFromPalette = useCallback(() => {
-    const { key: targetKey } = getCurrentConversationMeta();
-    stores.navigation.closePanel();
-    stores.navigation.requestTurnOver(targetKey);
-  }, [stores, getCurrentConversationMeta]);
 
   const handleChangeThemeFromPalette = useCallback(
     (nextTheme: SettingsData['preferences']['theme']) => {
@@ -729,7 +722,6 @@ function LiveApp() {
             onStopCurrent={composerAndCards.handleStopCurrent}
             onStopTask={composerAndCards.handleStopTask}
             onStopAll={composerAndCards.handleStopAll}
-            onCompact={turnOverAndCompact.handleCompact}
             onPrepareTurnOver={turnOverAndCompact.handlePrepareTurnOver}
             onConfirmTurnOver={turnOverAndCompact.handleConfirmTurnOver}
             onCancelTurnOver={turnOverAndCompact.handleCancelTurnOver}
@@ -754,7 +746,6 @@ function LiveApp() {
             activeApp={app}
             activeTheme={activeTheme}
             busy={busy}
-            lifecycleBusy={convLocal.lifecycleBusy}
             hasRunningTasks={runningTasks.length > 0}
             onExecuteSlashCommand={
               slashAndBtw.handleExecuteSlashCommandFromPalette
@@ -769,14 +760,6 @@ function LiveApp() {
             onOpenSettings={() => shellActions.handleOpenSettings()}
             onEnterMiniApp={shellActions.enter}
             onChangeTheme={handleChangeThemeFromPalette}
-            onCompact={
-              hasRealtime
-                ? () => void turnOverAndCompact.handleCompact()
-                : undefined
-            }
-            onTurnOver={
-              hasRealtime ? handleTriggerTurnOverFromPalette : undefined
-            }
             onChooseAndGrantFolder={() =>
               void shellActions.handleChooseAndGrantFolder()
             }

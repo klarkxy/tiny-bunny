@@ -90,7 +90,7 @@ export function useTurnOverAndCompact({
     stores.conversation.setTurnOverError(targetKey, undefined);
     const realtime = liveBridge.realtime;
     if (!realtime) {
-      const message = `当前${SERVICE_NAME}暂不支持两步确认翻篇。`;
+      const message = `当前${SERVICE_NAME}暂不支持开始新对话。`;
       stores.conversation.setTurnOverError(targetKey, message);
       notify(message);
       return undefined;
@@ -103,14 +103,11 @@ export function useTurnOverAndCompact({
       const confirmation = await realtime.prepareTurnOver(targetConversationId);
       stores.conversation.setTurnOverConfirmation(targetKey, confirmation);
       return confirmation;
-    } catch (err) {
+    } catch {
       stores.conversation.setTurnOverConfirmation(targetKey, undefined);
-      const message = formatUserFacingError(
-        err,
-        '准备翻篇失败，原有对话已保留。',
-      );
+      const message = '暂时无法开始新对话，当前内容已保留，请稍后重试。';
       stores.conversation.setTurnOverError(targetKey, message);
-      notify('准备翻篇失败，已保留当前内容');
+      notify(message);
       return undefined;
     } finally {
       stores.conversation.setLifecycleBusy(targetKey, false);
@@ -142,28 +139,27 @@ export function useTurnOverAndCompact({
         !stored ||
         stored.confirmationId !== expectedConfirmation.confirmationId
       ) {
-        const message = '翻篇确认已失效，请重新点击「翻篇」确认。';
+        const message = '确认已失效，请重新确认。';
         stores.conversation.setTurnOverError(targetKey, message);
-        notify('翻篇确认已失效，请重新确认');
+        notify(message);
         return undefined;
       }
       if (expectedConfirmation.segmentId !== currentSegmentId) {
-        const message = '当前页面已切换到新段，请重新点击「翻篇」确认。';
+        const message = formatTurnOverFailure('stale-segment');
         stores.conversation.setTurnOverError(targetKey, message);
-        notify('页面已换段，请重新确认翻篇');
+        notify(message);
         return undefined;
       }
       if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
-        const message =
-          '翻篇确认已过期，已为你保留当前内容，请重新点击「翻篇」确认。';
+        const message = formatTurnOverFailure('confirmation-expired');
         stores.conversation.setTurnOverError(targetKey, message);
-        notify('翻篇确认已过期，请重新确认');
+        notify(message);
         return undefined;
       }
 
       const realtime = liveBridge.realtime;
       if (!realtime) {
-        const message = `当前${SERVICE_NAME}暂不支持两步确认翻篇。`;
+        const message = `当前${SERVICE_NAME}暂不支持开始新对话。`;
         stores.conversation.setTurnOverError(targetKey, message);
         notify(message);
         return undefined;
@@ -191,18 +187,20 @@ export function useTurnOverAndCompact({
               .catch(() => undefined);
           }
           notify(
-            hadMessages
-              ? '已归档原话和最终答复，翻到新的一页'
-              : '已翻到新的一页',
+            targetAppId
+              ? '已应用插件更改并开始新对话'
+              : hadMessages
+                ? '已归档原话和最终答复，翻到新的一页'
+                : '已翻到新的一页',
           );
         } else {
           const message = formatTurnOverFailure(result.code);
           stores.conversation.setTurnOverError(targetKey, message);
-          notify('翻篇未完成，已为你保留当前内容');
+          notify(message);
         }
         return result;
       } catch {
-        notify('翻篇响应超时或连接中断，正在核实页面状态…');
+        notify('响应超时或连接中断，正在核实是否已开始新对话…');
         try {
           const [freshSnapshot, freshQueue] = await Promise.all([
             liveBridge.getSnapshot(),
@@ -233,16 +231,16 @@ export function useTurnOverAndCompact({
             verifiedSegmentId !== expectedConfirmation.segmentId
           ) {
             void stores.history.refreshLatest(liveBridge, stores.shell);
-            notify('已核实：翻篇已完成并开启新的一页');
+            notify('已开始新对话');
           } else {
-            const message = '翻篇未完成，已核实原对话仍在当前页，可稍后重试。';
+            const message = '未能开始新对话，原对话已保留，可稍后重试。';
             stores.conversation.setTurnOverError(targetKey, message);
-            notify('已核实：翻篇未完成，当前内容仍在');
+            notify(message);
           }
         } catch {
-          const message = `与${SERVICE_NAME}连接中断，暂无法确认翻篇结果，请恢复连接后核对当前页面。`;
+          const message = `与${SERVICE_NAME}连接中断，请恢复连接后核对是否已开始新对话。`;
           stores.conversation.setTurnOverError(targetKey, message);
-          notify('连接中断，暂无法确认翻篇结果');
+          notify(message);
         }
         return undefined;
       } finally {

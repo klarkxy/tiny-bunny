@@ -40,6 +40,7 @@ import {
   PureHistoryStore,
   sanitizeHistoryEntry,
 } from './history/index.js';
+import type { LocalRuntimeHostToolContributor } from './runtime-host.js';
 import { renameWithRetry } from './server/event-log.js';
 import {
   CoreEventLog,
@@ -55,6 +56,143 @@ import {
   TinyBunnyCoreEngine,
 } from './server/index.js';
 import { HttpError } from './server/validation.js';
+
+async function verifyOwnChatAfterReset(engine: TinyBunnyCoreEngine) {
+  await engine.waitForIdle();
+  const internal = engine as unknown as {
+    bunnyMainSessionId?: string;
+    bunnyAgentName?: string;
+    state: { bunnySegmentProjectId?: string | null };
+    createComposedHostToolContributor(): LocalRuntimeHostToolContributor;
+  };
+  const contribute = internal.createComposedHostToolContributor();
+  const root = {
+    sessionId: 'owner',
+    agentName: 'bunny',
+    turnId: 'recall',
+    workspaceDir: process.cwd(),
+  };
+  const findTool = async (context: typeof root) =>
+    (await contribute(context)).find(
+      (tool) => tool.def.name === 'read_own_chat',
+    );
+  assert.equal(await findTool(root), undefined);
+  internal.bunnyMainSessionId = root.sessionId;
+  internal.bunnyAgentName = root.agentName;
+  assert.equal(await findTool({ ...root, sessionId: 'worker' }), undefined);
+  assert.equal(await findTool({ ...root, agentName: 'worker' }), undefined);
+  const tool = await findTool(root);
+  assert.ok(tool?.def.ptcDirectOnly);
+  const call = (input: Record<string, unknown>, sessionId = root.sessionId) =>
+    tool.impl.execute(
+      { sessionId, turnId: root.turnId, toolCallId: 'read' } as never,
+      input,
+    );
+  assert.equal((await call({}, 'worker')).isError, true);
+  assert.equal((await call({ projectId: 'other' })).isError, true);
+  assert.equal((await call({ limit: 99 })).isError, true);
+  assert.equal((await call({ cursor: '!bad' })).isError, true);
+  assert.doesNotMatch(
+    JSON.stringify(engine.getSnapshot().state.bunny.messages),
+    /KeepThisContextOnFailure|ArchiveOnly/,
+  );
+  assert.match(
+    (await call({ query: 'KeepThisContextOnFailure' })).text,
+    /bunny-seg-1/,
+  );
+
+  const user: HistoryEntry = {
+    id: 'archived-user',
+    segmentId: 'prior',
+    at: '2025-01-01T00:00:00Z',
+    source: { kind: 'bunny' },
+    role: 'user',
+    text: 'ArchiveOnly question',
+    artifacts: [],
+  };
+  const reply: HistoryEntry = {
+    ...user,
+    id: 'archived-reply',
+    role: 'assistant',
+    phase: 'final',
+    text: `ArchiveOnly ${'x'.repeat(4100)} END_OF_REPLY`,
+    at: '2025-01-01T00:00:02Z',
+  };
+  await engine.history.appendEntries([
+    user,
+    reply,
+    {
+      ...user,
+      id: 'mini',
+      source: { kind: 'miniapp', appId: 'draftapp' },
+      text: 'ArchiveOnly PRIVATE',
+    },
+    { ...user, id: 'foreign', projectId: 'other', text: 'ArchiveOnly PRIVATE' },
+    {
+      ...reply,
+      id: 'report',
+      entryKind: 'report',
+      text: 'ArchiveOnly PRIVATE',
+      at: '2025-01-01T00:00:01Z',
+    },
+  ]);
+  const query = 'ArchiveOnly';
+  const first = JSON.parse((await call({ query, limit: 1 })).text);
+  assert.equal(first.totalMatched, 2);
+  const originals = JSON.parse((await call({ query, role: 'user' })).text);
+  assert.equal(originals.totalMatched, 1);
+  assert.equal(originals.items[0].id, user.id);
+  assert.equal((await call({ query, role: 'tool' })).isError, true);
+  const tail = JSON.parse(
+    (await call({ query: 'END_OF_REPLY', role: 'assistant' })).text,
+  );
+  assert.match(tail.items[0].text, /END_OF_REPLY/);
+  assert.ok(tail.items[0].offset > 0);
+  assert.equal(first.items[0].id, reply.id);
+  assert.equal(first.items[0].text.length, 512);
+  assert.ok(first.nextCursor);
+  const next = JSON.parse(
+    (await call({ query, cursor: first.nextCursor })).text,
+  );
+  assert.deepEqual(
+    next.items.map((item: { id: string }) => item.id),
+    [user.id],
+  );
+  const around = reply.id;
+  const context = JSON.parse((await call({ around, radius: 1 })).text);
+  assert.equal(context.before[0].id, user.id);
+  assert.equal(context.entry.nextOffset, 4096);
+  assert.doesNotMatch(
+    JSON.stringify(context),
+    /PRIVATE|END_OF_REPLY|artifacts/,
+  );
+  assert.match(
+    (await call({ around, offset: context.entry.nextOffset })).text,
+    /END_OF_REPLY/,
+  );
+  for (const id of ['mini', 'foreign', 'report']) {
+    assert.equal((await call({ around: id })).isError, true);
+  }
+  internal.state.bunnySegmentProjectId = 'other';
+  assert.equal((await call({ around })).isError, true);
+  assert.match((await call({ query })).text, /PRIVATE/);
+  internal.state.bunnySegmentProjectId = null;
+  assert.equal(await engine.deleteHistoryEntry(around), 1);
+  assert.equal((await call({ around })).isError, true);
+  assert.doesNotMatch((await call({ query })).text, /archived-reply|PRIVATE/);
+  const original = `${'ﬃ'.repeat(600)}ＡＢＣ${'y'.repeat(800)}`;
+  await engine.history.appendEntries([
+    { ...user, id: 'normalized-match', text: original },
+  ]);
+  const normalized = JSON.parse((await call({ query: 'ABC' })).text);
+  const hit = normalized.items.find(
+    (item: HistoryEntry) => item.id === 'normalized-match',
+  );
+  assert.match(hit.text, /ＡＢＣ/);
+  assert.equal(hit.text, original.slice(hit.offset, hit.nextOffset));
+  internal.bunnyMainSessionId = 'rotated';
+  assert.equal((await call({ query })).isError, true);
+}
 
 interface RawHttpResult {
   readonly status: number;
@@ -4881,6 +5019,10 @@ export async function runM1ServerVerify(
         evts.some(
           (e) => e.type === 'segment.changed' && e.segmentId === 'bunny-seg-2',
         ),
+      );
+      await verifyOwnChatAfterReset(p0LifecycleServer.engine);
+      pass(
+        'read_own_chat archive recall after reset, pagination, isolation and deletion verified',
       );
       pass(
         'P0 compaction vs confirmed turn-over (bunny_user_reset, receipt TTL & failure rollback preserving draft/queue) verified',

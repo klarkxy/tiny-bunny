@@ -138,6 +138,7 @@ import {
   sanitizeHistoryEntry,
   sanitizePureHistoryText,
 } from '../history/pure-history-store.js';
+import { createOwnChatContributor } from '../history/read-own-chat.js';
 import {
   MiniAppAgentGateway,
   MiniAppAgentOutcomeUnknownError,
@@ -3038,13 +3039,23 @@ export class TinyBunnyCoreEngine {
     CreateLocalRuntimeHostOptions['hostToolContributor']
   > {
     const swarmContributor = this.swarm.createHostToolContributor();
+    const historyContributor = createOwnChatContributor(
+      this.history,
+      (sessionId, agentName) =>
+        !this.closed &&
+        sessionId === this.bunnyMainSessionId &&
+        agentName === this.bunnyAgentName,
+      () =>
+        this.resolveExposedSegmentProjectId({ kind: 'bunny' }) ?? '__default__',
+    );
     const customContributor = this.hostToolContributor;
     return async (context) => {
       const swarmTools = await swarmContributor(context);
       const customTools = customContributor
         ? await customContributor(context)
         : [];
-      return [...swarmTools, ...customTools];
+      const historyTools = await historyContributor(context);
+      return [...swarmTools, ...historyTools, ...customTools];
     };
   }
 
@@ -7433,7 +7444,8 @@ export class TinyBunnyCoreEngine {
 
   getSettings(): Settings {
     const base = this.settings.getSettings();
-    const providers = this.cliAccount.getUnifiedProviderStatuses();
+    const catalog = this.cliAccount.getRunnableCliModelCatalog();
+    const providers = this.cliAccount.getUnifiedProviderStatuses(catalog);
     const projectedPlugins = this.cliExtensions.getProjectedPluginConnections();
     const projectedPluginIds = new Set(projectedPlugins.map((c) => c.id));
     const standaloneConnections = base.connections.filter(
@@ -7448,6 +7460,7 @@ export class TinyBunnyCoreEngine {
       models: {
         ...base.models,
         providers,
+        ...(catalog.defaultModel && { fallbackModel: catalog.defaultModel }),
       },
       connections: [...standaloneConnections, ...projectedPlugins],
     };
