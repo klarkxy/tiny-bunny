@@ -165,19 +165,35 @@ export function CommandSeparator({
   );
 }
 
+export interface CommandItemProps
+  extends ComponentProps<typeof CommandPrimitive.Item> {
+  readonly current?: boolean;
+  readonly currentLabel?: string;
+}
+
 export function CommandItem({
   className,
+  current = false,
+  currentLabel = '当前已选',
+  children,
+  'aria-current': ariaCurrent,
   ...props
-}: ComponentProps<typeof CommandPrimitive.Item>) {
+}: CommandItemProps) {
   return (
     <CommandPrimitive.Item
       data-slot="command-item"
+      aria-current={ariaCurrent ?? (current ? 'true' : undefined)}
       className={cn(
         "relative flex cursor-pointer select-none items-center gap-2 rounded-[9px] px-2.5 py-2 text-[13px] text-foreground outline-none transition-colors data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-45 data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
         className,
       )}
       {...props}
-    />
+    >
+      {children}
+      {current && currentLabel ? (
+        <span className="sr-only">{currentLabel}</span>
+      ) : null}
+    </CommandPrimitive.Item>
   );
 }
 

@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type {
   BunnyBridge,
   CliAccountBridge,
@@ -11,7 +14,7 @@ import type {
   Task,
 } from '@tiny-bunny/shared-contract';
 import { mockSettings, mockShell } from '@tiny-bunny/shared-contract/mock-data';
-import { act, useState } from 'react';
+import { act, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Composer, FeedRow } from '../Chat';
@@ -2893,4 +2896,475 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
     delete win.tinyBunny;
     delete win.tinyBunnyShell;
   });
+
+  it('provides accessible labels, error linkage, and keyboard-scrollable regions in AgentConfirmationCard and AgentToolCard', async () => {
+    const resolveCard = vi.fn();
+    const permissionCard: InlineCard = {
+      id: 'perm-scroll-1',
+      kind: 'permission',
+      state: 'pending',
+      at: '10:00',
+      source: { kind: 'worker', taskId: 'task-1' },
+      requester: 'Shell',
+      action: '执行命令',
+      target: 'npm run build --filter @tiny-bunny/renderer '.repeat(8),
+      items: ['packages/renderer/src/a.ts', 'packages/renderer/src/b.ts'],
+      reason: '需要构建渲染层产物',
+    };
+    const questionCard: InlineCard = {
+      id: 'q-a11y-1',
+      kind: 'question',
+      state: 'pending',
+      at: '10:01',
+      source: { kind: 'worker', taskId: 'task-1' },
+      requester: '助手',
+      action: '补充信息',
+      target: '确认参数',
+      questions: [
+        {
+          id: 'branch',
+          kind: 'text',
+          prompt: '目标分支名',
+          placeholder: 'main',
+          required: true,
+        },
+        {
+          id: 'checks',
+          kind: 'multiple',
+          prompt: '需要执行的检查',
+          required: true,
+          options: [
+            { id: 'lint', label: 'Lint' },
+            { id: 'test', label: 'Test' },
+          ],
+        },
+      ],
+    };
+
+    const root = createRoot(container as unknown as Element);
+    act(() => {
+      root.render(
+        <MotionRoot>
+          <AgentConfirmationCard card={permissionCard} resolve={resolveCard} />
+          <AgentConfirmationCard card={questionCard} resolve={resolveCard} />
+          <AgentToolCard
+            name="read_file"
+            status="running"
+            defaultOpen
+            input={'{"path":"packages/renderer/src/App.tsx"}'}
+            output={'line 1\nline 2\nline 3'}
+          />
+          <AgentPlanCard
+            title="构建检查"
+            state="running"
+            defaultStepsOpen
+            steps={[
+              { id: 's1', title: '运行单测', status: 'running' },
+              { id: 's2', title: '取消旧任务', status: 'cancelling' },
+            ]}
+          />
+        </MotionRoot>,
+      );
+    });
+
+    // 1. AgentConfirmationCard scrollable target & items
+    const targetRegion = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('data-slot') === 'agent-confirmation-target',
+      )[0],
+      'targetRegion',
+    );
+    expect(targetRegion.getAttribute('tabindex')).toBe('0');
+    expect(targetRegion.getAttribute('role')).toBe('region');
+    expect(targetRegion.getAttribute('aria-label')).toBeTruthy();
+
+    const itemsRegion = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('data-slot') === 'agent-confirmation-items',
+      )[0],
+      'itemsRegion',
+    );
+    expect(itemsRegion.tagName).toBe('UL');
+    expect(itemsRegion.getAttribute('tabindex')).toBe('0');
+    expect(itemsRegion.getAttribute('role')).toBeNull();
+    expect(itemsRegion.getAttribute('aria-label')).toBeTruthy();
+
+    // 2. AgentConfirmationCard text input aria-labelledby -> legend
+    const textInput = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'INPUT' && el.getAttribute('name') === 'branch',
+      )[0],
+      'textInput',
+    );
+    const labelledById = textInput.getAttribute('aria-labelledby');
+    expect(labelledById).toBeTruthy();
+    const legend = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'LEGEND' && el.getAttribute('id') === labelledById,
+      )[0],
+      'legend',
+    );
+    expect(legend.textContent).toContain('目标分支名');
+
+    // 3. Submitting with empty required multi-select links fieldset -> alert and moves focus
+    const form = must(
+      findElements(container, (el) => el.tagName === 'FORM')[0],
+      'questionForm',
+    );
+    const OriginalFormData = globalThis.FormData;
+    class FakeFormData {
+      private entries = new Map<string, string[]>();
+      constructor(formEl?: unknown) {
+        if (formEl && typeof formEl === 'object' && 'childNodes' in formEl) {
+          for (const input of findElements(
+            formEl as Phase2Element,
+            (el) => el.tagName === 'INPUT',
+          )) {
+            const name = input.getAttribute('name');
+            if (!name) continue;
+            const type = input.getAttribute('type');
+            if ((type === 'checkbox' || type === 'radio') && !input.checked)
+              continue;
+            const existing = this.entries.get(name) ?? [];
+            existing.push(input.value);
+            this.entries.set(name, existing);
+          }
+        }
+      }
+      has(name: string): boolean {
+        return this.entries.has(name);
+      }
+      get(name: string): string | null {
+        return this.entries.get(name)?.[0] ?? null;
+      }
+      getAll(name: string): string[] {
+        return this.entries.get(name) ?? [];
+      }
+    }
+    globalThis.FormData = FakeFormData as unknown as typeof FormData;
+    try {
+      act(() => {
+        form.dispatchEvent({ type: 'submit', bubbles: true, cancelable: true });
+      });
+    } finally {
+      globalThis.FormData = OriginalFormData;
+    }
+    const alertEl = must(
+      findElements(container, (el) => el.getAttribute('role') === 'alert')[0],
+      'validationAlert',
+    );
+    const alertId = alertEl.getAttribute('id');
+    expect(alertId).toBeTruthy();
+    expect(alertEl.textContent).toContain('需要执行的检查');
+
+    const invalidFieldset = must(
+      findElements(
+        form,
+        (el) =>
+          el.tagName === 'FIELDSET' &&
+          el.getAttribute('aria-invalid') === 'true',
+      )[0],
+      'invalidFieldset',
+    );
+    expect(invalidFieldset.getAttribute('aria-describedby')).toBe(alertId);
+    expect(doc.activeElement).toBe(invalidFieldset);
+
+    // 4. AgentToolCard scrollable input/output <pre> regions
+    const preRegions = findElements(container, (el) => el.tagName === 'PRE');
+    expect(preRegions).toHaveLength(2);
+    for (const pre of preRegions) {
+      expect(pre.getAttribute('tabindex')).toBe('0');
+      expect(pre.getAttribute('role')).toBe('region');
+      expect(pre.getAttribute('aria-label')).toBeTruthy();
+    }
+
+    // 5. AgentToolCard & AgentPlanCard spinners are gated with motion-safe:animate-spin
+    const spinnerSvgs = findElements(container, (el) => {
+      const cls = el.getAttribute('class') ?? '';
+      return cls.includes('animate-spin');
+    });
+    expect(spinnerSvgs.length).toBeGreaterThanOrEqual(3);
+    for (const svg of spinnerSvgs) {
+      const classes = (svg.getAttribute('class') ?? '').split(/\s+/);
+      expect(classes).toContain('motion-safe:animate-spin');
+      expect(classes).not.toContain('animate-spin');
+    }
+
+    // 6. style.css has prefers-reduced-motion: reduce rule disabling .animate-spin
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const styleCss = readFileSync(resolve(testDir, '../style.css'), 'utf8');
+    expect(styleCss).toMatch(
+      /@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)\s*\{[\s\S]*?\.animate-spin\s*\{[\s\S]*?animation:\s*none/,
+    );
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it('restores keyboard focus in AgentQueueBar on Escape, Cancel, Save, and Delete and marks action icons aria-hidden', async () => {
+    const initialQueue: QueuedMessage[] = [
+      {
+        id: 'q-1',
+        text: '第一条排队消息',
+        enqueuedAt: '10:00',
+        attachments: [],
+        folders: [],
+      },
+      {
+        id: 'q-2',
+        text: '第二条排队消息',
+        enqueuedAt: '10:01',
+        attachments: [],
+        folders: [],
+      },
+    ];
+
+    const root = createRoot(container as unknown as Element);
+    act(() => {
+      root.render(<QueueFocusHarness initialQueue={initialQueue} />);
+    });
+
+    const toggleBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.getAttribute('class')?.includes('queue-strip-toggle') ?? false,
+      )[0],
+      'queueToggleBtn',
+    );
+    act(() => {
+      toggleBtn.click();
+    });
+
+    // Decorative icons inside queue-actions must have aria-hidden="true"
+    const actionIcons = findElements(
+      container,
+      (el) =>
+        el.tagName === 'SVG' &&
+        el.parentElement?.parentElement
+          ?.getAttribute('class')
+          ?.includes('queue-actions') === true,
+    );
+    expect(actionIcons.length).toBeGreaterThanOrEqual(4);
+    for (const icon of actionIcons) {
+      expect(icon.getAttribute('aria-hidden')).toBe('true');
+    }
+
+    // 1. Enter edit mode on first item, press Escape -> focus returns to its Edit button
+    const getEditButtons = () =>
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' &&
+          el.getAttribute('aria-label') === '编辑排队消息',
+      );
+    act(() => {
+      getEditButtons()[0]?.click();
+    });
+    const editTextarea = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'TEXTAREA' &&
+          el.getAttribute('aria-label') === '编辑排队消息',
+      )[0],
+      'editTextarea',
+    );
+    expect(doc.activeElement?.getAttribute('aria-label')).toBe('编辑排队消息');
+    expect(doc.activeElement === editTextarea).toBe(true);
+    act(() => {
+      editTextarea.dispatchEvent({
+        type: 'keydown',
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+    });
+    expect(doc.activeElement?.getAttribute('aria-label')).toBe('编辑排队消息');
+    expect(doc.activeElement === getEditButtons()[0]).toBe(true);
+
+    // 2. Enter edit mode, click Cancel -> focus returns to its Edit button
+    act(() => {
+      getEditButtons()[0]?.click();
+    });
+    const cancelBtn = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '取消',
+      )[0],
+      'cancelBtn',
+    );
+    act(() => {
+      cancelBtn.click();
+    });
+    expect(doc.activeElement?.getAttribute('aria-label')).toBe('编辑排队消息');
+    expect(doc.activeElement === getEditButtons()[0]).toBe(true);
+
+    // 3. Enter edit mode, click Save -> focus returns to its Edit button
+    act(() => {
+      getEditButtons()[0]?.click();
+    });
+    const saveBtn = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '保存',
+      )[0],
+      'saveBtn',
+    );
+    await act(async () => {
+      saveBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(doc.activeElement?.getAttribute('aria-label')).toBe('编辑排队消息');
+    expect(doc.activeElement === getEditButtons()[0]).toBe(true);
+
+    // 4. Delete first item -> focus moves to remaining item's delete button (never body or exiting node)
+    const getDeleteButtons = () =>
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' &&
+          el.getAttribute('aria-label') === '删除排队消息',
+      );
+    const firstDeleteBtn = must(getDeleteButtons()[0], 'firstDeleteBtn');
+    const secondDeleteBtn = must(getDeleteButtons()[1], 'secondDeleteBtn');
+    await act(async () => {
+      firstDeleteBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect({
+      tag: doc.activeElement?.tagName,
+      cls: doc.activeElement?.getAttribute('class'),
+      label: doc.activeElement?.getAttribute('aria-label'),
+      secondConnected: secondDeleteBtn.isConnected,
+      secondDisabled: secondDeleteBtn.disabled,
+    }).toEqual({
+      tag: 'BUTTON',
+      cls: 'icon-xs',
+      label: '删除排队消息',
+      secondConnected: true,
+      secondDisabled: false,
+    });
+    expect(doc.activeElement === secondDeleteBtn).toBe(true);
+
+    // 5. Delete last item -> queue empties, focus moves to fallback composer textarea (never body)
+    const fallbackTextarea = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'TEXTAREA' &&
+          el.getAttribute('aria-label') === '输入消息',
+      )[0],
+      'fallbackTextarea',
+    );
+    await act(async () => {
+      secondDeleteBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(doc.activeElement?.getAttribute('aria-label')).toBe('输入消息');
+    expect(doc.activeElement === fallbackTextarea).toBe(true);
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it('exposes active theme via aria-current="true" and .sr-only text in CommandPalette without aria-checked', () => {
+    const portalLayer = doc.createElement('div');
+    doc.body.appendChild(portalLayer);
+    const root = createRoot(container as unknown as Element);
+
+    act(() => {
+      root.render(
+        <MotionRoot>
+          <CommandPalette
+            open
+            onOpenChange={() => {}}
+            slashCommands={[]}
+            miniapps={[]}
+            container={portalLayer as unknown as HTMLElement}
+            activeTheme="dark"
+            onChangeTheme={() => {}}
+            onNavigateChat={() => {}}
+            onOpenBoard={() => {}}
+            onOpenSettings={() => {}}
+            onOpenHistory={() => {}}
+            onOpenUsage={() => {}}
+            onEnterMiniApp={() => {}}
+          />
+        </MotionRoot>,
+      );
+    });
+
+    const themeItems = findElements(
+      portalLayer,
+      (el) =>
+        el.hasAttribute('cmdk-item') && el.textContent.includes('切换主题：'),
+    );
+    expect(themeItems).toHaveLength(3);
+
+    const darkItem = must(
+      themeItems.find((el) => el.textContent.includes('切换主题：夜梅')),
+      'darkItem',
+    );
+    const lightItem = must(
+      themeItems.find((el) => el.textContent.includes('切换主题：暖白')),
+      'lightItem',
+    );
+
+    expect(darkItem.getAttribute('aria-current')).toBe('true');
+    expect(darkItem.getAttribute('aria-checked')).toBeNull();
+    const srOnly = must(
+      findElements(darkItem, (el) =>
+        (el.getAttribute('class') ?? '').split(/\s+/).includes('sr-only'),
+      )[0],
+      'srOnlyThemeStatus',
+    );
+    expect(srOnly.textContent).toBe('当前主题');
+
+    expect(lightItem.getAttribute('aria-current')).toBeNull();
+    expect(lightItem.getAttribute('aria-checked')).toBeNull();
+
+    act(() => {
+      root.unmount();
+    });
+    portalLayer.parentNode?.removeChild(portalLayer);
+  });
 });
+
+function QueueFocusHarness({
+  initialQueue,
+}: {
+  readonly initialQueue: readonly QueuedMessage[];
+}) {
+  const [items, setItems] = useState<QueuedMessage[]>([...initialQueue]);
+  const fallbackRef = useRef<HTMLTextAreaElement>(null);
+  return (
+    <MotionRoot>
+      <AgentQueueBar
+        queue={items}
+        onEditQueued={async (id, text) => {
+          setItems((prev) =>
+            prev.map((entry) => (entry.id === id ? { ...entry, text } : entry)),
+          );
+          return true;
+        }}
+        onReorderQueued={async () => {}}
+        onDeleteQueued={async (id) => {
+          setItems((prev) => prev.filter((entry) => entry.id !== id));
+        }}
+        fallbackFocusRef={fallbackRef}
+      />
+      <textarea ref={fallbackRef} aria-label="输入消息" />
+    </MotionRoot>
+  );
+}

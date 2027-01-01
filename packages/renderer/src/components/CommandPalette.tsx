@@ -307,6 +307,8 @@ export function CommandPalette({
           <CommandItem
             value="theme:light 外观 暖白 浅色 light"
             keywords={['theme', 'light', '暖白', '浅色']}
+            current={activeTheme === 'light'}
+            currentLabel="当前主题"
             onSelect={() => runAndClose(() => onChangeTheme('light'))}
           >
             <Sun aria-hidden="true" />
@@ -318,6 +320,8 @@ export function CommandPalette({
           <CommandItem
             value="theme:dark 外观 夜梅 深色 dark"
             keywords={['theme', 'dark', '夜梅', '深色']}
+            current={activeTheme === 'dark'}
+            currentLabel="当前主题"
             onSelect={() => runAndClose(() => onChangeTheme('dark'))}
           >
             <Moon aria-hidden="true" />
@@ -329,6 +333,8 @@ export function CommandPalette({
           <CommandItem
             value="theme:system 外观 跟随系统 system"
             keywords={['theme', 'system', '跟随系统']}
+            current={activeTheme === 'system'}
+            currentLabel="当前主题"
             onSelect={() => runAndClose(() => onChangeTheme('system'))}
           >
             <Monitor aria-hidden="true" />

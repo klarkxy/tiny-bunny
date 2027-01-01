@@ -8,6 +8,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { type ReactNode, useState } from 'react';
+import { ScrollableRegion } from '@/AccessiblePrimitives';
 import { Badge, type BadgeProps } from '@/components/ui/badge';
 import {
   Collapsible,
@@ -36,7 +37,7 @@ function ToolStatusIcon({ status }: { readonly status: AgentToolStatus }) {
     case 'running':
       return (
         <Loader2
-          className="size-3.5 shrink-0 animate-spin text-primary"
+          className="size-3.5 shrink-0 motion-safe:animate-spin text-primary"
           aria-hidden="true"
         />
       );
@@ -182,9 +183,13 @@ export function AgentToolCard({
               <span className="text-[11px] font-medium text-muted-foreground">
                 输入参数
               </span>
-              <pre className="max-h-36 overflow-auto rounded-[8px] border border-border bg-card px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-foreground">
+              <ScrollableRegion
+                as="pre"
+                label={`${name} 输入参数`}
+                className="max-h-36 overflow-auto rounded-[8px] border border-border bg-card px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-foreground"
+              >
                 {input}
-              </pre>
+              </ScrollableRegion>
             </div>
           )}
           {output && (
@@ -203,9 +208,13 @@ export function AgentToolCard({
                   value={output}
                 />
               ) : (
-                <pre className="max-h-48 overflow-auto rounded-[8px] border border-border bg-card px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-foreground">
+                <ScrollableRegion
+                  as="pre"
+                  label={outputAriaLabel ?? `${name} 执行输出`}
+                  className="max-h-48 overflow-auto rounded-[8px] border border-border bg-card px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-foreground"
+                >
                   {output}
-                </pre>
+                </ScrollableRegion>
               )}
             </div>
           )}

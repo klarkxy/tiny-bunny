@@ -765,6 +765,7 @@ export const Composer = memo(function Composer({
         onEditQueued={onEditQueued}
         onReorderQueued={onReorderQueued}
         onDeleteQueued={onDeleteQueued}
+        fallbackFocusRef={textareaRef}
       />
 
       <div className={`composer ${drag ? 'drag' : ''}`}>

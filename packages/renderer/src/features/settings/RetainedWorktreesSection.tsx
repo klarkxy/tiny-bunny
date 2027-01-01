@@ -125,7 +125,7 @@ export function RetainedWorktreesSection({
           onClick={() => void loadWorktrees()}
         >
           <RefreshCw
-            className={cn('size-3', loading && 'animate-spin')}
+            className={cn('size-3', loading && 'motion-safe:animate-spin')}
             aria-hidden="true"
           />
           <span>{loading ? '刷新中…' : '刷新'}</span>

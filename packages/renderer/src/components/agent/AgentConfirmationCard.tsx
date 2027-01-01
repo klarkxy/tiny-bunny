@@ -6,7 +6,11 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import { HelpCircle, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { m } from 'motion/react';
-import { useState } from 'react';
+import { useId, useRef, useState } from 'react';
+import {
+  ScrollableRegion,
+  useCollectionFocusRestore,
+} from '@/AccessiblePrimitives';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -62,6 +66,13 @@ export function AgentConfirmationCard({
   submitting = false,
 }: AgentConfirmationCardProps) {
   const [error, setError] = useState('');
+  const [invalidQuestionId, setInvalidQuestionId] = useState<string | null>(
+    null,
+  );
+  const formId = useId();
+  const errorId = `${formId}-error`;
+  const fieldsetRefs = useRef(new Map<string, HTMLFieldSetElement>());
+  const { scheduleFocusRestore } = useCollectionFocusRestore(invalidQuestionId);
   const risk = inferPermissionRisk(card);
 
   return (
@@ -116,17 +127,21 @@ export function AgentConfirmationCard({
       </div>
 
       {card.target && (
-        <div
+        <ScrollableRegion
+          as="div"
           data-slot="agent-confirmation-target"
+          label="操作目标详情"
           className="max-h-28 overflow-y-auto rounded-[10px] border border-border bg-secondary/70 px-2.5 py-1.5 font-mono text-[11.5px] leading-relaxed break-all whitespace-pre-wrap text-foreground"
         >
           {card.target}
-        </div>
+        </ScrollableRegion>
       )}
 
       {card.items && card.items.length > 0 && (
-        <ul
+        <ScrollableRegion
+          as="ul"
           data-slot="agent-confirmation-items"
+          label="涉及项目列表"
           className="m-0 flex max-h-36 flex-col gap-1 overflow-y-auto rounded-[10px] border border-border bg-background/70 px-2.5 py-2 text-xs text-foreground"
         >
           {(() => {
@@ -144,7 +159,7 @@ export function AgentConfirmationCard({
               );
             });
           })()}
-        </ul>
+        </ScrollableRegion>
       )}
 
       {card.kind === 'permission' ? (
@@ -197,7 +212,10 @@ export function AgentConfirmationCard({
         </div>
       ) : (
         <form
-          onChange={() => setError('')}
+          onChange={() => {
+            setError('');
+            setInvalidQuestionId(null);
+          }}
           onSubmit={(event) => {
             event.preventDefault();
             const data = new FormData(event.currentTarget);
@@ -205,9 +223,12 @@ export function AgentConfirmationCard({
               (q) => q.kind === 'multiple' && q.required && !data.has(q.id),
             );
             if (missing) {
+              setInvalidQuestionId(missing.id);
               setError(`「${missing.prompt}」请至少选择一项。`);
+              scheduleFocusRestore(() => fieldsetRefs.current.get(missing.id));
               return;
             }
+            setInvalidQuestionId(null);
             const structured: Answer[] = [];
             for (const q of card.questions) {
               if (q.kind === 'text') {
@@ -260,35 +281,53 @@ export function AgentConfirmationCard({
             });
           }}
         >
-          {card.questions.map((q) => (
-            <fieldset key={q.id}>
-              <legend>
-                {q.prompt}
-                {q.required ? '' : '（选填）'}
-              </legend>
-              {q.kind === 'text' ? (
-                <input
-                  name={q.id}
-                  placeholder={q.placeholder}
-                  required={q.required}
-                />
-              ) : (
-                q.options.map((o) => (
-                  <label key={o.id}>
-                    <input
-                      type={q.kind === 'single' ? 'radio' : 'checkbox'}
-                      name={q.id}
-                      value={o.label}
-                      required={q.kind === 'single' && q.required}
-                    />
-                    {o.label}
-                  </label>
-                ))
-              )}
-            </fieldset>
-          ))}
+          {card.questions.map((q) => {
+            const legendId = `${formId}-q-${q.id}-legend`;
+            const isInvalid = invalidQuestionId === q.id;
+            return (
+              <fieldset
+                key={q.id}
+                ref={(el) => {
+                  if (el) fieldsetRefs.current.set(q.id, el);
+                  else fieldsetRefs.current.delete(q.id);
+                }}
+                tabIndex={isInvalid ? -1 : undefined}
+                aria-invalid={isInvalid ? 'true' : undefined}
+                aria-describedby={isInvalid ? errorId : undefined}
+              >
+                <legend id={legendId}>
+                  {q.prompt}
+                  {q.required ? '' : '（选填）'}
+                </legend>
+                {q.kind === 'text' ? (
+                  <input
+                    name={q.id}
+                    placeholder={q.placeholder}
+                    required={q.required}
+                    aria-labelledby={legendId}
+                  />
+                ) : (
+                  q.options.map((o) => (
+                    <label key={o.id}>
+                      <input
+                        type={q.kind === 'single' ? 'radio' : 'checkbox'}
+                        name={q.id}
+                        value={o.label}
+                        required={q.kind === 'single' && q.required}
+                      />
+                      {o.label}
+                    </label>
+                  ))
+                )}
+              </fieldset>
+            );
+          })}
           {error && (
-            <p role="alert" className="mt-1.5 text-xs text-destructive">
+            <p
+              id={errorId}
+              role="alert"
+              className="mt-1.5 text-xs text-destructive"
+            >
               {error}
             </p>
           )}

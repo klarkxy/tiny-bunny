@@ -1,7 +1,14 @@
 import { Check } from 'lucide-react';
-import type { CSSProperties, KeyboardEvent, ReactNode, RefObject } from 'react';
-import { useCallback, useEffect, useId, useRef } from 'react';
+import type {
+  CSSProperties,
+  HTMLAttributes,
+  KeyboardEvent,
+  ReactNode,
+  RefObject,
+} from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { MotionTabPill } from './lib/motion';
+import { cn } from './lib/utils';
 
 export function getAccessibleTabId(idPrefix: string, value: string): string {
   return `${idPrefix}-tab-${value}`;
@@ -199,6 +206,42 @@ export function LiveStatusRegion({
   );
 }
 
+export type ScrollableRegionElement = 'div' | 'pre' | 'ul';
+
+export interface ScrollableRegionProps
+  extends Omit<HTMLAttributes<HTMLElement>, 'aria-label'> {
+  readonly as?: ScrollableRegionElement;
+  readonly label: string;
+  readonly children?: ReactNode;
+}
+
+export function ScrollableRegion({
+  as = 'div',
+  label,
+  className,
+  tabIndex = 0,
+  role,
+  children,
+  ...rest
+}: ScrollableRegionProps) {
+  const Tag = as;
+  const resolvedRole = role ?? (as === 'ul' ? undefined : 'region');
+  const focusRingClass =
+    'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring';
+
+  return (
+    <Tag
+      role={resolvedRole}
+      aria-label={label}
+      tabIndex={tabIndex}
+      className={cn(focusRingClass, className)}
+      {...rest}
+    >
+      {children}
+    </Tag>
+  );
+}
+
 export interface UseViewFocusRestoreOptions {
   readonly active: boolean;
   readonly targetRef: RefObject<HTMLElement | null>;
@@ -206,7 +249,9 @@ export interface UseViewFocusRestoreOptions {
   readonly resolveTrigger?: () => HTMLElement | null;
 }
 
-function focusElementSafely(element: HTMLElement | null | undefined): boolean {
+export function focusElementSafely(
+  element: HTMLElement | null | undefined,
+): boolean {
   if (!element) return false;
   if (typeof element.isConnected === 'boolean' && !element.isConnected)
     return false;
@@ -221,6 +266,87 @@ function focusElementSafely(element: HTMLElement | null | undefined): boolean {
     return doc.activeElement === element;
   }
   return true;
+}
+
+export type FocusTargetResolver = () =>
+  | HTMLElement
+  | null
+  | undefined
+  | readonly (HTMLElement | null | undefined)[];
+
+function focusFirstAvailableTarget(resolver: FocusTargetResolver): boolean {
+  const resolved = resolver();
+  if (!resolved) return false;
+  if (Array.isArray(resolved)) {
+    for (const candidate of resolved) {
+      if (focusElementSafely(candidate)) return true;
+    }
+    return false;
+  }
+  return focusElementSafely(resolved as HTMLElement);
+}
+
+export function useCollectionFocusRestore(syncKey?: unknown): {
+  readonly scheduleFocusRestore: (resolveTargets: FocusTargetResolver) => void;
+  readonly cancelFocusRestore: () => void;
+} {
+  const pendingResolverRef = useRef<FocusTargetResolver | null>(null);
+  const rafIdRef = useRef<number | null>(null);
+  const [restoreTick, setRestoreTick] = useState(0);
+
+  const cancelPendingFrame = useCallback(() => {
+    if (
+      rafIdRef.current !== null &&
+      typeof cancelAnimationFrame === 'function'
+    ) {
+      cancelAnimationFrame(rafIdRef.current);
+    }
+    rafIdRef.current = null;
+  }, []);
+
+  const cancelFocusRestore = useCallback(() => {
+    pendingResolverRef.current = null;
+    cancelPendingFrame();
+  }, [cancelPendingFrame]);
+
+  const scheduleFocusRestore = useCallback(
+    (resolveTargets: FocusTargetResolver) => {
+      pendingResolverRef.current = resolveTargets;
+      cancelPendingFrame();
+      setRestoreTick((tick) => tick + 1);
+    },
+    [cancelPendingFrame],
+  );
+
+  useEffect(() => {
+    void restoreTick;
+    void syncKey;
+    const resolver = pendingResolverRef.current;
+    if (!resolver) return;
+
+    if (focusFirstAvailableTarget(resolver)) {
+      pendingResolverRef.current = null;
+      return;
+    }
+
+    if (typeof requestAnimationFrame === 'function') {
+      cancelPendingFrame();
+      rafIdRef.current = requestAnimationFrame(() => {
+        rafIdRef.current = null;
+        const currentResolver = pendingResolverRef.current;
+        if (!currentResolver) return;
+        if (focusFirstAvailableTarget(currentResolver)) {
+          pendingResolverRef.current = null;
+        }
+      });
+    }
+
+    return cancelPendingFrame;
+  }, [restoreTick, syncKey, cancelPendingFrame]);
+
+  useEffect(() => cancelFocusRestore, [cancelFocusRestore]);
+
+  return { scheduleFocusRestore, cancelFocusRestore };
 }
 
 export function useViewFocusRestore({

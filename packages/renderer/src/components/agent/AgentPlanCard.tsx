@@ -64,7 +64,7 @@ function PlanStepIcon({ status }: { readonly status: AgentPlanStepStatus }) {
     case 'running':
       return (
         <Loader2
-          className="size-3.5 shrink-0 animate-spin text-primary"
+          className="size-3.5 shrink-0 motion-safe:animate-spin text-primary"
           aria-hidden="true"
         />
       );
@@ -78,7 +78,7 @@ function PlanStepIcon({ status }: { readonly status: AgentPlanStepStatus }) {
     case 'cancelling':
       return (
         <Loader2
-          className="size-3.5 shrink-0 animate-spin text-warning"
+          className="size-3.5 shrink-0 motion-safe:animate-spin text-warning"
           aria-hidden="true"
         />
       );

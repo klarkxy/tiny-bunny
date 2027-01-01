@@ -976,7 +976,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
             onClick={() => void refreshAll()}
           >
             <RefreshCw
-              className={cn('size-3', loading && 'animate-spin')}
+              className={cn('size-3', loading && 'motion-safe:animate-spin')}
               aria-hidden="true"
             />
             <span>刷新</span>
@@ -1787,7 +1787,10 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
             onClick={() => void loadAdapters()}
           >
             <RefreshCw
-              className={cn('size-3', probingAdapters && 'animate-spin')}
+              className={cn(
+                'size-3',
+                probingAdapters && 'motion-safe:animate-spin',
+              )}
               aria-hidden="true"
             />
             <span>{probingAdapters ? '探测中…' : '重新探测'}</span>

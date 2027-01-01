@@ -9,7 +9,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { m } from 'motion/react';
-import { useEffect, useRef, useState } from 'react';
+import { type RefObject, useEffect, useRef, useState } from 'react';
+import { useCollectionFocusRestore } from '@/AccessiblePrimitives';
 import { AnimatedNumber } from '@/components/AnimatedNumber';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -39,6 +40,7 @@ export interface AgentQueueBarProps {
     messageIds: readonly string[],
   ) => Promise<void> | void;
   readonly onDeleteQueued?: (messageId: string) => Promise<void> | void;
+  readonly fallbackFocusRef?: RefObject<HTMLElement | null>;
 }
 
 /**
@@ -53,16 +55,78 @@ export function AgentQueueBar({
   onEditQueued,
   onReorderQueued,
   onDeleteQueued,
+  fallbackFocusRef,
 }: AgentQueueBarProps) {
   const [queueOpen, setQueueOpen] = useState(false);
   const [editingQueueId, setEditingQueueId] = useState<string>();
   const [editingQueueText, setEditingQueueText] = useState('');
   const [busyQueueId, setBusyQueueId] = useState<string>();
   const queueEditInputRef = useRef<HTMLTextAreaElement>(null);
+  const queueToggleRef = useRef<HTMLButtonElement>(null);
+  const editButtonRefs = useRef(new Map<string, HTMLButtonElement>());
+  const deleteButtonRefs = useRef(new Map<string, HTMLButtonElement>());
+  const itemActionsRefs = useRef(new Map<string, HTMLSpanElement>());
   const editingQueueIdRef = useRef<string | undefined>(editingQueueId);
   editingQueueIdRef.current = editingQueueId;
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
+  const busyQueueIdRef = useRef<string | undefined>(busyQueueId);
+  busyQueueIdRef.current = busyQueueId;
+
+  const queueSyncKey = `${queue.map((entry) => entry.id).join(',')}|${editingQueueId ?? ''}|${queueOpen ? '1' : '0'}|${busyQueueId ?? ''}`;
+  const { scheduleFocusRestore } = useCollectionFocusRestore(queueSyncKey);
 
   const anyQueueBusy = Boolean(busyQueueId);
+
+  function resolveItemActionButton(
+    messageId: string | undefined,
+    prefer: 'edit' | 'delete',
+  ): HTMLButtonElement | null {
+    if (!messageId) return null;
+    if (!queueRef.current.some((entry) => entry.id === messageId)) return null;
+    const preferred =
+      prefer === 'edit'
+        ? editButtonRefs.current.get(messageId)
+        : deleteButtonRefs.current.get(messageId);
+    if (preferred && !preferred.disabled) return preferred;
+    const secondary =
+      prefer === 'edit'
+        ? deleteButtonRefs.current.get(messageId)
+        : editButtonRefs.current.get(messageId);
+    if (secondary && !secondary.disabled) return secondary;
+    const container = itemActionsRefs.current.get(messageId);
+    if (!container) return null;
+    const buttons = container.querySelectorAll('button');
+    for (const btn of Array.from(buttons)) {
+      if (btn.tagName === 'BUTTON' && !(btn as HTMLButtonElement).disabled) {
+        return btn as HTMLButtonElement;
+      }
+    }
+    return null;
+  }
+
+  function resolveQueueFallbackTargets(): readonly (
+    | HTMLElement
+    | null
+    | undefined
+  )[] {
+    return [
+      queueRef.current.length > 0 ? queueToggleRef.current : null,
+      fallbackFocusRef?.current,
+    ];
+  }
+
+  function cancelQueueEdit(messageId: string) {
+    setEditingQueueId(undefined);
+    setEditingQueueText('');
+    scheduleFocusRestore(() => {
+      if (busyQueueIdRef.current) return null;
+      return [
+        resolveItemActionButton(messageId, 'edit'),
+        ...resolveQueueFallbackTargets(),
+      ];
+    });
+  }
 
   useEffect(() => {
     if (editingQueueId) {
@@ -108,6 +172,13 @@ export function AgentQueueBar({
       if (saved && editingQueueIdRef.current === messageId) {
         setEditingQueueId(undefined);
         setEditingQueueText('');
+        scheduleFocusRestore(() => {
+          if (busyQueueIdRef.current) return null;
+          return [
+            resolveItemActionButton(messageId, 'edit'),
+            ...resolveQueueFallbackTargets(),
+          ];
+        });
       }
     } finally {
       setBusyQueueId(undefined);
@@ -116,6 +187,11 @@ export function AgentQueueBar({
 
   async function removeQueueItem(messageId: string) {
     if (!onDeleteQueued || anyQueueBusy) return;
+    const deletedIndex = queue.findIndex((entry) => entry.id === messageId);
+    const nextItemId =
+      deletedIndex >= 0 ? queue[deletedIndex + 1]?.id : undefined;
+    const prevItemId =
+      deletedIndex > 0 ? queue[deletedIndex - 1]?.id : undefined;
     setBusyQueueId(messageId);
     try {
       await onDeleteQueued(messageId);
@@ -123,6 +199,14 @@ export function AgentQueueBar({
         setEditingQueueId(undefined);
         setEditingQueueText('');
       }
+      scheduleFocusRestore(() => {
+        if (busyQueueIdRef.current) return null;
+        return [
+          resolveItemActionButton(nextItemId, 'delete'),
+          resolveItemActionButton(prevItemId, 'delete'),
+          ...resolveQueueFallbackTargets(),
+        ];
+      });
     } finally {
       setBusyQueueId(undefined);
     }
@@ -145,6 +229,7 @@ export function AgentQueueBar({
           <Collapsible open={queueOpen} onOpenChange={setQueueOpen}>
             <CollapsibleTrigger asChild>
               <button
+                ref={queueToggleRef}
                 type="button"
                 className="queue-strip-toggle"
                 aria-expanded={queueOpen}
@@ -230,8 +315,9 @@ export function AgentQueueBar({
                                       e.key === 'Escape' &&
                                       !anyQueueBusy
                                     ) {
-                                      setEditingQueueId(undefined);
-                                      setEditingQueueText('');
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      cancelQueueEdit(item.id);
                                     }
                                   }}
                                 />
@@ -249,10 +335,7 @@ export function AgentQueueBar({
                                   variant="outline"
                                   size="xs"
                                   disabled={anyQueueBusy}
-                                  onClick={() => {
-                                    setEditingQueueId(undefined);
-                                    setEditingQueueText('');
-                                  }}
+                                  onClick={() => cancelQueueEdit(item.id)}
                                 >
                                   取消
                                 </Button>
@@ -271,7 +354,15 @@ export function AgentQueueBar({
                                     </small>
                                   )}
                                 </span>
-                                <span className="queue-actions">
+                                <span
+                                  className="queue-actions"
+                                  ref={(el) => {
+                                    if (el)
+                                      itemActionsRefs.current.set(item.id, el);
+                                    else
+                                      itemActionsRefs.current.delete(item.id);
+                                  }}
+                                >
                                   {onReorderQueued && (
                                     <>
                                       <button
@@ -284,7 +375,7 @@ export function AgentQueueBar({
                                           void moveQueueItem(idx, -1)
                                         }
                                       >
-                                        <ArrowUp size={13} />
+                                        <ArrowUp size={13} aria-hidden="true" />
                                       </button>
                                       <button
                                         type="button"
@@ -299,12 +390,26 @@ export function AgentQueueBar({
                                           void moveQueueItem(idx, 1)
                                         }
                                       >
-                                        <ArrowDown size={13} />
+                                        <ArrowDown
+                                          size={13}
+                                          aria-hidden="true"
+                                        />
                                       </button>
                                     </>
                                   )}
                                   {onEditQueued && (
                                     <button
+                                      ref={(el) => {
+                                        if (el)
+                                          editButtonRefs.current.set(
+                                            item.id,
+                                            el,
+                                          );
+                                        else
+                                          editButtonRefs.current.delete(
+                                            item.id,
+                                          );
+                                      }}
                                       type="button"
                                       className="icon-xs"
                                       title="编辑"
@@ -315,11 +420,22 @@ export function AgentQueueBar({
                                         setEditingQueueText(item.text);
                                       }}
                                     >
-                                      <Pencil size={13} />
+                                      <Pencil size={13} aria-hidden="true" />
                                     </button>
                                   )}
                                   {onDeleteQueued && (
                                     <button
+                                      ref={(el) => {
+                                        if (el)
+                                          deleteButtonRefs.current.set(
+                                            item.id,
+                                            el,
+                                          );
+                                        else
+                                          deleteButtonRefs.current.delete(
+                                            item.id,
+                                          );
+                                      }}
                                       type="button"
                                       className="icon-xs"
                                       title="删除"
@@ -329,7 +445,7 @@ export function AgentQueueBar({
                                         void removeQueueItem(item.id)
                                       }
                                     >
-                                      <Trash2 size={13} />
+                                      <Trash2 size={13} aria-hidden="true" />
                                     </button>
                                   )}
                                 </span>

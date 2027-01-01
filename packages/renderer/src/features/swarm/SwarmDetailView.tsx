@@ -119,7 +119,10 @@ export const SwarmDetailView = memo(function SwarmDetailView({
             }}
           >
             <RefreshCw
-              className={cn('size-3.5', ctrl.loadingList && 'animate-spin')}
+              className={cn(
+                'size-3.5',
+                ctrl.loadingList && 'motion-safe:animate-spin',
+              )}
               aria-hidden="true"
             />
           </Button>

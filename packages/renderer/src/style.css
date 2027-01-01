@@ -2347,3 +2347,9 @@
     }
   }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-spin {
+    animation: none;
+  }
+}
