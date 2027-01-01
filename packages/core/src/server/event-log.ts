@@ -934,6 +934,12 @@ interface QueueSseClient {
   readonly heartbeat: ReturnType<typeof setInterval>;
 }
 
+interface QueueStreamEntry {
+  seq: number;
+  retained: StoredQueueEventRecord[];
+  clients: Set<QueueSseClient>;
+}
+
 const QUEUE_CURSOR_REGEX = /^qev-(\d+)$/u;
 
 function parseQueueCursorSequence(cursor: string): number {
@@ -970,20 +976,17 @@ function formatQueueSseFrame(event: ConversationQueueEvent): string {
  */
 export class ConversationQueueEventHub {
   private readonly maxRetainedPerConversation: number;
-  private readonly streams = new Map<
-    ConversationId,
-    {
-      seq: number;
-      retained: StoredQueueEventRecord[];
-      clients: Set<QueueSseClient>;
-    }
-  >();
+  private readonly streams = new Map<ConversationId, QueueStreamEntry>();
 
   constructor(maxRetainedPerConversation = 500) {
     this.maxRetainedPerConversation = maxRetainedPerConversation;
   }
 
-  private getOrCreate(conversationId: ConversationId) {
+  get streamCount(): number {
+    return this.streams.size;
+  }
+
+  private getOrCreate(conversationId: ConversationId): QueueStreamEntry {
     let entry = this.streams.get(conversationId);
     if (!entry) {
       entry = { seq: 0, retained: [], clients: new Set() };
@@ -1018,7 +1021,7 @@ export class ConversationQueueEventHub {
     const frame = formatQueueSseFrame(event);
     for (const client of [...entry.clients]) {
       if (client.res.writableEnded || client.res.destroyed) {
-        this.detachClient(entry.clients, client);
+        this.detachClient(queue.conversationId, entry, client);
         continue;
       }
       if (nextSeq <= client.lastSentSeq) continue;
@@ -1026,7 +1029,7 @@ export class ConversationQueueEventHub {
         client.res.write(frame);
         client.lastSentSeq = nextSeq;
       } catch {
-        this.detachClient(entry.clients, client);
+        this.detachClient(queue.conversationId, entry, client);
       }
     }
 
@@ -1038,19 +1041,21 @@ export class ConversationQueueEventHub {
     res: ServerResponse,
     afterCursor?: Cursor,
   ): () => void {
-    const entry = this.getOrCreate(conversationId);
+    const existing = this.streams.get(conversationId);
+    const currentSeq = existing?.seq ?? 0;
+    const retained = existing?.retained ?? [];
     let replayAfterSeq: number | undefined;
     if (afterCursor !== undefined) {
       const parsed = parseQueueCursorSequence(afterCursor);
-      if (parsed > entry.seq) {
+      if (parsed > currentSeq) {
         throw new HttpError(
           409,
           'CURSOR_RESYNC_REQUIRED',
-          `Queue cursor "${afterCursor}" is ahead of server cursor "${formatQueueCursor(entry.seq)}".`,
+          `Queue cursor "${afterCursor}" is ahead of server cursor "${formatQueueCursor(currentSeq)}".`,
         );
       }
-      if (entry.retained.length > 0) {
-        const earliest = entry.retained[0].seq;
+      if (retained.length > 0) {
+        const earliest = retained[0].seq;
         if (parsed < earliest - 1) {
           throw new HttpError(
             410,
@@ -1069,26 +1074,27 @@ export class ConversationQueueEventHub {
       'X-Accel-Buffering': 'no',
     });
     res.flushHeaders?.();
-    res.write(`: connected cursor=${formatQueueCursor(entry.seq)}\n\n`);
+    res.write(`: connected cursor=${formatQueueCursor(currentSeq)}\n\n`);
 
-    let lastSentSeq = replayAfterSeq ?? entry.seq;
+    let lastSentSeq = replayAfterSeq ?? currentSeq;
     if (replayAfterSeq !== undefined) {
-      for (const record of entry.retained) {
+      for (const record of retained) {
         if (record.seq <= replayAfterSeq) continue;
         res.write(formatQueueSseFrame(record.event));
         lastSentSeq = record.seq;
       }
     }
 
+    const entry = existing ?? this.getOrCreate(conversationId);
     const heartbeat = setInterval(() => {
       if (res.writableEnded || res.destroyed) {
-        this.detachClient(entry.clients, client);
+        this.detachClient(conversationId, entry, client);
         return;
       }
       try {
         res.write(`: heartbeat ${Date.now()}\n\n`);
       } catch {
-        this.detachClient(entry.clients, client);
+        this.detachClient(conversationId, entry, client);
       }
     }, HEARTBEAT_INTERVAL_MS);
     heartbeat.unref?.();
@@ -1097,7 +1103,7 @@ export class ConversationQueueEventHub {
     entry.clients.add(client);
 
     const cleanup = (): void => {
-      this.detachClient(entry.clients, client);
+      this.detachClient(conversationId, entry, client);
     };
     res.once('close', cleanup);
     res.once('error', cleanup);
@@ -1105,17 +1111,26 @@ export class ConversationQueueEventHub {
   }
 
   private detachClient(
-    clients: Set<QueueSseClient>,
+    conversationId: ConversationId,
+    entry: QueueStreamEntry,
     client: QueueSseClient,
   ): void {
     clearInterval(client.heartbeat);
-    clients.delete(client);
+    entry.clients.delete(client);
+    if (
+      entry.clients.size === 0 &&
+      entry.retained.length === 0 &&
+      entry.seq === 0 &&
+      this.streams.get(conversationId) === entry
+    ) {
+      this.streams.delete(conversationId);
+    }
   }
 
   closeAll(): void {
-    for (const entry of this.streams.values()) {
+    for (const [conversationId, entry] of [...this.streams.entries()]) {
       for (const client of [...entry.clients]) {
-        this.detachClient(entry.clients, client);
+        this.detachClient(conversationId, entry, client);
         try {
           if (!client.res.writableEnded && !client.res.destroyed) {
             client.res.end();
@@ -1125,5 +1140,6 @@ export class ConversationQueueEventHub {
         }
       }
     }
+    this.streams.clear();
   }
 }
