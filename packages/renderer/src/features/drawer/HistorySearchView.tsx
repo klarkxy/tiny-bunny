@@ -18,6 +18,7 @@ import {
 } from '@/AccessiblePrimitives';
 import { SidePanelHeader } from '@/components/blocks';
 import { ConfirmAlertDialog } from '@/components/ConfirmAlertDialog';
+import { SERVICE_NAME } from '@/lib/copy';
 import { useOptionalAppStores } from '@/stores';
 import {
   ArchivedSegmentCard,
@@ -314,7 +315,7 @@ export const HistorySearchView = memo(function HistorySearchView({
       setLocateState({
         status: 'error',
         entryId,
-        message: '当前核心服务不支持历史前后文定位。',
+        message: `当前${SERVICE_NAME}不支持历史前后文定位。`,
       });
       return;
     }

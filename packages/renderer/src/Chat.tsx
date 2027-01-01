@@ -52,6 +52,11 @@ import {
   DropdownMenuTrigger,
 } from './components/ui/dropdown-menu';
 import { DispatchNoteCard } from './features/chat/DispatchNoteCard';
+import {
+  EmptyChatWelcome,
+  type FirstLaunchAccountIntent,
+  FirstLaunchCard,
+} from './features/chat/FirstLaunchCard';
 import { SwarmReportNotice } from './features/chat/SwarmReportNotice';
 import { useLatestRequest } from './hooks/useLatestRequest';
 import { shouldPrefillSlashCommand } from './lib/btw';
@@ -342,6 +347,9 @@ export const Feed = memo(function Feed({
   onOpenDrawer,
   onTellBunny,
   highlightedMessageId,
+  firstLaunchUnconfigured = false,
+  onOpenAccountSettings,
+  onSelectSuggestion,
 }: {
   detail: boolean;
   messages: readonly ChatMessage[];
@@ -357,6 +365,9 @@ export const Feed = memo(function Feed({
   onOpenDrawer?: () => void;
   onTellBunny?: (text: string) => void;
   highlightedMessageId?: string | null;
+  firstLaunchUnconfigured?: boolean;
+  onOpenAccountSettings?: (intent: FirstLaunchAccountIntent) => void;
+  onSelectSuggestion?: (prompt: string) => void;
 }) {
   const libraryById = useMemo(() => indexById(board.library), [board.library]);
   const miniappsById = useMemo(
@@ -366,8 +377,15 @@ export const Feed = memo(function Feed({
   const tasksById = useMemo(() => indexById(board.tasks), [board.tasks]);
   const cardsById = useMemo(() => indexById(cards), [cards]);
 
-  if (!messages.length)
+  if (!messages.length) {
+    if (!detail && firstLaunchUnconfigured && onOpenAccountSettings) {
+      return <FirstLaunchCard onOpenAccountSettings={onOpenAccountSettings} />;
+    }
+    if (!detail) {
+      return <EmptyChatWelcome onSelectSuggestion={onSelectSuggestion} />;
+    }
     return <p className="empty">新的一页，想从哪里开始？</p>;
+  }
   return messages.map((m) => (
     <FeedRow
       key={m.id}
@@ -466,6 +484,7 @@ export interface ComposerProps {
   ) => Promise<void> | void;
   readonly conversationKey?: ConversationKey;
   readonly lifecycleBusyExternal?: boolean;
+  readonly firstLaunchUnconfigured?: boolean;
 }
 
 export const Composer = memo(function Composer({
@@ -507,6 +526,7 @@ export const Composer = memo(function Composer({
   onUnmatchedSlashCommand,
   conversationKey,
   lifecycleBusyExternal = false,
+  firstLaunchUnconfigured = false,
 }: ComposerProps) {
   const appStores = useOptionalAppStores();
   const [drag, highlight] = useState(false);
@@ -986,7 +1006,9 @@ export const Composer = memo(function Composer({
                 : '输入下一条消息，排在当前回复之后…'
               : detail
                 ? '想改哪里？'
-                : '说说你的愿望，或拖入文件和文件夹…'
+                : firstLaunchUnconfigured
+                  ? '接上模型后就能开始聊'
+                  : '说说想做的事，或者把文件拖进来…'
           }
           value={value}
           onChange={(e) => {
@@ -1063,15 +1085,15 @@ export const Composer = memo(function Composer({
           )}
           <Button
             variant="ghost"
-            size="sm"
+            size="icon-sm"
             title="添加附件"
             aria-label="添加附件"
             onClick={() =>
               onPickAttachments ? onPickAttachments() : files.current?.click()
             }
           >
-            <Paperclip className="size-3.5" aria-hidden="true" />
-            <span className="bar-label">附件</span>
+            <Paperclip className="size-4" aria-hidden="true" />
+            <span className="bar-label sr-only">附件</span>
           </Button>
 
           {(onCompact || onPrepareTurnOver || flip) && (

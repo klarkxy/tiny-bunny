@@ -24,7 +24,9 @@ import { BtwCard, type BtwCardState } from '@/components/BtwCard';
 import { SwarmStrip } from '@/components/SwarmStrip';
 import { Button } from '@/components/ui/button';
 import { ChatHeader } from '@/features/chat/ChatHeader';
+import type { FirstLaunchAccountIntent } from '@/features/chat/FirstLaunchCard';
 import type { SwarmPanelTab } from '@/features/swarm/swarm-helpers';
+import { COPY_GLOSSARY, SERVICE_NAME } from '@/lib/copy';
 import {
   MOTION_EASE_OUT,
   MOTION_FLOAT_ANIMATE,
@@ -71,6 +73,9 @@ export interface ChatScreenProps {
   readonly slashCommandsLoading: boolean;
   readonly slashCommandsReady: boolean;
   readonly lifecycleBusy: boolean;
+  readonly firstLaunchUnconfigured?: boolean;
+  readonly onOpenAccountSettings?: (intent: FirstLaunchAccountIntent) => void;
+  readonly onSelectSuggestion?: (prompt: string) => void;
   readonly onExitMiniApp: () => void;
   readonly onTogglePlugin: (pluginId: string) => void;
   readonly onOpenMiniAppPreview: () => void;
@@ -163,6 +168,9 @@ export function ChatScreen({
   slashCommandsLoading,
   slashCommandsReady,
   lifecycleBusy,
+  firstLaunchUnconfigured = false,
+  onOpenAccountSettings,
+  onSelectSuggestion,
   onExitMiniApp,
   onTogglePlugin,
   onOpenMiniAppPreview,
@@ -205,12 +213,16 @@ export function ChatScreen({
 }: ChatScreenProps) {
   const hasPendingDecision =
     Boolean(pendingCard) || swarms.some((s) => s.pendingDecisions > 0);
+  const headerStatus: AgentStatus =
+    firstLaunchUnconfigured && !app && status.state === 'idle'
+      ? { state: 'idle', label: COPY_GLOSSARY.firstLaunchStatusLabel }
+      : status;
 
   return (
     <section className="chat">
       <ChatHeader
         app={app}
-        status={status}
+        status={headerStatus}
         hasPendingDecision={hasPendingDecision}
         route={route}
         activeTaskCount={activeTaskCount}
@@ -228,7 +240,7 @@ export function ChatScreen({
 
       {coreDisconnected && (
         <div className="notice" role="alert">
-          <span>核心服务暂未连接，正在自动重连…</span>
+          <span>{SERVICE_NAME}暂未连接，正在自动重连…</span>
           <Button
             variant="secondary"
             size="sm"
@@ -270,6 +282,9 @@ export function ChatScreen({
               board={board}
               cards={cards}
               highlightedMessageId={focusedMessageId}
+              firstLaunchUnconfigured={firstLaunchUnconfigured}
+              onOpenAccountSettings={onOpenAccountSettings}
+              onSelectSuggestion={onSelectSuggestion}
               onSelectTask={!app ? onOpenTaskFromFeed : undefined}
               onOpenArtifact={onOpenArtifact}
               onOpenDrawer={!app ? onOpenDrawer : undefined}
@@ -299,6 +314,7 @@ export function ChatScreen({
               <m.button
                 type="button"
                 className="jump-to-bottom"
+                title="回到底部"
                 aria-label="回到底部"
                 initial={MOTION_FLOAT_INITIAL}
                 animate={MOTION_FLOAT_ANIMATE}
@@ -307,7 +323,7 @@ export function ChatScreen({
                 onClick={() => chatScroll.scrollToBottom('smooth')}
               >
                 <ArrowDown size={14} aria-hidden="true" />
-                <span>回到底部</span>
+                <span className="sr-only">回到底部</span>
               </m.button>
             </div>
           )}
@@ -364,6 +380,7 @@ export function ChatScreen({
         onExecuteSlashCommand={onExecuteSlashCommand}
         onUnmatchedSlashCommand={onUnmatchedSlashCommand}
         lifecycleBusyExternal={lifecycleBusy}
+        firstLaunchUnconfigured={firstLaunchUnconfigured}
       />
     </section>
   );

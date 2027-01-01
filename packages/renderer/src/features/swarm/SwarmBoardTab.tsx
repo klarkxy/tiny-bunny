@@ -8,6 +8,7 @@ import { MarkdownReply } from '@/components/MarkdownReply';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { SERVICE_NAME } from '@/lib/copy';
 import { formatShortTime, MESSAGE_KIND_LABELS } from './swarm-helpers';
 
 export interface SwarmBoardTabProps {
@@ -82,7 +83,7 @@ export function SwarmBoardTab({
                   </Badge>
                   <strong className="text-foreground">
                     {msg.authorType === 'user'
-                      ? '你 (user)'
+                      ? '你'
                       : msg.authorType === 'system'
                         ? '系统'
                         : `@${msg.author}`}
@@ -153,7 +154,7 @@ export function SwarmBoardTab({
           />
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs text-faint">
-              发言身份由 Core 严格绑定为用户
+              发言身份由{SERVICE_NAME}严格绑定为你本人
             </span>
             <Button
               size="sm"

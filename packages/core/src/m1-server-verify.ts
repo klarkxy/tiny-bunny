@@ -36,6 +36,7 @@ import { resolveIsolatedDataDir } from './data-dir.js';
 import { verifyAtomicWrite } from './fs/atomic-write-verify.js';
 import {
   extractPureHistoryEntries,
+  InvalidHistoryCursorError,
   PureHistoryStore,
   sanitizeHistoryEntry,
 } from './history/index.js';
@@ -482,6 +483,43 @@ export async function runM1ServerVerify(
       }),
     });
     assert.equal(badGrantRelativePath.status, 400);
+
+    assert.equal(snap.state.settings.preferences.palette, undefined);
+    const customPalette = {
+      preset: 'custom',
+      accent: '#aBCdef',
+      background: '#012345',
+    };
+    const putPalette = (palette: unknown) =>
+      rawHttpRequest({
+        port: server1.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ kind: 'preferences', preferences: { palette } }),
+      });
+    for (const invalid of [
+      null,
+      { ...customPalette, preset: 'unknown' },
+      { ...customPalette, accent: '#abc' },
+      { ...customPalette, background: '#12345678' },
+      { ...customPalette, background: 'tomato' },
+      { ...customPalette, extra: true },
+    ]) {
+      assert.equal((await putPalette(invalid)).status, 400);
+    }
+    assert.equal((await putPalette(customPalette)).status, 200);
+    const forestPalette = { ...customPalette, preset: 'forest' };
+    const forestResponse = await putPalette({
+      ...forestPalette,
+      accent: '#000000',
+      background: '#ffffff',
+    });
+    assert.equal(forestResponse.status, 200);
+    assert.deepEqual(forestResponse.json<Settings>().preferences, {
+      ...snap.state.settings.preferences,
+      palette: forestPalette,
+    });
 
     const okPrefs = await rawHttpRequest({
       port: server1.port,
@@ -1057,6 +1095,10 @@ export async function runM1ServerVerify(
     );
     assert.equal(snapAfterRestart.state.bunny.segmentId, segmentBeforeRestart);
     assert.equal(snapAfterRestart.state.settings.preferences.theme, 'dark');
+    assert.deepEqual(
+      snapAfterRestart.state.settings.preferences.palette,
+      forestPalette,
+    );
     assert.equal(snapAfterRestart.state.settings.preferences.telemetry, false);
     assert.ok(
       snapAfterRestart.state.settings.files.folders.some(
@@ -2176,6 +2218,199 @@ export async function runM1ServerVerify(
         .map((e) => e.id),
       ['subms-late'],
       'Sub-millisecond since filter must exclude earlier sub-millisecond entries',
+    );
+    assert.deepEqual(
+      subMsStore
+        .search('', { until: '2026-04-03T08:00:00.123500Z' })
+        .map((e) => e.id),
+      ['subms-early'],
+      'Sub-millisecond until filter must exclude later sub-millisecond entries',
+    );
+    assert.deepEqual(
+      subMsStore
+        .search('', {
+          since: '2026-04-03T08:00:00.123100Z',
+          until: '2026-04-03T08:00:00.123100Z',
+        })
+        .map((e) => e.id),
+      ['subms-early'],
+      'Exact sub-millisecond since/until bounds must match inclusive boundary entry',
+    );
+    assert.deepEqual(
+      subMsStore
+        .search('', {
+          since: '2026-04-03T08:00:00.123500Z',
+          until: '2026-04-03T08:00:00.123900Z',
+        })
+        .map((e) => e.id),
+      ['subms-late'],
+      'Sub-millisecond since/until window must include exact upper bound entry',
+    );
+    assert.deepEqual(
+      subMsStore.search('', {
+        since: '2026-04-03T08:00:00.123200Z',
+        until: '2026-04-03T08:00:00.123800Z',
+      }),
+      [],
+      'Sub-millisecond window between entries must return empty array',
+    );
+
+    // Invalid since/until bounds and reversed since > until windows with valid & invalid cursors
+    const validIsoCursor = Buffer.from(
+      JSON.stringify({
+        at: '2026-04-03T08:00:00.123900Z',
+        id: 'missing-anchor',
+        seq: 0,
+      }),
+      'utf8',
+    ).toString('base64url');
+    const nonIsoMissingCursor = Buffer.from(
+      JSON.stringify({
+        at: 'not-a-timestamp',
+        id: 'missing-anchor',
+        seq: 0,
+      }),
+      'utf8',
+    ).toString('base64url');
+    for (const impossibleOpts of [
+      { since: 'invalid-date' },
+      { until: 'invalid-date' },
+      {
+        since: '2026-04-03T08:00:00.123900Z',
+        until: '2026-04-03T08:00:00.123100Z',
+      },
+    ]) {
+      assert.deepEqual(
+        subMsStore.search('', impossibleOpts),
+        [],
+        'Impossible date filter must return empty array from search',
+      );
+      const emptyPage = subMsStore.searchPage('', impossibleOpts);
+      assert.deepEqual(emptyPage, {
+        items: [],
+        hasMore: false,
+        totalMatched: 0,
+      });
+      const emptyWithValidCursor = subMsStore.searchPage('', {
+        ...impossibleOpts,
+        cursor: validIsoCursor,
+      });
+      assert.deepEqual(emptyWithValidCursor, {
+        items: [],
+        hasMore: false,
+        totalMatched: 0,
+      });
+      assert.throws(
+        () =>
+          subMsStore.searchPage('', {
+            ...impossibleOpts,
+            cursor: '!!!malformed-cursor!!!',
+          }),
+        InvalidHistoryCursorError,
+        'Malformed cursor must still throw InvalidHistoryCursorError on impossible date filters',
+      );
+      assert.throws(
+        () =>
+          subMsStore.searchPage('', {
+            ...impossibleOpts,
+            cursor: nonIsoMissingCursor,
+          }),
+        InvalidHistoryCursorError,
+        'Missing non-ISO cursor anchor must still throw InvalidHistoryCursorError on impossible date filters',
+      );
+    }
+
+    // Identical-timestamp chronological appends preserve newest-first seq ordering, pagination & locateEntry
+    const sameTsDir = path.join(dataDir, 'hist-same-ts');
+    const sameTsStore = new PureHistoryStore({ dataDir: sameTsDir });
+    const sharedAt = '2026-04-03T10:00:00.000Z';
+    await sameTsStore.appendEntries([
+      {
+        id: 'same-ts-1',
+        at: sharedAt,
+        source: { kind: 'bunny' },
+        segmentId: 'seg-same-ts',
+        role: 'user',
+        text: 'same timestamp 1',
+        artifacts: [],
+      },
+      {
+        id: 'same-ts-2',
+        at: sharedAt,
+        source: { kind: 'bunny' },
+        segmentId: 'seg-same-ts',
+        role: 'assistant',
+        phase: 'final',
+        text: 'same timestamp 2',
+        artifacts: [],
+      },
+    ]);
+    await sameTsStore.appendEntries([
+      {
+        id: 'same-ts-3',
+        at: sharedAt,
+        source: { kind: 'bunny' },
+        segmentId: 'seg-same-ts',
+        role: 'user',
+        text: 'same timestamp 3',
+        artifacts: [],
+      },
+      {
+        id: 'same-ts-4',
+        at: sharedAt,
+        source: { kind: 'bunny' },
+        segmentId: 'seg-same-ts',
+        role: 'assistant',
+        phase: 'final',
+        text: 'same timestamp 4',
+        artifacts: [],
+      },
+    ]);
+    assert.deepEqual(
+      sameTsStore.listAll().map((e) => e.id),
+      ['same-ts-4', 'same-ts-3', 'same-ts-2', 'same-ts-1'],
+      'Identical-timestamp chronological appends must sort newest-first by monotonic seq',
+    );
+    const sameTsPage1 = sameTsStore.searchPage('', {
+      limit: 2,
+      since: sharedAt,
+      until: sharedAt,
+    });
+    assert.deepEqual(
+      sameTsPage1.items.map((e) => e.id),
+      ['same-ts-4', 'same-ts-3'],
+    );
+    assert.equal(sameTsPage1.totalMatched, 4);
+    assert.equal(sameTsPage1.hasMore, true);
+    assert.ok(sameTsPage1.nextCursor);
+    const sameTsPage2 = sameTsStore.searchPage('', {
+      limit: 2,
+      since: sharedAt,
+      until: sharedAt,
+      cursor: sameTsPage1.nextCursor,
+    });
+    assert.deepEqual(
+      sameTsPage2.items.map((e) => e.id),
+      ['same-ts-2', 'same-ts-1'],
+    );
+    assert.equal(sameTsPage2.hasMore, false);
+    const locatedSameTs = sameTsStore.locateEntry('same-ts-2', {
+      contextRadius: 2,
+    });
+    assert.deepEqual(
+      locatedSameTs?.before.map((e) => e.id),
+      ['same-ts-1'],
+      'locateEntry before slice must remain oldest-first for identical timestamps',
+    );
+    assert.deepEqual(
+      locatedSameTs?.after.map((e) => e.id),
+      ['same-ts-3', 'same-ts-4'],
+      'locateEntry after slice must remain oldest-first for identical timestamps',
+    );
+    assert.deepEqual(
+      new PureHistoryStore({ dataDir: sameTsDir }).listAll().map((e) => e.id),
+      ['same-ts-4', 'same-ts-3', 'same-ts-2', 'same-ts-1'],
+      'Identical-timestamp seq ordering must survive disk reload',
     );
 
     // 12b-2e: Symmetric locateEntry scope matching (no cross-session leakage for legacy entries)

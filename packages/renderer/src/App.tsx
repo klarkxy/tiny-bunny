@@ -30,6 +30,7 @@ import {
 } from '@/features/chat/useTurnOverAndCompact';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { MotionRoot } from '@/lib/motion';
+import { paletteStyle } from '@/lib/palette';
 import { useChatStickToBottom } from '@/lib/use-chat-scroll';
 import { ChatScreen } from '@/screens/ChatScreen';
 import { DrawerScreen } from '@/screens/DrawerScreen';
@@ -93,6 +94,7 @@ function LiveApp() {
   const stores = useAppStores();
 
   const liveShell = useShellStore((s) => s.shell);
+  const snapshotLoaded = useShellStore((s) => s.snapshotLoaded);
   const coreDisconnected = useShellStore((s) => s.coreDisconnected);
   const route = useNavigationStore((s) => s.route);
   const overlay = useNavigationStore((s) => s.overlay);
@@ -467,6 +469,38 @@ function LiveApp() {
     slashAndBtw.loadSlashCommands();
   }, [stores, slashAndBtw.loadSlashCommands]);
 
+  const hasRunnableModel = useMemo(
+    () =>
+      liveShell.settings.models.providers.some(
+        (p) => p.keyConfigured && p.models.length > 0,
+      ),
+    [liveShell.settings.models.providers],
+  );
+  const firstLaunchUnconfigured =
+    snapshotLoaded && !coreDisconnected && !app && !hasRunnableModel;
+
+  const handleOpenAccountSettings = useCallback(() => {
+    navigationGuard.invalidate();
+    stores.navigation.openSettings('account');
+  }, [navigationGuard, stores]);
+
+  const handleSelectSuggestion = useCallback(
+    (prompt: string) => {
+      const existingDraft = stores.conversation.getConversation('bunny').draft;
+      if (existingDraft.trim().length > 0 && existingDraft !== prompt) {
+        stores.conversation.setPendingDraftReplace({
+          conversationKey: 'bunny',
+          existingDraft,
+          nextDraft: prompt,
+        });
+        return;
+      }
+      stores.conversation.setDraft('bunny', prompt);
+      stores.navigation.requestComposerFocus('bunny');
+    },
+    [stores],
+  );
+
   const handleOpenSettingsDefault = useCallback(() => {
     stores.navigation.openSettings();
   }, [stores]);
@@ -606,6 +640,10 @@ function LiveApp() {
       <TooltipProvider delayDuration={300}>
         <main
           data-theme={activeTheme}
+          data-palette={
+            liveShell.settings.preferences.palette?.preset ?? 'slate'
+          }
+          style={paletteStyle(liveShell.settings.preferences.palette)}
           className={[
             layoutMode === 'desk'
               ? 'desk'
@@ -653,6 +691,9 @@ function LiveApp() {
             slashCommandsLoading={slashAndBtw.slashCommandsLoading}
             slashCommandsReady={slashAndBtw.slashCommandsReady}
             lifecycleBusy={convLocal.lifecycleBusy}
+            firstLaunchUnconfigured={firstLaunchUnconfigured}
+            onOpenAccountSettings={handleOpenAccountSettings}
+            onSelectSuggestion={handleSelectSuggestion}
             onExitMiniApp={handleExitMiniApp}
             onTogglePlugin={composerAndCards.togglePlugin}
             onOpenMiniAppPreview={handleOpenMiniAppPreview}

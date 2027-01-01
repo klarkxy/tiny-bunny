@@ -52,10 +52,8 @@ export function SettingsAppsSection({
 
   return (
     <section data-testid="settings-section-apps">
-      <h4 className="tb-page-title">小程序与插件</h4>
-      <p className="tb-page-lead">
-        统一管理已安装的小程序、插件市场、本地导入与外部工具（MCP）。
-      </p>
+      <h4 className="sr-only">小程序与插件</h4>
+      <p className="tb-page-lead">可通过 MCP 接入外部工具。</p>
 
       {cliExtensions ? (
         <CliExtensionsPanel

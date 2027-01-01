@@ -33,13 +33,16 @@ export interface AgentConfirmationCardProps {
   ) => void;
   readonly allowAlwaysSupported?: boolean;
   readonly submitting?: boolean;
+  /** Optional internal tool identifier used only for risk classification (never rendered in primary text). */
+  readonly riskHint?: string;
 }
 
 function inferPermissionRisk(
   card: InlineCard,
+  riskHint?: string,
 ): 'elevated' | 'standard' | 'question' {
   if (card.kind === 'question') return 'question';
-  const combined = `${card.action} ${card.target} ${card.reason ?? ''}`;
+  const combined = `${card.action} ${card.target} ${card.reason ?? ''} ${riskHint ?? ''}`;
   if (
     /删除|移除|覆盖|执行|命令|终端|写入|修改|delete|remove|write|shell|bash|exec|rm/iu.test(
       combined,
@@ -60,9 +63,10 @@ export function AgentConfirmationCard({
   resolve,
   allowAlwaysSupported = false,
   submitting = false,
+  riskHint,
 }: AgentConfirmationCardProps) {
   const [error, setError] = useState('');
-  const risk = inferPermissionRisk(card);
+  const risk = inferPermissionRisk(card, riskHint);
 
   return (
     <m.article

@@ -90,10 +90,11 @@ NODE_OPTIONS=--max-old-space-size=4096 pnpm run typecheck
 # 6. Build Core, Renderer, and Electron shell
 pnpm run build:all
 
-# 7. Verify production bundle isolation (static) and run Electron and Renderer unit tests
+# 7. Verify production bundle isolation (static) and run Electron, Renderer, and dev launcher unit tests
 pnpm run verify:electron-isolation -- --static-only
 pnpm --filter @tiny-bunny/electron test
 pnpm --filter @tiny-bunny/renderer test
+pnpm run test:dev-launcher
 ```
 
 Run the self-contained headless core suites serially with isolated data directories:

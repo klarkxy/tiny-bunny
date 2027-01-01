@@ -2,12 +2,25 @@ import type {
   BunnyBridge,
   RetainedWorktreeRecord,
 } from '@tiny-bunny/shared-contract';
-import { AlertTriangle, GitBranch, RefreshCw, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  Copy,
+  GitBranch,
+  RefreshCw,
+  Trash2,
+} from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
+import { TechnicalDetails } from '@/components/blocks';
 import { ConfirmAlertDialog } from '@/components/ConfirmAlertDialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
+import {
+  COPY_GLOSSARY,
+  copyTextToClipboard,
+  formatRelativeWorktreeDisplay,
+  formatUserFacingError,
+} from '@/lib/copy';
 import { cn } from '@/lib/utils';
 
 export type RetainedWorktreesBridgeSlice = Pick<
@@ -51,9 +64,7 @@ export function RetainedWorktreesSection({
       setWorktrees(items);
     } catch (err) {
       if (!token.isCurrent()) return;
-      setError(
-        err instanceof Error ? err.message : '加载保留的 Worktree 列表失败',
-      );
+      setError(formatUserFacingError(err, '加载保留的独立分支目录失败'));
     } finally {
       if (token.isCurrent()) setLoading(false);
     }
@@ -69,13 +80,22 @@ export function RetainedWorktreesSection({
     return null;
   }
 
+  const handleCopyFullPath = async (worktreePath: string) => {
+    const ok = await copyTextToClipboard(worktreePath);
+    onNotify?.(
+      ok
+        ? COPY_GLOSSARY.copyFullPathSuccess
+        : COPY_GLOSSARY.copyFullPathFailure,
+    );
+  };
+
   const executeCleanup = async (
     record: RetainedWorktreeRecord,
     force: boolean,
   ) => {
     if (!bridge.cleanupRetainedWorktree) return;
     if (busyId) {
-      onNotify?.('另一条工作树正在清理中，请稍候再试');
+      onNotify?.('另一条分支目录正在清理中，请稍候再试');
       return;
     }
     setBusyId(record.id);
@@ -85,16 +105,16 @@ export function RetainedWorktreesSection({
       if (result.cleaned) {
         onNotify?.(
           force
-            ? `已强制清理 Worktree（@${record.memberName}）`
-            : `已安全清理 Worktree（@${record.memberName}）`,
+            ? `已强制清理独立分支目录（@${record.memberName}）`
+            : `已安全清理独立分支目录（@${record.memberName}）`,
         );
       } else {
-        onNotify?.(`未能清理 Worktree（@${record.memberName}）`);
+        onNotify?.(`未能清理独立分支目录（@${record.memberName}）`);
       }
       setConfirmForceTarget(null);
       await loadWorktrees();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '清理 Worktree 失败';
+      const msg = formatUserFacingError(err, '清理独立分支目录失败');
       setError(msg);
       onNotify?.(msg);
     } finally {
@@ -114,14 +134,14 @@ export function RetainedWorktreesSection({
           aria-hidden="true"
         />
         <h4 className="m-0 text-sm font-semibold text-foreground">
-          保留的独立工作树 ({worktrees.length})
+          保留的独立分支目录 ({worktrees.length})
         </h4>
         <Button
           size="sm"
           variant="ghost"
           className="ml-auto"
           disabled={loading || !bridge.listRetainedWorktrees}
-          aria-label="刷新保留的 Worktree"
+          aria-label="刷新保留的独立分支目录"
           onClick={() => void loadWorktrees()}
         >
           <RefreshCw
@@ -133,8 +153,7 @@ export function RetainedWorktreesSection({
       </div>
 
       <p className="m-0 text-xs text-muted-foreground">
-        蜂群成员终止或删除后，包含未提交改动或未合并提交的 Worktree
-        会被安全保留在这里，避免意外丢失代码。
+        蜂群成员终止或删除后，包含未提交改动或未合并提交的独立分支目录会被安全保留在这里，避免意外丢失代码。
       </p>
 
       {error && (
@@ -146,8 +165,8 @@ export function RetainedWorktreesSection({
       {worktrees.length === 0 ? (
         <p className="m-0 text-xs text-muted-foreground">
           {loading
-            ? '正在检查保留的独立工作树…'
-            : '当前没有保留的孤儿 Worktree。'}
+            ? '正在检查保留的独立分支目录…'
+            : '当前没有保留的独立分支目录。'}
         </p>
       ) : (
         <div className="flex flex-col gap-2">
@@ -159,6 +178,9 @@ export function RetainedWorktreesSection({
               anyBusy ||
               record.hasActiveOwner ||
               !bridge.cleanupRetainedWorktree;
+            const relativeDisplay = formatRelativeWorktreeDisplay(
+              record.worktreePath,
+            );
             return (
               <div
                 key={record.id}
@@ -201,7 +223,7 @@ export function RetainedWorktreesSection({
                       )}
                       disabled={disabled}
                       data-testid={`cleanup-worktree-${record.id}`}
-                      aria-label={`清理工作树 ${record.branch ?? record.id}`}
+                      aria-label={`清理分支目录 ${record.branch ?? record.id}`}
                       onClick={() => {
                         if (needsForce) {
                           setConfirmForceTarget(record);
@@ -224,16 +246,28 @@ export function RetainedWorktreesSection({
                   )}
                 </div>
 
-                <div className="flex flex-col gap-0.5 font-mono text-xs text-muted-foreground break-all">
-                  {record.branch && (
-                    <span className="text-foreground">
-                      分支：{record.branch}
-                    </span>
-                  )}
-                  <span>路径：{record.worktreePath}</span>
-                  {record.diffStat && (
-                    <span className="text-foreground">{record.diffStat}</span>
-                  )}
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5 break-all font-mono">
+                    {record.branch && (
+                      <span className="text-foreground">
+                        分支：{record.branch}
+                      </span>
+                    )}
+                    <span>目录：{relativeDisplay}</span>
+                    {record.diffStat && (
+                      <span className="text-foreground">{record.diffStat}</span>
+                    )}
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    className="shrink-0"
+                    data-testid={`copy-worktree-path-${record.id}`}
+                    onClick={() => void handleCopyFullPath(record.worktreePath)}
+                  >
+                    <Copy className="size-3" aria-hidden="true" />
+                    <span>{COPY_GLOSSARY.copyFullPathLabel}</span>
+                  </Button>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 text-xs text-faint">
@@ -249,9 +283,18 @@ export function RetainedWorktreesSection({
                       className="size-3.5 shrink-0"
                       aria-hidden="true"
                     />
-                    <span>仍有活跃进程占用此工作树，请等待退出后再清理。</span>
+                    <span>仍有活跃进程占用此目录，请等待退出后再清理。</span>
                   </div>
                 )}
+
+                <TechnicalDetails
+                  testId={`retained-wt-details-${record.id}`}
+                  items={[
+                    { label: '记录编号', value: record.id },
+                    { label: '蜂群编号', value: record.swarmId },
+                    { label: '成员编号', value: record.memberId },
+                  ]}
+                />
               </div>
             );
           })}
@@ -263,12 +306,16 @@ export function RetainedWorktreesSection({
         onOpenChange={(open) => {
           if (!open) setConfirmForceTarget(null);
         }}
-        title="确认强制清理保留的 Worktree？"
+        title="确认强制清理保留的分支目录？"
         description={
           confirmForceTarget ? (
             <span className="flex flex-col gap-1.5">
               <span>
-                工作树「{confirmForceTarget.branch ?? confirmForceTarget.id}
+                独立分支目录「
+                {confirmForceTarget.branch ??
+                  formatRelativeWorktreeDisplay(
+                    confirmForceTarget.worktreePath,
+                  )}
                 」（来自蜂群「{confirmForceTarget.swarmTitle}」的 @
                 {confirmForceTarget.memberName}）包含
                 {confirmForceTarget.dirty ? '未提交修改' : ''}
@@ -283,7 +330,10 @@ export function RetainedWorktreesSection({
                 。强制清理后这些本地改动将永久删除且不可恢复。
               </span>
               <code className="rounded-sm border border-border bg-secondary/70 px-2 py-1 font-mono text-xs break-all text-foreground">
-                {confirmForceTarget.worktreePath}
+                {confirmForceTarget.branch ??
+                  formatRelativeWorktreeDisplay(
+                    confirmForceTarget.worktreePath,
+                  )}
               </code>
             </span>
           ) : (

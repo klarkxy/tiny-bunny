@@ -48,6 +48,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from './components/ui/select';
+import {
+  COPY_GLOSSARY,
+  formatUserFacingError,
+  isOfflineRuntimeUnavailableError,
+} from './lib/copy';
 import { MotionSwitchPill } from './lib/motion';
 
 const PRESET_PLACEHOLDER_SENTINEL = '__preset_placeholder__';
@@ -256,14 +261,17 @@ export function CliAccountPanel({
   const minimaxSourcePillId = useId();
   const modelScopePillId = useId();
   const [loading, setLoading] = useState(false);
+  const [offlineRuntime, setOfflineRuntime] = useState(false);
   const [status, setStatus] = useState<CliAccountStatus>();
   const [presets, setPresets] = useState<readonly CliProviderPreset[]>([]);
   const [providers, setProviders] = useState<readonly CliProviderView[]>([]);
   const [models, setModels] = useState<readonly CliModelOption[]>([]);
   const [advisor, setAdvisor] = useState<CliAdvisorState>({ enabled: false });
-  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(
-    null,
-  );
+  const [banner, setBanner] = useState<{
+    readonly ok: boolean;
+    readonly text: string;
+    readonly tone?: 'ok' | 'error' | 'info';
+  } | null>(null);
 
   // MiniMax login controls
   const [mmRegion, setMmRegion] = useState<'cn' | 'global'>('cn');
@@ -295,6 +303,8 @@ export function CliAccountPanel({
     'global',
   );
   const [loadedScopeKey, setLoadedScopeKey] = useState<string | null>(null);
+  const loadedScopeKeyRef = useRef<string | null>(loadedScopeKey);
+  loadedScopeKeyRef.current = loadedScopeKey;
   const [modelsLoadError, setModelsLoadError] = useState<string | null>(null);
   const [selectedModelKey, setSelectedModelKey] = useState('');
   const [variantChoice, setVariantChoice] = useState<
@@ -404,16 +414,35 @@ export function CliAccountPanel({
         )
           return;
         applyModelsCatalog(nextModels, targetScopeKey, options);
+        setOfflineRuntime(false);
+        setBanner((prev) => (prev?.tone === 'info' ? null : prev));
       } catch (err) {
         if (
           seq !== modelsLoadSeqRef.current ||
           activeScopeKeyRef.current !== targetScopeKey
         )
           return;
-        const msg =
-          err instanceof Error
-            ? err.message
-            : '读取当前范围的模型配置失败，请重试';
+        if (isOfflineRuntimeUnavailableError(err)) {
+          setOfflineRuntime(true);
+          if (
+            options?.preserveDraft &&
+            modelDraftDirtyRef.current &&
+            loadedScopeKeyRef.current === targetScopeKey
+          ) {
+            setBanner({
+              ok: true,
+              tone: 'info',
+              text: COPY_GLOSSARY.offlineRuntimeCalmHint,
+            });
+            return;
+          }
+          applyModelsCatalog([], targetScopeKey, { preserveDraft: false });
+          return;
+        }
+        const msg = formatUserFacingError(
+          err,
+          '读取当前范围的模型配置失败，请重试',
+        );
         setLoadedScopeKey(null);
         setModelsLoadError(msg);
         setBanner({ ok: false, text: msg });
@@ -450,6 +479,8 @@ export function CliAccountPanel({
           showAdvisor ? cliAccount.getAdvisor() : Promise.resolve(null),
         ]);
         if (seq !== refreshSeqRef.current) return;
+        setOfflineRuntime(false);
+        setBanner((prev) => (prev?.tone === 'info' ? null : prev));
         setStatus(nextStatus);
         setPresets(nextPresets);
         setProviders(nextProviders);
@@ -466,10 +497,33 @@ export function CliAccountPanel({
         }
       } catch (err) {
         if (seq !== refreshSeqRef.current) return;
-        const msg =
-          err instanceof Error
-            ? err.message
-            : '读取账号与模型信息失败，请稍后重试';
+        if (isOfflineRuntimeUnavailableError(err)) {
+          setOfflineRuntime(true);
+          if (
+            options?.preserveModelDraft &&
+            modelDraftDirtyRef.current &&
+            loadedScopeKeyRef.current === targetScopeKey
+          ) {
+            setBanner({
+              ok: true,
+              tone: 'info',
+              text: COPY_GLOSSARY.offlineRuntimeCalmHint,
+            });
+            return;
+          }
+          setBanner(null);
+          if (
+            modelsSeq === modelsLoadSeqRef.current &&
+            activeScopeKeyRef.current === targetScopeKey
+          ) {
+            applyModelsCatalog([], targetScopeKey, { preserveDraft: false });
+          }
+          return;
+        }
+        const msg = formatUserFacingError(
+          err,
+          '读取账号与模型信息失败，请稍后重试',
+        );
         if (
           modelsSeq === modelsLoadSeqRef.current &&
           activeScopeKeyRef.current === targetScopeKey
@@ -631,10 +685,7 @@ export function CliAccountPanel({
           : '已切换为 MiniMax 自备密钥',
       );
     } catch (err) {
-      report(
-        false,
-        err instanceof Error ? err.message : '切换 MiniMax 模型来源失败',
-      );
+      report(false, formatUserFacingError(err, '切换 MiniMax 模型来源失败'));
     } finally {
       setAccountBusy(false);
     }
@@ -660,10 +711,7 @@ export function CliAccountPanel({
           : '已保存 MiniMax 自备密钥（当前套餐来源保持不变）',
       );
     } catch (err) {
-      report(
-        false,
-        err instanceof Error ? err.message : '保存 MiniMax 密钥失败',
-      );
+      report(false, formatUserFacingError(err, '保存 MiniMax 密钥失败'));
     } finally {
       setAccountBusy(false);
     }
@@ -684,10 +732,7 @@ export function CliAccountPanel({
           : '已删除本地保存的 MiniMax 密钥',
       );
     } catch (err) {
-      report(
-        false,
-        err instanceof Error ? err.message : '删除 MiniMax 密钥失败',
-      );
+      report(false, formatUserFacingError(err, '删除 MiniMax 密钥失败'));
     } finally {
       setAccountBusy(false);
     }
@@ -735,7 +780,7 @@ export function CliAccountPanel({
         report(false, nextState.reason || '登录未成功');
       }
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '发起登录失败');
+      report(false, formatUserFacingError(err, '发起登录失败'));
     } finally {
       setAccountBusy(false);
     }
@@ -771,7 +816,7 @@ export function CliAccountPanel({
         report(false, nextState.reason || '本次授权状态已结束');
       }
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '取消授权失败');
+      report(false, formatUserFacingError(err, '取消授权失败'));
     } finally {
       setAccountBusy(false);
     }
@@ -803,7 +848,7 @@ export function CliAccountPanel({
         report(true, `已退出 ${label} 登录`);
       }
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '退出登录失败');
+      report(false, formatUserFacingError(err, '退出登录失败'));
     } finally {
       setAccountBusy(false);
     }
@@ -892,7 +937,7 @@ export function CliAccountPanel({
       );
       report(true, '已安全录入密钥，点击保存或拉取模型即可生效');
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '录入密钥失败');
+      report(false, formatUserFacingError(err, '录入密钥失败'));
     } finally {
       setEditorBusy(false);
     }
@@ -968,7 +1013,7 @@ export function CliAccountPanel({
           '配置版本已过期，已刷新最新列表，请重新加载该来源后再拉取',
         );
       } else {
-        report(false, err instanceof Error ? err.message : '拉取模型列表失败');
+        report(false, formatUserFacingError(err, '拉取模型列表失败'));
       }
     } finally {
       if (consumedCredentialId) {
@@ -1010,7 +1055,7 @@ export function CliAccountPanel({
           '配置版本已变化，原候选已失效，请重新加载最新配置后再保存',
         );
       } else {
-        report(false, err instanceof Error ? err.message : '保存候选模型失败');
+        report(false, formatUserFacingError(err, '保存候选模型失败'));
       }
     } finally {
       setEditorBusy(false);
@@ -1052,7 +1097,7 @@ export function CliAccountPanel({
           '该来源已在别处更新，当前表单版本已过期，请点击「加载最新配置」后重试',
         );
       } else {
-        report(false, err instanceof Error ? err.message : '保存模型来源失败');
+        report(false, formatUserFacingError(err, '保存模型来源失败'));
       }
     } finally {
       setEditorBusy(false);
@@ -1081,7 +1126,7 @@ export function CliAccountPanel({
         await refreshAll({ preserveModelDraft: true });
         report(false, '来源版本已更新，已为你刷新列表');
       } else {
-        report(false, err instanceof Error ? err.message : '切换启用状态失败');
+        report(false, formatUserFacingError(err, '切换启用状态失败'));
       }
     } finally {
       setEditorBusy(false);
@@ -1111,7 +1156,7 @@ export function CliAccountPanel({
       if (!latest || latest.revision !== targetRev) {
         return;
       }
-      const text = err instanceof Error ? err.message : '连通测试失败';
+      const text = formatUserFacingError(err, '连通测试失败');
       setTestFeedback((prev) => ({ ...prev, [key]: { ok: false, text } }));
       report(false, `${provider.name}：${text}`);
     } finally {
@@ -1162,7 +1207,7 @@ export function CliAccountPanel({
         await refreshAll({ preserveModelDraft: true });
         report(false, '该来源版本已变化，已刷新列表，请再次确认删除');
       } else {
-        report(false, err instanceof Error ? err.message : '删除模型来源失败');
+        report(false, formatUserFacingError(err, '删除模型来源失败'));
       }
     } finally {
       setDeletingProviderId(null);
@@ -1240,7 +1285,7 @@ export function CliAccountPanel({
     } catch (err) {
       report(
         false,
-        err instanceof Error ? err.message : '切换模型失败，请检查该来源配置',
+        formatUserFacingError(err, '切换模型失败，请检查该来源配置'),
       );
     } finally {
       setApplyingModel(false);
@@ -1256,7 +1301,7 @@ export function CliAccountPanel({
       setAdvisor(next);
       report(true, enabled ? '已开启独立顾问模型' : '已关闭独立顾问模型');
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '更新顾问开关失败');
+      report(false, formatUserFacingError(err, '更新顾问开关失败'));
     } finally {
       setAdvisorBusy(false);
     }
@@ -1272,7 +1317,7 @@ export function CliAccountPanel({
       setAdvisor(next);
       report(true, `顾问模型已设为 ${decoded.modelId}`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '设置顾问模型失败');
+      report(false, formatUserFacingError(err, '设置顾问模型失败'));
     } finally {
       setAdvisorBusy(false);
     }
@@ -1309,7 +1354,7 @@ export function CliAccountPanel({
         <div
           className="account-banner"
           role="status"
-          data-tone={banner.ok ? 'ok' : 'error'}
+          data-tone={banner.tone ?? (banner.ok ? 'ok' : 'error')}
         >
           <span>{banner.text}</span>
           <Button
@@ -1334,7 +1379,7 @@ export function CliAccountPanel({
               <div className="text-xs text-muted-foreground">
                 登录状态：
                 <b className="font-medium" data-tone={mmOAuth?.tone ?? 'muted'}>
-                  {mmOAuth?.text ?? '读取中…'}
+                  {mmOAuth?.text ?? (offlineRuntime ? '未登录' : '读取中…')}
                 </b>
               </div>
             </div>
@@ -1525,7 +1570,7 @@ export function CliAccountPanel({
                 className="text-xs text-muted-foreground"
                 data-tone={codexOAuth?.tone ?? 'muted'}
               >
-                {codexOAuth?.text ?? '读取中…'}
+                {codexOAuth?.text ?? (offlineRuntime ? '未连接' : '读取中…')}
               </span>
             </div>
             <div className="mt-0.5 text-xs text-muted-foreground">

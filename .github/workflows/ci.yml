@@ -74,6 +74,9 @@ jobs:
       - name: Run Renderer unit tests
         run: pnpm --filter @tiny-bunny/renderer test
 
+      - name: Run dev launcher unit tests
+        run: pnpm run test:dev-launcher
+
       - name: Run headless core verification suites
         run: |
           unset MINIMAX_DATA_DIR TINY_BUNNY_DATA_DIR MINIMAX_API_KEY

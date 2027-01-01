@@ -1,12 +1,15 @@
 import type {
   CliChatBridge,
   ConversationId,
+  PreferencesPatch,
   SettingsChange,
   Settings as SettingsData,
 } from '@tiny-bunny/shared-contract';
 import { SettingRow } from '@/components/blocks';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
+import { defaultPalette } from '@/lib/palette';
+import { PalettePicker } from './PalettePicker';
 import { UsageStatsSection } from './UsageStatsSection';
 
 const THEME_OPTIONS: readonly {
@@ -26,7 +29,7 @@ export interface SettingsLookSectionProps {
   readonly cliChat?: CliChatBridge;
   readonly onChange?: (change: SettingsChange) => Promise<boolean> | undefined;
   readonly onUpdatePreferences?: (
-    patch: Partial<Pick<SettingsData['preferences'], 'theme' | 'keepInTray'>>,
+    patch: PreferencesPatch,
   ) => Promise<boolean> | undefined;
   readonly onNotify?: (message: string) => void;
 }
@@ -59,8 +62,7 @@ export function SettingsLookSection({
 
   return (
     <section data-testid="settings-section-look">
-      <h4 className="tb-page-title">外观与数据</h4>
-      <p className="tb-page-lead">所有数据均仅保存在本机，无遥测上报。</p>
+      <h4 className="sr-only">外观与数据</h4>
 
       <div className="tb-rows">
         <SettingRow
@@ -111,8 +113,20 @@ export function SettingsLookSection({
         />
       </div>
 
+      <PalettePicker
+        palette={settings.preferences.palette ?? defaultPalette}
+        onSelect={(palette) => {
+          if (onUpdatePreferences) void onUpdatePreferences({ palette });
+          else
+            void onChange?.({
+              kind: 'preferences',
+              preferences: { palette },
+            });
+        }}
+      />
+
       <p className="account-hint mt-2 text-faint">
-        无遥测。纯净历史仅保留你的原话与最终答复；项目约定与纯净历史独立生效，不受记忆开关影响。
+        数据保存在本机，无遥测上报。纯净历史只保留你的原话与最终答复。项目约定与纯净历史独立生效，不受记忆开关影响。
       </p>
 
       <div className="mt-5">

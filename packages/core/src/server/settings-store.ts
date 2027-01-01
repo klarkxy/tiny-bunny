@@ -1,6 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import type { FolderGrantInput } from '@tiny-bunny/core-contract';
+import {
+  type FolderGrantInput,
+  isColorPalette,
+} from '@tiny-bunny/core-contract';
 import type {
   Connection,
   FolderGrant,
@@ -9,6 +12,7 @@ import type {
   Settings,
   SettingsChange,
   WorkerSettings,
+  WritablePreferences,
 } from '@tiny-bunny/shared-contract';
 import { writeJsonAtomic } from '../fs/atomic-write.js';
 import {
@@ -129,10 +133,7 @@ interface StoredSettingsFile {
   files: {
     folders: FolderGrant[];
   };
-  preferences: {
-    theme: Settings['preferences']['theme'];
-    keepInTray: boolean;
-  };
+  preferences: WritablePreferences;
   workers: WorkerSettings;
 }
 
@@ -266,7 +267,13 @@ export class SettingsStore {
         models: { roles },
         connections,
         files: { folders },
-        preferences: { theme, keepInTray },
+        preferences: {
+          theme,
+          keepInTray,
+          ...(isColorPalette(parsed.preferences?.palette) && {
+            palette: parsed.preferences.palette,
+          }),
+        },
         workers,
       };
     } catch {
@@ -345,6 +352,9 @@ export class SettingsStore {
       preferences: {
         theme: this.stored.preferences.theme,
         keepInTray: this.stored.preferences.keepInTray,
+        ...(this.stored.preferences.palette && {
+          palette: { ...this.stored.preferences.palette },
+        }),
       },
       workers: this.cloneWorkerSettings(this.stored.workers),
     };
@@ -544,6 +554,9 @@ export class SettingsStore {
       preferences: {
         theme: this.stored.preferences.theme,
         keepInTray: this.stored.preferences.keepInTray,
+        ...(this.stored.preferences.palette && {
+          palette: { ...this.stored.preferences.palette },
+        }),
         history: { searchable: true, content: 'user-and-final' },
         telemetry: false,
       },
@@ -788,9 +801,16 @@ export class SettingsStore {
         return this.getSettings();
       }
       case 'preferences': {
+        const current = this.stored.preferences;
+        const { theme, keepInTray, palette } = change.preferences;
+        const seeds =
+          palette?.preset === 'custom' ? palette : (current.palette ?? palette);
         this.stored.preferences = {
-          theme: change.preferences.theme,
-          keepInTray: change.preferences.keepInTray,
+          theme: theme ?? current.theme,
+          keepInTray: keepInTray ?? current.keepInTray,
+          ...(seeds && {
+            palette: { ...seeds, preset: palette?.preset ?? seeds.preset },
+          }),
         };
         this.persistSettings();
         return this.getSettings();

@@ -63,21 +63,32 @@ function extractCssBlock(css: string, anchor: RegExp): string {
   return css.slice(start, cursor - 1);
 }
 
-function extractHexToken(block: string, tokenName: string): string {
+function extractLightDarkHexTokens(
+  block: string,
+  tokenName: string,
+): { readonly light: string; readonly dark: string } {
   const escaped = tokenName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const match = new RegExp(`${escaped}:\\s*(#[0-9a-fA-F]{3,6});`).exec(block);
-  expect(match?.[1], `Expected hex declaration for ${tokenName}`).toBeDefined();
-  return match?.[1] ?? '#000000';
+  const match = new RegExp(
+    `${escaped}:\\s*light-dark\\(\\s*(#[0-9a-fA-F]{3,6})\\s*,\\s*(#[0-9a-fA-F]{3,6})\\s*\\);`,
+  ).exec(block);
+  expect(
+    match?.[1] && match?.[2],
+    `Expected light-dark() hex declaration for ${tokenName}`,
+  ).toBeTruthy();
+  return {
+    light: match?.[1] ?? '#000000',
+    dark: match?.[2] ?? '#000000',
+  };
 }
 
 describe('Control contrast tokens and accessible Switch / Button / ScrollArea primitives', () => {
-  it('defines --control-border and --control-track in @theme inline, light :root, and dark/system theme blocks with >= 3:1 WCAG 2.2 SC 1.4.11 contrast', () => {
+  it('defines --control-border and --control-track in @theme inline and :root light-dark() tokens with >= 3:1 WCAG 2.2 SC 1.4.11 contrast', () => {
     expect(STYLE_CSS).toContain(
       '--color-control-border: var(--control-border);',
     );
     expect(STYLE_CSS).toContain('--color-control-track: var(--control-track);');
 
-    const lightBlock = extractCssBlock(STYLE_CSS, /:root\s*\{/);
+    const rootBlock = extractCssBlock(STYLE_CSS, /:root\s*\{/);
     const darkBlock = extractCssBlock(
       STYLE_CSS,
       /:root:has\(main\[data-theme="dark"\]\),\s*main\[data-theme="dark"\]\s*\{/,
@@ -87,30 +98,49 @@ describe('Control contrast tokens and accessible Switch / Button / ScrollArea pr
       /:root:has\(main\[data-theme="system"\]\),\s*main\[data-theme="system"\]\s*\{/,
     );
 
-    // Preserves 14px root font and decorative --line tokens
-    expect(lightBlock).toContain('14px / 1.6');
-    expect(extractHexToken(lightBlock, '--line')).toBe('#e6dce0');
-    expect(extractHexToken(darkBlock, '--line')).toBe('#3a2f38');
-    expect(extractHexToken(systemDarkBlock, '--line')).toBe('#3a2f38');
+    // Preserves 14px root font, dark color-scheme triggers, and decorative --line tokens
+    expect(rootBlock).toContain('14px / 1.6');
+    expect(darkBlock).toContain('color-scheme: dark;');
+    expect(systemDarkBlock).toContain('color-scheme: dark;');
+    expect(extractLightDarkHexTokens(rootBlock, '--line')).toEqual({
+      light: '#e5e6e8',
+      dark: '#363638',
+    });
 
-    // Verify WCAG 2.2 SC 1.4.11 (>= 3:1) contrast directly from parsed tokens
-    for (const block of [lightBlock, darkBlock, systemDarkBlock]) {
-      const controlBorder = extractHexToken(block, '--control-border');
-      const controlTrack = extractHexToken(block, '--control-track');
-      const surface = extractHexToken(block, '--surface');
-      const paper = extractHexToken(block, '--paper');
-      const alt = extractHexToken(block, '--alt');
-      const rose = extractHexToken(block, '--rose');
+    const controlBorder = extractLightDarkHexTokens(
+      rootBlock,
+      '--control-border',
+    );
+    const controlTrack = extractLightDarkHexTokens(
+      rootBlock,
+      '--control-track',
+    );
+    const surface = extractLightDarkHexTokens(rootBlock, '--surface');
+    const paper = extractLightDarkHexTokens(rootBlock, '--paper');
+    const alt = extractLightDarkHexTokens(rootBlock, '--alt');
+    const highlight = extractLightDarkHexTokens(rootBlock, '--highlight-color');
 
-      for (const controlColor of [controlBorder, controlTrack]) {
-        expect(contrastRatio(controlColor, surface)).toBeGreaterThanOrEqual(3);
-        expect(contrastRatio(controlColor, paper)).toBeGreaterThanOrEqual(3);
-        expect(contrastRatio(controlColor, alt)).toBeGreaterThanOrEqual(3);
+    // Verify WCAG 2.2 SC 1.4.11 (>= 3:1) contrast directly from parsed light-dark() tokens
+    for (const mode of ['light', 'dark'] as const) {
+      for (const controlColor of [controlBorder[mode], controlTrack[mode]]) {
+        expect(
+          contrastRatio(controlColor, surface[mode]),
+        ).toBeGreaterThanOrEqual(3);
+        expect(contrastRatio(controlColor, paper[mode])).toBeGreaterThanOrEqual(
+          3,
+        );
+        expect(contrastRatio(controlColor, alt[mode])).toBeGreaterThanOrEqual(
+          3,
+        );
       }
 
-      // Thumb (--surface) vs checked (--rose) and unchecked (--control-track)
-      expect(contrastRatio(surface, rose)).toBeGreaterThanOrEqual(3);
-      expect(contrastRatio(surface, controlTrack)).toBeGreaterThanOrEqual(3);
+      // Thumb (--surface) vs checked (--highlight-color) and unchecked (--control-track)
+      expect(
+        contrastRatio(surface[mode], highlight[mode]),
+      ).toBeGreaterThanOrEqual(3);
+      expect(
+        contrastRatio(surface[mode], controlTrack[mode]),
+      ).toBeGreaterThanOrEqual(3);
     }
   });
 

@@ -6,12 +6,13 @@ import type {
   CliSecurityBridge,
   FolderGrant,
   FolderRef,
+  PreferencesPatch,
   SettingsChange,
   Settings as SettingsData,
   WorkerOccupancySnapshot,
 } from '@tiny-bunny/shared-contract';
-import { X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { SidePanelHeader } from '@/components/blocks';
 import { Button } from '@/components/ui/button';
 import type { WorkersBridgeSlice } from '@/components/WorkersConfigPanel';
 import {
@@ -32,14 +33,15 @@ import { SettingsFoldersSection } from '@/features/settings/SettingsFoldersSecti
 import { SettingsLookSection } from '@/features/settings/SettingsLookSection';
 import type { SettingsSection } from '@/stores';
 
-const PRIMARY_NAV_ITEMS: readonly {
-  readonly id: Exclude<SettingsSection, 'advanced'>;
+const NAV_ITEMS: readonly {
+  readonly id: SettingsSection;
   readonly label: string;
 }[] = [
   { id: 'account', label: '账号与模型' },
   { id: 'apps', label: '小程序与插件' },
   { id: 'folders', label: '文件夹' },
   { id: 'look', label: '外观与数据' },
+  { id: 'advanced', label: '高级' },
 ];
 
 export interface SettingsScreenProps {
@@ -52,7 +54,7 @@ export interface SettingsScreenProps {
   readonly settings: SettingsData;
   readonly onChange?: (change: SettingsChange) => Promise<boolean> | undefined;
   readonly onUpdatePreferences?: (
-    patch: Partial<Pick<SettingsData['preferences'], 'theme' | 'keepInTray'>>,
+    patch: PreferencesPatch,
   ) => Promise<boolean> | undefined;
   readonly cliAccount?: CliAccountBridge;
   readonly cliSecurity?: CliSecurityBridge;
@@ -123,6 +125,16 @@ export function SettingsScreen({
 
   const activeSection: SettingsSection = controlledSection ?? localSection;
 
+  const activeNavRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (visible && activeSection) {
+      activeNavRef.current?.scrollIntoView?.({
+        block: 'nearest',
+        inline: 'nearest',
+      });
+    }
+  }, [activeSection, visible]);
+
   const handleSelectSection = (next: SettingsSection) => {
     setLocalSection(next);
     onSelectSection?.(next);
@@ -136,29 +148,22 @@ export function SettingsScreen({
       data-testid="settings-screen"
       data-settings-section={activeSection}
     >
-      <header className="tb-side-head">
-        <h3 className="m-0 text-lg font-semibold text-foreground">设置</h3>
-        <span className="text-xs text-faint">本地生效 · 无遥测</span>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="ml-auto"
-          title="关闭设置"
-          aria-label="关闭设置"
-          data-testid="settings-close-btn"
-          onClick={close}
-        >
-          <X className="size-4" aria-hidden="true" />
-        </Button>
-      </header>
+      <SidePanelHeader
+        title="设置"
+        closeLabel="关闭设置"
+        closeTestId="settings-close-btn"
+        onClose={close}
+      />
 
       <div className="settings-shell">
         <nav className="settings-nav" aria-label="设置分节">
-          {PRIMARY_NAV_ITEMS.map((item) => (
+          {NAV_ITEMS.map((item) => (
             <Button
               key={item.id}
+              ref={activeSection === item.id ? activeNavRef : undefined}
               variant="ghost"
-              className="settings-nav-item w-full justify-start text-left aria-[current=page]:bg-card aria-[current=page]:font-semibold aria-[current=page]:text-foreground"
+              size="xs"
+              className="settings-nav-item shrink-0 aria-[current=page]:bg-muted aria-[current=page]:font-semibold aria-[current=page]:text-foreground max-[396px]:px-1"
               aria-current={activeSection === item.id ? 'page' : undefined}
               data-settings-nav={item.id}
               data-testid={`settings-nav-${item.id}`}
@@ -167,17 +172,6 @@ export function SettingsScreen({
               {item.label}
             </Button>
           ))}
-          <hr className="settings-nav-divider" />
-          <Button
-            variant="ghost"
-            className="settings-nav-item w-full justify-start text-left aria-[current=page]:bg-card aria-[current=page]:font-semibold aria-[current=page]:text-foreground"
-            aria-current={activeSection === 'advanced' ? 'page' : undefined}
-            data-settings-nav="advanced"
-            data-testid="settings-nav-advanced"
-            onClick={() => handleSelectSection('advanced')}
-          >
-            高级
-          </Button>
         </nav>
 
         <div className="pages settings settings-page">

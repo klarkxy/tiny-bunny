@@ -19,11 +19,17 @@ import {
 } from 'lucide-react';
 import { memo } from 'react';
 import { AnimatedNumber } from '@/components/AnimatedNumber';
+import { TechnicalDetails } from '@/components/blocks';
 import { ConfirmAlertDialog } from '@/components/ConfirmAlertDialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useOptionalBridge } from '@/context/BridgeContext';
+import {
+  formatRelativeWorktreeDisplay,
+  formatWorkspaceFolderName,
+  SERVICE_NAME,
+} from '@/lib/copy';
 import { cn } from '@/lib/utils';
 import { SwarmBoardTab } from './SwarmBoardTab';
 import { SwarmDecisionsTab } from './SwarmDecisionsTab';
@@ -162,7 +168,7 @@ export const SwarmDetailView = memo(function SwarmDetailView({
         {!hasSwarmBridge && (
           <div className="account-card">
             <p className="account-hint">
-              当前桌面桥接暂未启用 Swarm v2 接口，请升级 Core 后重试。
+              当前桌面桥接暂未启用蜂群协作接口，请升级{SERVICE_NAME}后重试。
             </p>
           </div>
         )}
@@ -350,9 +356,22 @@ export const SwarmDetailView = memo(function SwarmDetailView({
               <p className="m-0 whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">
                 {ctrl.activeSwarm.goal}
               </p>
-              <span className="break-all font-mono text-xs text-faint">
-                工作区：{ctrl.activeSwarm.rootWorkspacePath}
+              <span className="truncate text-xs text-faint">
+                工作区：
+                {formatWorkspaceFolderName(ctrl.activeSwarm.rootWorkspacePath)}
               </span>
+              <TechnicalDetails
+                testId="swarm-header-details"
+                items={[
+                  { label: '蜂群编号', value: ctrl.activeSwarm.id },
+                  {
+                    label: '工作区目录',
+                    value: formatWorkspaceFolderName(
+                      ctrl.activeSwarm.rootWorkspacePath,
+                    ),
+                  },
+                ]}
+              />
             </div>
           )}
 
@@ -366,6 +385,7 @@ export const SwarmDetailView = memo(function SwarmDetailView({
               canKillMember={Boolean(bridge.killSwarmMember)}
               onStopMember={(mem) => void ctrl.handleStopMember(mem)}
               onRequestKillMember={ctrl.setKillMemberTarget}
+              onNotify={onNotify}
             />
           </TabsContent>
 
@@ -423,7 +443,7 @@ export const SwarmDetailView = memo(function SwarmDetailView({
         }
         description={
           ctrl.killMemberTarget
-            ? `成员 @${ctrl.killMemberTarget.name} 将立即停止且无法恢复。其独立 Worktree 中未提交或未合并的改动会被安全保留，稍后可在「设置 › 高级 › 工作器与并发」中查看或清理。`
+            ? `成员 @${ctrl.killMemberTarget.name} 将立即停止且无法恢复。其独立分支目录中未提交或未合并的改动会被安全保留，稍后可在「设置 › 高级 › 同时运行与助手」中查看或清理。`
             : ''
         }
         confirmLabel="确认终止"
@@ -452,18 +472,20 @@ export const SwarmDetailView = memo(function SwarmDetailView({
             {ctrl.shareWorktreeMembers.length > 0 && (
               <span className="flex flex-col gap-1.5 rounded-sm border border-warning/40 bg-secondary/75 p-2 text-xs text-foreground">
                 <strong className="text-warning">
-                  Worktree 安全保护（共 {ctrl.shareWorktreeMembers.length}{' '}
-                  个独立工作树）
+                  独立分支目录安全保护（共 {ctrl.shareWorktreeMembers.length}{' '}
+                  个）
                 </strong>
                 <span className="text-muted-foreground">
-                  默认仅清理干净的 Worktree；存在未提交修改或未合并提交的脏
-                  Worktree 将被安全保留在磁盘上。
+                  默认仅清理干净的目录；存在未提交修改或未合并提交的目录将被安全保留在磁盘上。
                 </span>
                 <span className="flex flex-col gap-1 font-mono text-xs break-all whitespace-pre-wrap">
                   {ctrl.shareWorktreeMembers.map((mem) => (
                     <span key={mem.id}>
-                      • @{mem.name}: {mem.branch ?? 'detached'}
-                      {mem.worktreePath ? ` (${mem.worktreePath})` : ''}
+                      • @{mem.name}：
+                      {mem.branch ??
+                        (mem.worktreePath
+                          ? formatRelativeWorktreeDisplay(mem.worktreePath)
+                          : '独立分支')}
                     </span>
                   ))}
                 </span>
@@ -475,9 +497,7 @@ export const SwarmDetailView = memo(function SwarmDetailView({
                       ctrl.setForceDeleteWorktrees(e.target.checked)
                     }
                   />
-                  <span>
-                    同时强制删除未提交/未合并的脏 Worktree（不可恢复）
-                  </span>
+                  <span>同时强制删除未提交/未合并的改动目录（不可恢复）</span>
                 </label>
               </span>
             )}

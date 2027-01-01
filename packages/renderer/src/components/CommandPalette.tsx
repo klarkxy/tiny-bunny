@@ -37,6 +37,7 @@ import {
   CommandShortcut,
 } from '@/components/ui/command';
 import { shouldPrefillSlashCommand } from '@/lib/btw';
+import { formatShortcut } from '@/lib/platform';
 import { normalizeCommandName } from '@/SlashMenu';
 
 type ThemeMode = Settings['preferences']['theme'];
@@ -155,6 +156,8 @@ export function CommandPalette({
     void onExecuteSlashCommand?.(cmd, '');
   };
 
+  const paletteShortcut = formatShortcut('K');
+
   return (
     <CommandDialog
       open={open}
@@ -164,9 +167,11 @@ export function CommandPalette({
       }}
       container={container}
       title="全局命令面板"
-      description="搜索快捷命令、切换视图、主题或执行工作区操作"
+      description={`搜索快捷命令、切换视图、主题或执行工作区操作（${paletteShortcut}）`}
     >
-      <CommandInput placeholder="搜索 /命令、看板、设置、主题或操作…" />
+      <CommandInput
+        placeholder={`搜索 /命令、看板、设置、主题或操作…（${paletteShortcut}）`}
+      />
       <CommandList>
         <CommandEmpty>
           {slashCommandsLoading ? '正在加载命令目录…' : '没有匹配的命令或操作'}
@@ -260,11 +265,13 @@ export function CommandPalette({
           )}
           {onOpenWorkers && (
             <CommandItem
-              value="nav:workers 工作器 并发配额 外部适配器 workers concurrency adapters"
+              value="nav:workers 同时运行 外部助手 工作器 并发配额 外部适配器 workers concurrency adapters"
               keywords={[
                 'workers',
                 'concurrency',
                 'adapters',
+                '同时运行',
+                '外部助手',
                 '工作器',
                 '并发',
                 '适配器',
@@ -272,7 +279,7 @@ export function CommandPalette({
               onSelect={() => runAndClose(onOpenWorkers)}
             >
               <Sliders aria-hidden="true" />
-              <span>工作器与 8 维并发</span>
+              <span>同时运行与外部助手</span>
             </CommandItem>
           )}
           <CommandItem
