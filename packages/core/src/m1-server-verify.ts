@@ -484,6 +484,43 @@ export async function runM1ServerVerify(
     });
     assert.equal(badGrantRelativePath.status, 400);
 
+    assert.equal(snap.state.settings.preferences.palette, undefined);
+    const customPalette = {
+      preset: 'custom',
+      accent: '#aBCdef',
+      background: '#012345',
+    };
+    const putPalette = (palette: unknown) =>
+      rawHttpRequest({
+        port: server1.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ kind: 'preferences', preferences: { palette } }),
+      });
+    for (const invalid of [
+      null,
+      { ...customPalette, preset: 'unknown' },
+      { ...customPalette, accent: '#abc' },
+      { ...customPalette, background: '#12345678' },
+      { ...customPalette, background: 'tomato' },
+      { ...customPalette, extra: true },
+    ]) {
+      assert.equal((await putPalette(invalid)).status, 400);
+    }
+    assert.equal((await putPalette(customPalette)).status, 200);
+    const forestPalette = { ...customPalette, preset: 'forest' };
+    const forestResponse = await putPalette({
+      ...forestPalette,
+      accent: '#000000',
+      background: '#ffffff',
+    });
+    assert.equal(forestResponse.status, 200);
+    assert.deepEqual(forestResponse.json<Settings>().preferences, {
+      ...snap.state.settings.preferences,
+      palette: forestPalette,
+    });
+
     const okPrefs = await rawHttpRequest({
       port: server1.port,
       method: 'PUT',
@@ -1058,6 +1095,10 @@ export async function runM1ServerVerify(
     );
     assert.equal(snapAfterRestart.state.bunny.segmentId, segmentBeforeRestart);
     assert.equal(snapAfterRestart.state.settings.preferences.theme, 'dark');
+    assert.deepEqual(
+      snapAfterRestart.state.settings.preferences.palette,
+      forestPalette,
+    );
     assert.equal(snapAfterRestart.state.settings.preferences.telemetry, false);
     assert.ok(
       snapAfterRestart.state.settings.files.folders.some(

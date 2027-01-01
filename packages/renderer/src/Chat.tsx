@@ -1085,15 +1085,15 @@ export const Composer = memo(function Composer({
           )}
           <Button
             variant="ghost"
-            size="sm"
+            size="icon-sm"
             title="添加附件"
             aria-label="添加附件"
             onClick={() =>
               onPickAttachments ? onPickAttachments() : files.current?.click()
             }
           >
-            <Paperclip className="size-3.5" aria-hidden="true" />
-            <span className="bar-label">附件</span>
+            <Paperclip className="size-4" aria-hidden="true" />
+            <span className="bar-label sr-only">附件</span>
           </Button>
 
           {(onCompact || onPrepareTurnOver || flip) && (

@@ -324,8 +324,7 @@ export function SettingsAccountSection({
 
   return (
     <section data-testid="settings-section-account">
-      <h4 className="tb-page-title">账号与模型</h4>
-      <p className="tb-page-lead">Bunny 用哪个模型干活，都在这一页定。</p>
+      <h4 className="sr-only">账号与模型</h4>
 
       {cliAccount ? (
         <CliAccountPanel
@@ -345,7 +344,7 @@ export function SettingsAccountSection({
         </div>
       )}
 
-      <div className="tb-section-label">谁用哪个模型</div>
+      <h5 className="tb-section-label">角色模型</h5>
       {runnableProviders.length === 0 ? (
         <div className="tb-card" data-testid="account-roles-unconfigured-hint">
           <p className="account-hint">

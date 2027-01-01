@@ -1,4 +1,12 @@
-import { KeyRound, LogIn, Plus } from 'lucide-react';
+import {
+  AudioLines,
+  Columns2,
+  FilePenLine,
+  KeyRound,
+  LogIn,
+  type LucideIcon,
+  Plus,
+} from 'lucide-react';
 import { Button } from '@/components/ui/button';
 
 export type FirstLaunchAccountIntent = 'login' | 'api-key' | 'custom-provider';
@@ -88,21 +96,25 @@ export function FirstLaunchCard({
 
 const EMPTY_CHAT_SUGGESTIONS: readonly {
   readonly id: string;
+  readonly icon: LucideIcon;
   readonly label: string;
   readonly prompt: string;
 }[] = [
   {
     id: 'meeting-notes',
+    icon: AudioLines,
     label: '整理会议纪要',
     prompt: '帮我把这份会议录音整理成纪要',
   },
   {
     id: 'compare-quotes',
+    icon: Columns2,
     label: '对比几份报价',
     prompt: '对比一下这三份报价',
   },
   {
     id: 'rewrite-readme',
+    icon: FilePenLine,
     label: '改写 README',
     prompt: '把这个仓库的 README 改得更好读',
   },
@@ -132,12 +144,14 @@ export function EmptyChatWelcome({
           {EMPTY_CHAT_SUGGESTIONS.map((item) => (
             <Button
               key={item.id}
-              variant="secondary"
+              variant="ghost"
               size="sm"
-              className="tb-empty-suggest-chip rounded-full font-normal text-muted-foreground hover:text-foreground"
+              title={item.prompt}
+              className="tb-empty-suggest-chip font-normal"
               data-testid={`empty-suggest-${item.id}`}
               onClick={() => onSelectSuggestion(item.prompt)}
             >
+              <item.icon className="size-3.5" aria-hidden="true" />
               {item.label}
             </Button>
           ))}

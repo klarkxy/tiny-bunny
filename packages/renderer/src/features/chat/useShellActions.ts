@@ -6,8 +6,8 @@ import type {
   HistoryLocationRef,
   HistorySearchOptions,
   MiniApp,
+  PreferencesPatch,
   SettingsChange,
-  Settings as SettingsData,
   SwarmSummary,
   Task,
 } from '@tiny-bunny/shared-contract';
@@ -469,9 +469,7 @@ export function useShellActions({
   );
 
   const handleUpdatePreferences = useCallback(
-    (
-      patch: Partial<Pick<SettingsData['preferences'], 'theme' | 'keepInTray'>>,
-    ): Promise<boolean> =>
+    (patch: PreferencesPatch): Promise<boolean> =>
       stores.account.updatePreferences(
         liveBridge,
         stores.shell,

@@ -114,6 +114,7 @@ import type {
   UpdateQueuedMessageInput,
 } from '../../shared-contract/src/realtime-chat.js';
 import type {
+  ColorPalette,
   Settings,
   SettingsChange,
 } from '../../shared-contract/src/settings.js';
@@ -128,6 +129,30 @@ import type { CoreWorkersApi } from './workers.js';
 
 export type * from './swarm.js';
 export type * from './workers.js';
+
+const palettePresets: readonly ColorPalette['preset'][] = [
+  'slate',
+  'ocean',
+  'forest',
+  'plum',
+  'sand',
+  'custom',
+];
+const hexColor = /^#[0-9a-f]{6}$/i;
+
+export function isColorPalette(value: unknown): value is ColorPalette {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { preset, accent, background } = value as Partial<ColorPalette>;
+  return (
+    Object.keys(value).length === 3 &&
+    preset !== undefined &&
+    palettePresets.includes(preset) &&
+    typeof accent === 'string' &&
+    hexColor.test(accent) &&
+    typeof background === 'string' &&
+    hexColor.test(background)
+  );
+}
 
 /** Only Electron Main may supply paths verified from a native picker or a trusted OS drop. */
 export interface RegisterAttachmentsInput {

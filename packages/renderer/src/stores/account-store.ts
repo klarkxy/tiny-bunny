@@ -1,5 +1,6 @@
 import type {
   BunnyBridge,
+  PreferencesPatch,
   SettingsChange,
   Settings as SettingsData,
 } from '@tiny-bunny/shared-contract';
@@ -31,7 +32,7 @@ export interface AccountStore extends ExternalStore<AccountStoreState> {
     bridge: BunnyBridge,
     shellStore: ShellStore,
     conversationStore: ConversationStore,
-    patch: Partial<Pick<SettingsData['preferences'], 'theme' | 'keepInTray'>>,
+    patch: PreferencesPatch,
     onNotify?: (message: string) => void,
   ): Promise<boolean>;
   dispose(): void;
@@ -137,25 +138,30 @@ export function createAccountStore(): AccountStore {
     bridge: BunnyBridge,
     shellStore: ShellStore,
     conversationStore: ConversationStore,
-    patch: Partial<Pick<SettingsData['preferences'], 'theme' | 'keepInTray'>>,
+    patch: PreferencesPatch,
     onNotify?: (message: string) => void,
   ): Promise<boolean> => {
     const next = preferencesWriteChain
       .catch(() => false)
       .then(async () => {
         const latestPrefs = shellStore.getState().shell.settings.preferences;
-        // Explicitly send ONLY the writable `theme` and `keepInTray` fields
-        // so Core never receives read-only `telemetry` or `history` keys.
+        // A concurrent settings write can leave the local palette stale.
+        // Only an explicit palette edit should replace the saved colors.
+        const { palette, theme, keepInTray } = patch;
         return updateSettings(
           bridge,
           shellStore,
           conversationStore,
           {
             kind: 'preferences',
-            preferences: {
-              theme: patch.theme ?? latestPrefs.theme,
-              keepInTray: patch.keepInTray ?? latestPrefs.keepInTray,
-            },
+            preferences:
+              palette && theme === undefined && keepInTray === undefined
+                ? { palette }
+                : {
+                    theme: theme ?? latestPrefs.theme,
+                    keepInTray: keepInTray ?? latestPrefs.keepInTray,
+                    ...(palette && { palette }),
+                  },
           },
           onNotify,
         );

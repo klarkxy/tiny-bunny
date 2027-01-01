@@ -3,7 +3,7 @@ import type {
   InlineCard,
   SwarmSummary,
 } from '@tiny-bunny/shared-contract';
-import { ChevronRight, Plus, Users } from 'lucide-react';
+import { Plus, Users } from 'lucide-react';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { FilterChipGroup, type FilterChipItem } from '@/AccessiblePrimitives';
 import { SidePanelHeader } from '@/components/blocks';
@@ -122,8 +122,8 @@ export const TaskListView = memo(function TaskListView({
         )}
 
         {swarms.length > 0 && (
-          <section className="flex flex-col gap-1" aria-label="蜂群任务">
-            <div className="tb-section-label">蜂群协同任务</div>
+          <section className="task-list" aria-label="蜂群任务">
+            <h4 className="tb-section-label">蜂群协同任务</h4>
             {swarms.map((swarm) => {
               const statusMeta = SWARM_STATUS_META[swarm.status];
               return (
@@ -139,16 +139,13 @@ export const TaskListView = memo(function TaskListView({
                     aria-hidden="true"
                   />
                   <div className="min-w-0 flex-1 text-left">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <strong className="truncate text-sm text-foreground">
+                    <div className="flex items-center gap-1.5">
+                      <strong
+                        className="truncate text-sm font-medium text-foreground"
+                        title={swarm.title}
+                      >
                         {swarm.title}
                       </strong>
-                      <Badge variant={statusMeta.variant}>
-                        {statusMeta.label}
-                      </Badge>
-                      <Badge variant="outline">
-                        {SWARM_MODE_LABELS[swarm.mode]}
-                      </Badge>
                       {swarm.pendingDecisions > 0 && (
                         <Badge variant="default">
                           待审批 {swarm.pendingDecisions}
@@ -156,15 +153,17 @@ export const TaskListView = memo(function TaskListView({
                       )}
                     </div>
                     <p className="m-0 mt-0.5 truncate text-xs text-muted-foreground">
+                      {SWARM_MODE_LABELS[swarm.mode]} ·{' '}
                       {swarm.memberCounts.working} 运行 ·{' '}
-                      {swarm.memberCounts.pending} 排队 · 更新于{' '}
-                      {formatShortTime(swarm.updatedAt)}
+                      {swarm.memberCounts.pending} 排队
                     </p>
                   </div>
-                  <ChevronRight
-                    className="ml-auto size-4 shrink-0 text-faint"
-                    aria-hidden="true"
-                  />
+                  <span className="flex shrink-0 flex-col items-end gap-0.5 text-xs tabular-nums text-muted-foreground">
+                    <Badge variant={statusMeta.variant}>
+                      {statusMeta.label}
+                    </Badge>
+                    {formatShortTime(swarm.updatedAt)}
+                  </span>
                 </Button>
               );
             })}
@@ -172,17 +171,15 @@ export const TaskListView = memo(function TaskListView({
         )}
 
         {visibleTasks.length === 0 && swarms.length === 0 ? (
-          <div className="tb-card">
-            <p className="account-hint">
-              {selectedSpaceId
-                ? '当前空间下还没有任务。'
-                : '当前还没有任务。直接向 Bunny 说出需求，后台执行中的任务与蜂群协作会展示在这里。'}
-            </p>
-          </div>
+          <p className="account-hint">
+            {selectedSpaceId
+              ? '当前空间下还没有任务。'
+              : '当前还没有任务。向 Bunny 提出需求后，可在这里查看后台任务和蜂群进度。'}
+          </p>
         ) : visibleTasks.length === 0 ? null : (
           <div className="task-list">
             {swarms.length > 0 && (
-              <div className="tb-section-label">后台任务</div>
+              <h4 className="tb-section-label">后台任务</h4>
             )}
             {visibleTasks.map((task) => {
               const p = task.progress;
@@ -208,18 +205,29 @@ export const TaskListView = memo(function TaskListView({
                   />
                   <div className="min-w-0 flex-1 text-left">
                     <div className="flex items-center gap-2">
-                      <strong className="truncate text-sm text-foreground">
+                      <strong
+                        className="truncate text-sm font-medium text-foreground"
+                        title={task.title}
+                      >
                         {task.title}
                       </strong>
-                      {task.spaceName && (
-                        <Badge variant="secondary">{task.spaceName}</Badge>
-                      )}
                       {hasTaskPending && (
                         <Badge variant="default">待决定</Badge>
                       )}
                     </div>
-                    <p className="m-0 mt-0.5 truncate text-xs text-muted-foreground">
-                      {task.label}
+                    <p className="m-0 mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+                      {task.spaceName && (
+                        <span
+                          className="max-w-[45%] truncate"
+                          title={task.spaceName}
+                        >
+                          {task.spaceName}
+                        </span>
+                      )}
+                      {task.spaceName && task.label && <span>·</span>}
+                      <span className="truncate" title={task.label}>
+                        {task.label}
+                      </span>
                     </p>
                     {p && (
                       <progress
@@ -245,14 +253,12 @@ export const TaskListView = memo(function TaskListView({
                       </div>
                     )}
                   </div>
-                  <span className="ml-auto shrink-0 text-xs text-faint">
-                    {p ? `${p.done}/${p.total}` : getTaskStateLabel(task)} ·{' '}
-                    {task.updatedAt.slice(11, 16)}
+                  <span className="flex shrink-0 flex-col items-end gap-0.5 text-xs tabular-nums text-muted-foreground">
+                    <span>
+                      {p ? `${p.done}/${p.total}` : getTaskStateLabel(task)}
+                    </span>
+                    <span>{task.updatedAt.slice(11, 16)}</span>
                   </span>
-                  <ChevronRight
-                    className="size-4 shrink-0 text-faint"
-                    aria-hidden="true"
-                  />
                 </Button>
               );
             })}

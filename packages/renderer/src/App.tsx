@@ -30,6 +30,7 @@ import {
 } from '@/features/chat/useTurnOverAndCompact';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { MotionRoot } from '@/lib/motion';
+import { paletteStyle } from '@/lib/palette';
 import { useChatStickToBottom } from '@/lib/use-chat-scroll';
 import { ChatScreen } from '@/screens/ChatScreen';
 import { DrawerScreen } from '@/screens/DrawerScreen';
@@ -639,6 +640,10 @@ function LiveApp() {
       <TooltipProvider delayDuration={300}>
         <main
           data-theme={activeTheme}
+          data-palette={
+            liveShell.settings.preferences.palette?.preset ?? 'slate'
+          }
+          style={paletteStyle(liveShell.settings.preferences.palette)}
           className={[
             layoutMode === 'desk'
               ? 'desk'
