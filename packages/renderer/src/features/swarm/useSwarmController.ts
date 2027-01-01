@@ -493,7 +493,7 @@ export function useSwarmController({
     }
     if (!startProfileId) {
       setPanelError(
-        '当前没有可用的已启用工作器配置档，请先在「设置 › 高级」中启用。',
+        '当前没有可用的已启用助手配置，请先在「设置 › 高级 › 同时运行与助手」中启用。',
       );
       return;
     }

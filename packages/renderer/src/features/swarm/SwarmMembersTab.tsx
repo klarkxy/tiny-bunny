@@ -22,7 +22,7 @@ import {
   copyTextToClipboard,
   formatBuiltinProfileLabel,
   formatRelativeWorktreeDisplay,
-  formatUserFacingError,
+  formatRuntimeErrorDetail,
 } from '@/lib/copy';
 import {
   MOTION_CARD_ANIMATE,
@@ -267,7 +267,7 @@ export function SwarmMembersTab({
                   aria-hidden="true"
                 />
                 <span className="break-words">
-                  {formatUserFacingError(member.lastError, member.lastError)}
+                  {formatRuntimeErrorDetail(member.lastError, member.lastError)}
                 </span>
               </div>
             )}

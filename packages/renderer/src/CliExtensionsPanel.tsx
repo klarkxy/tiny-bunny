@@ -158,6 +158,7 @@ export function CliExtensionsPanel({
 
   // --- MCP state ---
   const [mcpServers, setMcpServers] = useState<readonly CliMcpServer[]>([]);
+  const [offlineRuntime, setOfflineRuntime] = useState(false);
   const [mcpLoading, setMcpLoading] = useState(false);
   const [mcpBusyId, setMcpBusyId] = useState<string | null>(null);
   const [confirmDeleteMcpId, setConfirmDeleteMcpId] = useState<string | null>(
@@ -436,6 +437,7 @@ export function CliExtensionsPanel({
           }
           setSessionDraftReady(true);
           setSessionDraftLoadFailed(false);
+          setOfflineRuntime(false);
         } else if (
           convId &&
           !overrideResult.ok &&
@@ -444,7 +446,9 @@ export function CliExtensionsPanel({
           activeConversationIdRef.current === convId
         ) {
           setSessionDraftLoadFailed(true);
-          if (!isOfflineRuntimeUnavailableError(overrideResult.error)) {
+          if (isOfflineRuntimeUnavailableError(overrideResult.error)) {
+            setOfflineRuntime(true);
+          } else {
             setBanner({
               ok: false,
               text: formatUserFacingError(
@@ -456,7 +460,9 @@ export function CliExtensionsPanel({
         }
       } catch (err) {
         if (seq !== mcpSeqRef.current) return;
-        if (!isOfflineRuntimeUnavailableError(err)) {
+        if (isOfflineRuntimeUnavailableError(err)) {
+          setOfflineRuntime(true);
+        } else {
           setBanner({
             ok: false,
             text: formatUserFacingError(err, '读取外部工具列表失败'),
@@ -560,6 +566,7 @@ export function CliExtensionsPanel({
         }
         setInstalledPlugins(installed);
         setInstalledStatusReady(true);
+        setOfflineRuntime(false);
         onInstalledPluginIdsChangeRef.current?.(
           installed.map((p) => p.id),
           true,
@@ -568,7 +575,9 @@ export function CliExtensionsPanel({
       } catch (err) {
         if (seq !== pluginsSeqRef.current) return;
         setInstalledStatusReady(false);
-        if (!isOfflineRuntimeUnavailableError(err)) {
+        if (isOfflineRuntimeUnavailableError(err)) {
+          setOfflineRuntime(true);
+        } else {
           setBanner({
             ok: false,
             text: formatUserFacingError(err, '读取插件列表失败'),
@@ -596,9 +605,12 @@ export function CliExtensionsPanel({
       )
         return;
       setSkills(list);
+      setOfflineRuntime(false);
     } catch (err) {
       if (seq !== skillsSeqRef.current) return;
-      if (!isOfflineRuntimeUnavailableError(err)) {
+      if (isOfflineRuntimeUnavailableError(err)) {
+        setOfflineRuntime(true);
+      } else {
         setBanner({
           ok: false,
           text: formatUserFacingError(err, '读取技能列表失败'),
@@ -1453,6 +1465,17 @@ export function CliExtensionsPanel({
             </div>
           </div>
         )}
+
+      {offlineRuntime && !banner && (
+        <div
+          className="account-banner"
+          role="status"
+          data-tone="info"
+          data-testid="extensions-offline-hint"
+        >
+          <span>{COPY_GLOSSARY.offlineRuntimeCalmHint}</span>
+        </div>
+      )}
 
       {banner && (
         <div

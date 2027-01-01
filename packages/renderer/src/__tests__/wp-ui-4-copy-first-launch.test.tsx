@@ -2,6 +2,7 @@ import type {
   Board as BoardData,
   CliAccountBridge,
   CliExtensionsBridge,
+  CliSecurityBridge,
   RetainedWorktreeRecord,
   Settings,
   SwarmDecisionRecord,
@@ -20,6 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { checkFeaturesDirectory } from '../../../../scripts/check-renderer-ui-hygiene.mjs';
 import { Feed } from '../Chat';
 import { CliExtensionsPanel } from '../CliExtensionsPanel';
+import { CliSecurityPanel } from '../CliSecurityPanel';
 import { PortalContainerProvider } from '../components/ui/portal-container';
 import { WorkersConfigPanel } from '../components/WorkersConfigPanel';
 import { ChatHeader } from '../features/chat/ChatHeader';
@@ -732,6 +734,7 @@ describe('WP-UI-4: Human Copy Glossary, First-Launch Onboarding, Technical Detai
   it('sanitizes Electron IPC error noise and maps builtin/worktree helpers in lib/copy.ts', async () => {
     const {
       formatUserFacingError,
+      formatRuntimeErrorDetail,
       formatRelativeWorktreeDisplay,
       formatBuiltinProfileLabel,
       SERVICE_NAME,
@@ -771,6 +774,13 @@ describe('WP-UI-4: Human Copy Glossary, First-Launch Onboarding, Technical Detai
     const relPosix = formatRelativeWorktreeDisplay('/tmp/wt/worker-1');
     expect(relPosix).not.toContain('/tmp/wt');
     expect(relPosix).toBe('worker-1');
+
+    // Real worker runtime errors preserve upstream cause while stripping transport prefixes
+    const workerErr = formatRuntimeErrorDetail(
+      new Error('Error: fetch failed: ECONNREFUSED 127.0.0.1:11434'),
+    );
+    expect(workerErr).toContain('ECONNREFUSED');
+    expect(workerErr).not.toContain('后台服务');
   });
 
   it('renders First-Launch Welcome Card when unconfigured and calm empty state with suggestion chips when ready', () => {
@@ -1068,16 +1078,17 @@ describe('WP-UI-4: Human Copy Glossary, First-Launch Onboarding, Technical Detai
     expect(clipboardWriteText).toHaveBeenCalledWith(fullWorktreePath);
 
     // Check SwarmDecisionsTab & TaskDetailView "详细信息" Collapsible
+    // Also verifies risk classification still marks write/exec toolName as elevated ("敏感操作")
     const decision: SwarmDecisionRecord = {
       id: 'dec-1',
       swarmId: 'sw-alpha',
       memberId: 'mem-worker-1',
       memberName: 'page-helper',
       requestId: 'req-dec-1',
-      toolName: 'edit_file',
-      action: '修改登录表单',
+      toolName: 'write_file',
+      action: 'edit',
       target: 'src/pages/Login.tsx',
-      reason: '替换旧表单样式',
+      reason: '',
       state: 'pending',
       swarmMeta: {
         swarmId: 'sw-alpha',
@@ -1105,6 +1116,8 @@ describe('WP-UI-4: Human Copy Glossary, First-Launch Onboarding, Technical Detai
         </MotionRoot>,
       );
     });
+    expect(decHost.textContent).toContain('敏感操作');
+    expect(decHost.querySelector('[data-risk="elevated"]')).not.toBeNull();
     expect(decHost.textContent).not.toContain('sw-alpha');
     expect(decHost.textContent).not.toContain('mem-worker-1');
     const decDetailsBtn = must(
@@ -1212,6 +1225,31 @@ describe('WP-UI-4: Human Copy Glossary, First-Launch Onboarding, Technical Detai
     });
     expect(swarmHost.textContent).not.toContain(fullWorktreePath);
     expect(swarmHost.textContent).not.toContain('C:\\Users\\alice\\Projects');
+
+    // Open Delete Swarm dialog and verify portal content also masks raw worktreePath
+    const deleteSwarmBtn = must(
+      findAll(
+        swarmHost,
+        (el) => el.getAttribute('aria-label') === '删除蜂群',
+      )[0],
+      'delete-swarm-btn',
+    );
+    await act(async () => {
+      deleteSwarmBtn.click();
+      await Promise.resolve();
+    });
+    const deleteDialog = must(
+      findAll(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      )[0],
+      'delete-swarm-alertdialog',
+    );
+    expect(deleteDialog.textContent).toContain(
+      'worker/sw-alpha/login-ui-3f2a9c',
+    );
+    expect(deleteDialog.textContent).not.toContain(fullWorktreePath);
+    expect(deleteDialog.textContent).not.toContain('C:\\Users\\alice');
 
     act(() => {
       root.unmount();
@@ -1367,13 +1405,60 @@ describe('WP-UI-4: Human Copy Glossary, First-Launch Onboarding, Technical Detai
     expect(container.textContent).not.toContain('外部工具·MCP');
     expect(container.textContent).not.toContain('Error invoking remote method');
     expect(container.textContent).not.toContain('CoreHttpError');
+    expect(
+      container.querySelector('[data-testid="extensions-offline-hint"]'),
+    ).not.toBeNull();
     const redBanners = findAll(
       container,
       (el) => el.getAttribute('data-tone') === 'error',
     );
     expect(redBanners.length).toBe(0);
 
-    act(() => root.unmount());
+    // CliSecurityPanel also renders calm offline info instead of permanent loading
+    const offlineSecBridge = {
+      getPermissionMode: vi
+        .fn()
+        .mockRejectedValue(
+          new Error(
+            "Error invoking remote method 'tiny-bunny:cli-security:mode:get': CoreHttpError: Live runtime is unavailable",
+          ),
+        ),
+      listRules: vi.fn().mockRejectedValue(new Error('RUNTIME_UNAVAILABLE')),
+      getSandbox: vi.fn().mockRejectedValue(new Error('RUNTIME_UNAVAILABLE')),
+    } as unknown as CliSecurityBridge;
+    const secHost = doc.createElement('div');
+    container.appendChild(secHost);
+    const secRoot = createRoot(secHost as unknown as Element);
+    await act(async () => {
+      secRoot.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <CliSecurityPanel
+              cliSecurity={offlineSecBridge}
+              visible
+              authorizedFolders={[]}
+              showFolders={false}
+            />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      secHost.querySelector('[data-testid="security-offline-hint"]'),
+    ).not.toBeNull();
+    expect(secHost.textContent).not.toContain('正在读取权限模式…');
+    expect(
+      findAll(secHost, (el) => el.getAttribute('data-tone') === 'error').length,
+    ).toBe(0);
+
+    act(() => {
+      root.unmount();
+      secRoot.unmount();
+    });
   });
 
   it('maintains zero WP-UI-3 UI hygiene violations across packages/renderer/src/features/', () => {

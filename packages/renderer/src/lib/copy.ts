@@ -150,6 +150,18 @@ export function isOfflineRuntimeUnavailableError(err: unknown): boolean {
 }
 
 /**
+ * Cleans transport/class prefixes from worker runtime error details without
+ * rewriting genuine upstream/worker error causes into a host-service message.
+ */
+export function formatRuntimeErrorDetail(
+  err: unknown,
+  fallback = '执行失败',
+): string {
+  const cleaned = stripTransportPrefixes(extractRawErrorMessage(err));
+  return cleaned || fallback;
+}
+
+/**
  * Strips Electron IPC channel wrappers (`Error invoking remote method '...'`)
  * and internal error class prefixes (`CoreHttpError:`) so users always see
  * calm, readable Chinese feedback.

@@ -126,7 +126,7 @@ export function SwarmStartForm({
         </label>
 
         <div className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
-          <span>工作器配置档</span>
+          <span>助手配置</span>
           <Select
             value={selectProfileValue}
             disabled={enabledProfiles.length === 0}
@@ -141,12 +141,12 @@ export function SwarmStartForm({
               aria-label="选择工作器配置档"
               className="w-full"
             >
-              <SelectValue placeholder="暂无已启用配置档" />
+              <SelectValue placeholder="暂无已启用助手配置" />
             </SelectTrigger>
             <SelectContent>
               {enabledProfiles.length === 0 ? (
                 <SelectItem value={EMPTY_PROFILE_SENTINEL} disabled>
-                  暂无已启用配置档
+                  暂无已启用助手配置
                 </SelectItem>
               ) : (
                 enabledProfiles.map((profile) => (
@@ -162,14 +162,16 @@ export function SwarmStartForm({
 
       {enabledProfiles.length === 0 && (
         <div className="flex items-center justify-between gap-2 rounded-sm border border-warning/40 bg-warning-soft px-2.5 py-1.5 text-xs text-foreground">
-          <span>请先在「设置 › 高级」中启用至少一个工作器配置档。</span>
+          <span>
+            请先在「设置 › 高级 › 同时运行与助手」中启用至少一个助手配置。
+          </span>
           {onOpenWorkersSettings && (
             <Button
               size="sm"
               variant="secondary"
               onClick={onOpenWorkersSettings}
             >
-              去配置工作器
+              去配置助手
             </Button>
           )}
         </div>

@@ -485,6 +485,15 @@ function LiveApp() {
 
   const handleSelectSuggestion = useCallback(
     (prompt: string) => {
+      const existingDraft = stores.conversation.getConversation('bunny').draft;
+      if (existingDraft.trim().length > 0 && existingDraft !== prompt) {
+        stores.conversation.setPendingDraftReplace({
+          conversationKey: 'bunny',
+          existingDraft,
+          nextDraft: prompt,
+        });
+        return;
+      }
       stores.conversation.setDraft('bunny', prompt);
       stores.navigation.requestComposerFocus('bunny');
     },

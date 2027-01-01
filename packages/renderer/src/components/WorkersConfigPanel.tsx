@@ -647,7 +647,8 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       profilesReqSeqRef.current += 1;
       setProfilesData(updated);
       onProfilesChanged?.();
-      onNotify?.(`${profile.name} 已${enabled ? '启用' : '停用'}`);
+      const displayName = formatBuiltinProfileLabel(profile.id, profile.name);
+      onNotify?.(`${displayName} 已${enabled ? '启用' : '停用'}`);
     } catch (err) {
       if (!mountedRef.current) return;
       const msg = formatUserFacingError(err, '切换助手状态失败');
@@ -1762,7 +1763,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                       </span>
                     </div>
                     <Switch
-                      aria-label={`启用 ${profile.name}`}
+                      aria-label={`启用 ${displayName}`}
                       checked={profile.enabled}
                       disabled={routingControlsDisabled}
                       onCheckedChange={(checked) =>

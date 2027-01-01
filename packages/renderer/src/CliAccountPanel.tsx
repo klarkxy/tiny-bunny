@@ -49,6 +49,7 @@ import {
   SelectValue,
 } from './components/ui/select';
 import {
+  COPY_GLOSSARY,
   formatUserFacingError,
   isOfflineRuntimeUnavailableError,
 } from './lib/copy';
@@ -417,6 +418,10 @@ export function CliAccountPanel({
           return;
         if (isOfflineRuntimeUnavailableError(err)) {
           setOfflineRuntime(true);
+          if (options?.preserveDraft && modelDraftDirtyRef.current) {
+            setBanner({ ok: true, text: COPY_GLOSSARY.offlineRuntimeCalmHint });
+            return;
+          }
           applyModelsCatalog([], targetScopeKey, { preserveDraft: false });
           return;
         }
@@ -479,6 +484,10 @@ export function CliAccountPanel({
         if (seq !== refreshSeqRef.current) return;
         if (isOfflineRuntimeUnavailableError(err)) {
           setOfflineRuntime(true);
+          if (options?.preserveModelDraft && modelDraftDirtyRef.current) {
+            setBanner({ ok: true, text: COPY_GLOSSARY.offlineRuntimeCalmHint });
+            return;
+          }
           setBanner(null);
           if (
             modelsSeq === modelsLoadSeqRef.current &&

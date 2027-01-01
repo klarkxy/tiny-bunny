@@ -169,7 +169,9 @@ export function CommandPalette({
       title="全局命令面板"
       description={`搜索快捷命令、切换视图、主题或执行工作区操作（${paletteShortcut}）`}
     >
-      <CommandInput placeholder="搜索 /命令、看板、设置、主题或操作…" />
+      <CommandInput
+        placeholder={`搜索 /命令、看板、设置、主题或操作…（${paletteShortcut}）`}
+      />
       <CommandList>
         <CommandEmpty>
           {slashCommandsLoading ? '正在加载命令目录…' : '没有匹配的命令或操作'}

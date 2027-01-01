@@ -81,6 +81,7 @@ export function SwarmDecisionsTab({
                 </div>
                 <AgentConfirmationCard
                   card={toSwarmPermissionCard(decisionRecord)}
+                  riskHint={decisionRecord.toolName}
                   allowAlwaysSupported={false}
                   submitting={resolvingDecisionId === decisionRecord.id}
                   resolve={(label, payload) =>

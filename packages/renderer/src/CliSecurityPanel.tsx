@@ -44,6 +44,7 @@ import {
 } from './components/ui/select';
 import { useLatestRequest } from './hooks/useLatestRequest';
 import {
+  COPY_GLOSSARY,
   formatUserFacingError,
   isOfflineRuntimeUnavailableError,
 } from './lib/copy';
@@ -292,6 +293,7 @@ export function CliSecurityPanel({
   onSecurityUpdated,
 }: CliSecurityPanelProps) {
   const [loading, setLoading] = useState(false);
+  const [offlineRuntime, setOfflineRuntime] = useState(false);
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(
     null,
   );
@@ -366,11 +368,15 @@ export function CliSecurityPanel({
     try {
       const nextMode = await cliSecurity.getPermissionMode();
       if (!token.isCurrent()) return;
+      setOfflineRuntime(false);
       setModeState(nextMode);
       setModeLoadError(null);
     } catch (err) {
       if (!token.isCurrent()) return;
-      if (isOfflineRuntimeUnavailableError(err)) return;
+      if (isOfflineRuntimeUnavailableError(err)) {
+        setOfflineRuntime(true);
+        return;
+      }
       const msg = formatUserFacingError(err, '读取权限模式失败，请重试');
       setModeLoadError(msg);
       setBanner({ ok: false, text: msg });
@@ -394,6 +400,7 @@ export function CliSecurityPanel({
           cliSecurity.getSandbox(),
         ]);
         if (!token.isCurrent()) return;
+        setOfflineRuntime(false);
         if (modeToken.isCurrent()) {
           setModeState(nextMode);
           setModeLoadError(null);
@@ -410,7 +417,10 @@ export function CliSecurityPanel({
         }
       } catch (err) {
         if (!token.isCurrent()) return;
-        if (isOfflineRuntimeUnavailableError(err)) return;
+        if (isOfflineRuntimeUnavailableError(err)) {
+          setOfflineRuntime(true);
+          return;
+        }
         const msg = formatUserFacingError(
           err,
           '读取权限与沙箱配置失败，请稍后重试',
@@ -872,6 +882,15 @@ export function CliSecurityPanel({
             >
               重试
             </Button>
+          </div>
+        ) : offlineRuntime && !modeState ? (
+          <div
+            className="account-banner"
+            role="status"
+            data-tone="info"
+            data-testid="security-offline-hint"
+          >
+            <span>{COPY_GLOSSARY.offlineRuntimeCalmHint}</span>
           </div>
         ) : !modeReady || !modeState ? (
           <p className="account-hint">正在读取权限模式…</p>
