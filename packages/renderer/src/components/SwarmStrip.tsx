@@ -1,7 +1,8 @@
 import type { SwarmSummary } from '@tiny-bunny/shared-contract';
 import { ChevronRight, ShieldAlert, Users } from 'lucide-react';
 import { m } from 'motion/react';
-import { memo } from 'react';
+import { memo, useEffect, useState } from 'react';
+import { LiveStatusRegion } from '@/AccessiblePrimitives';
 import { AnimatedNumber } from '@/components/AnimatedNumber';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -52,81 +53,104 @@ export const SwarmStrip = memo(function SwarmStrip({
   const firstDecisionSwarm = swarms.find((s) => s.pendingDecisions > 0);
   const primarySwarm = activeSwarms[0] ?? firstDecisionSwarm;
 
-  return (
-    <MotionPresence initial={false}>
-      {visible && (
-        <m.section
-          key="swarm-strip"
-          data-slot="swarm-strip"
-          aria-label="活跃蜂群概览"
-          initial={MOTION_PANEL_INITIAL}
-          animate={MOTION_PANEL_ANIMATE}
-          exit={MOTION_PANEL_EXIT}
-          transition={resolveTransition(MOTION_EASE_OUT)}
-          className="flex flex-wrap items-center gap-2 border-b border-border bg-secondary/75 px-3.5 py-2 text-xs text-foreground"
-        >
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
-            <span className="inline-flex items-center gap-1.5 font-semibold text-primary">
-              <Users className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>
-                蜂群 <AnimatedNumber value={activeSwarms.length} />
-              </span>
-            </span>
-            <span className="inline-flex items-center gap-2 text-[11.5px] text-muted-foreground">
-              <span data-swarm-metric="working">
-                <AnimatedNumber value={workingCount} /> 运行
-              </span>
-              <span data-swarm-metric="queued">
-                <AnimatedNumber value={queuedCount} /> 排队
-              </span>
-              <span data-swarm-metric="waiting">
-                <AnimatedNumber value={waitingCount} /> 等待
-              </span>
-            </span>
-          </div>
+  const liveSummary = visible
+    ? `活跃蜂群 ${activeSwarms.length} 个，${workingCount} 运行，${queuedCount} 排队，${waitingCount} 等待${
+        totalPendingDecisions > 0 ? `，${totalPendingDecisions} 项待审批` : ''
+      }`
+    : '';
+  const [announcedSummary, setAnnouncedSummary] = useState('');
 
-          <div className="ml-auto flex shrink-0 items-center gap-1.5">
-            {totalPendingDecisions > 0 && (
-              <button
-                type="button"
-                data-swarm-action="open-decisions"
-                className="min-h-6 rounded-full border border-warning/40 bg-accent px-2 py-0.5 text-[11px] font-semibold text-primary hover:bg-primary hover:text-primary-foreground"
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setAnnouncedSummary(liveSummary);
+    }, 1000);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [liveSummary]);
+
+  return (
+    <>
+      <LiveStatusRegion
+        message={announcedSummary}
+        politeness="polite"
+        visuallyHidden
+      />
+      <MotionPresence initial={false}>
+        {visible && (
+          <m.section
+            key="swarm-strip"
+            data-slot="swarm-strip"
+            aria-label="活跃蜂群概览"
+            initial={MOTION_PANEL_INITIAL}
+            animate={MOTION_PANEL_ANIMATE}
+            exit={MOTION_PANEL_EXIT}
+            transition={resolveTransition(MOTION_EASE_OUT)}
+            className="flex flex-wrap items-center gap-2 border-b border-border bg-secondary/75 px-3.5 py-2 text-xs text-foreground"
+          >
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-primary">
+                <Users className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  蜂群 <AnimatedNumber value={activeSwarms.length} />
+                </span>
+              </span>
+              <span className="inline-flex items-center gap-2 text-[11.5px] text-muted-foreground">
+                <span data-swarm-metric="working">
+                  <AnimatedNumber value={workingCount} /> 运行
+                </span>
+                <span data-swarm-metric="queued">
+                  <AnimatedNumber value={queuedCount} /> 排队
+                </span>
+                <span data-swarm-metric="waiting">
+                  <AnimatedNumber value={waitingCount} /> 等待
+                </span>
+              </span>
+            </div>
+
+            <div className="ml-auto flex shrink-0 items-center gap-1.5">
+              {totalPendingDecisions > 0 && (
+                <button
+                  type="button"
+                  data-swarm-action="open-decisions"
+                  className="min-h-6 rounded-full border border-warning/40 bg-accent px-2 py-0.5 text-[11px] font-semibold text-primary hover:bg-primary hover:text-primary-foreground"
+                  onClick={() =>
+                    onOpenSwarm({
+                      swarmId: firstDecisionSwarm?.id,
+                      tab: 'decisions',
+                    })
+                  }
+                >
+                  <ShieldAlert className="size-3 shrink-0" aria-hidden="true" />
+                  <span>
+                    待审批 <AnimatedNumber value={totalPendingDecisions} />
+                  </span>
+                </button>
+              )}
+              <Button
+                size="xs"
+                variant="soft"
+                data-swarm-action="open-panel"
                 onClick={() =>
                   onOpenSwarm({
-                    swarmId: firstDecisionSwarm?.id,
-                    tab: 'decisions',
+                    swarmId: primarySwarm?.id,
+                    tab: totalPendingDecisions > 0 ? 'decisions' : 'members',
                   })
                 }
               >
-                <ShieldAlert className="size-3 shrink-0" aria-hidden="true" />
-                <span>
-                  待审批 <AnimatedNumber value={totalPendingDecisions} />
-                </span>
-              </button>
-            )}
-            <Button
-              size="xs"
-              variant="soft"
-              data-swarm-action="open-panel"
-              onClick={() =>
-                onOpenSwarm({
-                  swarmId: primarySwarm?.id,
-                  tab: totalPendingDecisions > 0 ? 'decisions' : 'members',
-                })
-              }
-            >
-              <span>查看</span>
-              <ChevronRight className="size-3" aria-hidden="true" />
-            </Button>
-          </div>
-
-          {primarySwarm && (
-            <div className="sr-only">
-              <Badge variant="secondary">{primarySwarm.title}</Badge>
+                <span>查看</span>
+                <ChevronRight className="size-3" aria-hidden="true" />
+              </Button>
             </div>
-          )}
-        </m.section>
-      )}
-    </MotionPresence>
+
+            {primarySwarm && (
+              <div className="sr-only">
+                <Badge variant="secondary">{primarySwarm.title}</Badge>
+              </div>
+            )}
+          </m.section>
+        )}
+      </MotionPresence>
+    </>
   );
 });

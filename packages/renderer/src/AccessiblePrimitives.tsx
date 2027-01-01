@@ -290,3 +290,56 @@ export function useViewFocusRestore({
 
   return { captureTrigger, skipNextRestore };
 }
+
+export interface OccupancyProgressBarProps {
+  readonly value: number;
+  readonly max: number;
+  readonly label: string;
+  readonly tone?: 'default' | 'warning';
+  readonly size?: 'sm' | 'md';
+  readonly className?: string;
+}
+
+export function OccupancyProgressBar({
+  value,
+  max,
+  label,
+  tone = 'default',
+  size = 'md',
+  className,
+}: OccupancyProgressBarProps) {
+  const safeMax = Number.isFinite(max) && max > 0 ? max : 0;
+  const safeValue = Number.isFinite(value) && value > 0 ? value : 0;
+  const percent =
+    safeMax > 0 ? Math.min(100, Math.round((safeValue / safeMax) * 100)) : 0;
+  const heightClass = size === 'sm' ? 'h-1.5' : 'h-2';
+  const fillClass =
+    tone === 'warning'
+      ? 'bg-warning'
+      : size === 'sm'
+        ? 'bg-primary/80'
+        : 'bg-primary';
+
+  return (
+    <div
+      data-slot="occupancy-progress-bar"
+      className={[
+        heightClass,
+        'w-full overflow-hidden rounded-full border border-progress-track bg-secondary',
+        className,
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      role="progressbar"
+      aria-label={label}
+      aria-valuenow={safeValue}
+      aria-valuemin={0}
+      aria-valuemax={safeMax}
+    >
+      <div
+        className={`h-full rounded-full transition-[width] duration-200 ${fillClass}`}
+        style={{ width: `${percent}%` }}
+      />
+    </div>
+  );
+}

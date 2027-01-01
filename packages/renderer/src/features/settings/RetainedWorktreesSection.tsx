@@ -4,6 +4,7 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import { AlertTriangle, GitBranch, RefreshCw, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
+import { LiveStatusRegion } from '@/AccessiblePrimitives';
 import { ConfirmAlertDialog } from '@/components/ConfirmAlertDialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -113,9 +114,9 @@ export function RetainedWorktreesSection({
           className="size-4 shrink-0 text-primary"
           aria-hidden="true"
         />
-        <h4 className="m-0 text-[13px] font-semibold">
+        <h3 className="m-0 text-[13px] font-semibold text-foreground">
           保留的独立工作树 ({worktrees.length})
-        </h4>
+        </h3>
         <Button
           size="xs"
           variant="ghost"
@@ -137,18 +138,26 @@ export function RetainedWorktreesSection({
         会被安全保留在这里，避免意外丢失代码。
       </p>
 
-      {error && (
-        <div className="account-banner" role="alert" data-tone="error">
-          <span>{error}</span>
-        </div>
-      )}
+      <LiveStatusRegion
+        message={error}
+        politeness="assertive"
+        className="account-banner"
+        dataTone="error"
+      />
+
+      <LiveStatusRegion
+        message={loading ? '正在检查保留的独立工作树…' : null}
+        politeness="polite"
+        className="m-0 text-xs text-muted-foreground"
+        visuallyHidden={worktrees.length > 0}
+      />
 
       {worktrees.length === 0 ? (
-        <p className="m-0 text-xs text-muted-foreground">
-          {loading
-            ? '正在检查保留的独立工作树…'
-            : '当前没有保留的孤儿 Worktree。'}
-        </p>
+        loading ? null : (
+          <p className="m-0 text-xs text-muted-foreground">
+            当前没有保留的孤儿 Worktree。
+          </p>
+        )
       ) : (
         <div className="flex flex-col gap-2">
           {worktrees.map((record) => {

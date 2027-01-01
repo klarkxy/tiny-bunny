@@ -4,6 +4,7 @@ import type {
   SwarmRecord,
 } from '@tiny-bunny/shared-contract';
 import { RefreshCw, Send } from 'lucide-react';
+import { useRef } from 'react';
 import { MarkdownReply } from '@/components/MarkdownReply';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -39,6 +40,13 @@ export function SwarmBoardTab({
   onInsertMention,
   onPost,
 }: SwarmBoardTabProps) {
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const handleInsertMention = (name: string) => {
+    onInsertMention(name);
+    composerRef.current?.focus();
+  };
+
   if (!activeSwarm) {
     return (
       <p className="text-xs text-muted-foreground">
@@ -114,7 +122,7 @@ export function SwarmBoardTab({
             <Button
               size="xs"
               variant="ghost"
-              onClick={() => onInsertMention('coordinator')}
+              onClick={() => handleInsertMention('coordinator')}
             >
               @coordinator
             </Button>
@@ -125,13 +133,14 @@ export function SwarmBoardTab({
                   key={mem.id}
                   size="xs"
                   variant="ghost"
-                  onClick={() => onInsertMention(mem.name)}
+                  onClick={() => handleInsertMention(mem.name)}
                 >
                   @{mem.name}
                 </Button>
               ))}
           </div>
           <textarea
+            ref={composerRef}
             rows={2}
             aria-label="发送蜂群指导消息"
             placeholder="输入给 @coordinator 或指定成员的指导…"

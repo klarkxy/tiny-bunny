@@ -6,6 +6,7 @@ import type {
   WorkerProfile,
 } from '@tiny-bunny/shared-contract';
 import { Play } from 'lucide-react';
+import type { RefObject } from 'react';
 import { Button } from '@/components/ui/button';
 import { formatProfileOptionLabel } from './swarm-helpers';
 
@@ -28,6 +29,7 @@ export interface SwarmStartFormProps {
   readonly workerName: string;
   readonly onWorkerNameChange: (value: string) => void;
   readonly starting: boolean;
+  readonly goalInputRef?: RefObject<HTMLTextAreaElement | null>;
   readonly onOpenWorkersSettings?: () => void;
   readonly onCancel: () => void;
   readonly onSubmit: () => void;
@@ -52,6 +54,7 @@ export function SwarmStartForm({
   workerName,
   onWorkerNameChange,
   starting,
+  goalInputRef,
   onOpenWorkersSettings,
   onCancel,
   onSubmit,
@@ -63,7 +66,9 @@ export function SwarmStartForm({
       className="flex flex-col gap-2.5 rounded-[12px] border border-primary/45 bg-background p-3 text-xs"
     >
       <div className="flex items-center justify-between gap-2">
-        <strong className="text-[13px] text-primary">发起新蜂群</strong>
+        <h3 className="m-0 text-[13px] font-semibold text-primary">
+          发起新蜂群
+        </h3>
         <div className="flex items-center gap-1">
           <Button
             size="xs"
@@ -87,6 +92,7 @@ export function SwarmStartForm({
       <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
         <span>任务目标</span>
         <textarea
+          ref={goalInputRef}
           rows={3}
           aria-label="蜂群任务目标"
           placeholder="描述要拆分协作完成的目标与交付标准…"

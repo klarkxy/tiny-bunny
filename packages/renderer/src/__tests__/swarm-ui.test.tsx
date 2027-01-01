@@ -3313,4 +3313,602 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
 
     act(() => root.unmount());
   });
+
+  it('enforces SwarmPanel WCAG 2.2 a11y: dialog body slot, focus restore, semantic h2->h3->h4 outline, quick-mention focus, and persistent live regions', async () => {
+    const summary = makeSampleSummary({
+      id: 'sw-a11y',
+      title: '无障碍验收蜂群',
+      members: [],
+    });
+    const shareMember = makeSampleMember({
+      id: 'mem-a11y-1',
+      swarmId: 'sw-a11y',
+      name: 'reviewer',
+      role: 'worker',
+      workspaceKind: 'share',
+      branch: 'swarm/a11y-reviewer',
+      worktreePath: '/tmp/wt/reviewer',
+    });
+    const snapshot = makeSampleSnapshot({
+      swarm: summary,
+      members: [shareMember],
+      messages: [],
+      decisions: [],
+    });
+
+    let resolveDetail: ((value: SwarmSnapshot) => void) | null = null;
+    const getSwarm = vi.fn(
+      () =>
+        new Promise<SwarmSnapshot>((resolve) => {
+          resolveDetail = resolve;
+        }),
+    );
+    const listWorkerProfiles = vi.fn(async () => makeSampleProfilesResponse());
+    const startSwarm = vi.fn(async () => snapshot);
+    const deleteSwarm = vi.fn(async () => ({
+      deleted: true,
+      retainedWorktrees: [],
+    }));
+    const postSwarmMessage = vi.fn(async () => ({
+      id: 'msg-1',
+      swarmId: 'sw-a11y',
+      seq: 1,
+      author: 'user',
+      authorType: 'user' as const,
+      kind: 'user' as const,
+      body: '@reviewer hi',
+      mentions: ['reviewer'],
+      createdAt: '2026-04-12T10:15:00.000Z',
+    }));
+
+    const bridge = {
+      listSwarms: vi.fn(async () => [summary]),
+      getSwarm,
+      listWorkerProfiles,
+      startSwarm,
+      deleteSwarm,
+      postSwarmMessage,
+      listSwarmMessages: vi.fn(async () => []),
+      listSwarmDecisions: vi.fn(async () => []),
+    } as unknown as BunnyBridge;
+
+    const portalLayer = doc.createElement('div');
+    doc.body.appendChild(portalLayer);
+    const root = createRoot(container as unknown as Element);
+
+    act(() => {
+      root.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <SwarmPanel
+              bridge={bridge}
+              swarms={[summary]}
+              initialSwarmId="sw-a11y"
+              onSwarmsUpdated={() => undefined}
+              onClose={() => undefined}
+            />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+    });
+
+    // Persistent assertive error region & polite member loading region are mounted before completion
+    const alertRegion = findElements(
+      container,
+      (el) =>
+        el.getAttribute('role') === 'alert' &&
+        el.getAttribute('aria-live') === 'assertive',
+    )[0];
+    expect(alertRegion).toBeDefined();
+    expect(alertRegion?.textContent.trim()).toBe('');
+
+    const politeLoadingRegion = findElements(
+      container,
+      (el) =>
+        el.getAttribute('role') === 'status' &&
+        el.getAttribute('aria-live') === 'polite',
+    )[0];
+    expect(politeLoadingRegion).toBeDefined();
+    expect(politeLoadingRegion?.textContent).toContain('正在加载成员名册');
+
+    // Resolve detail and verify semantic heading outline: h2 -> h3 -> h4
+    await act(async () => {
+      resolveDetail?.(snapshot);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const h2s = findElements(container, (el) => el.tagName === 'H2');
+    const h3s = findElements(container, (el) => el.tagName === 'H3');
+    const h4s = findElements(container, (el) => el.tagName === 'H4');
+    expect(h2s.length).toBe(1);
+    expect(h2s[0]?.textContent).toContain('无障碍验收蜂群');
+    expect(h3s.some((el) => el.textContent.includes('无障碍验收蜂群'))).toBe(
+      true,
+    );
+    expect(h4s.some((el) => el.textContent.includes('@reviewer'))).toBe(true);
+
+    // Inline Start Swarm form focus entry and focus restoration to trigger button
+    const startBtn = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('发起蜂群'),
+      )[0],
+      'startSwarmBtn',
+    );
+    await act(async () => {
+      startBtn.click();
+      await Promise.resolve();
+    });
+    const startFormHeading = findElements(
+      container,
+      (el) => el.tagName === 'H3' && el.textContent.includes('发起新蜂群'),
+    )[0];
+    expect(startFormHeading).toBeDefined();
+    const goalTextarea = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'TEXTAREA' &&
+          el.getAttribute('aria-label') === '蜂群任务目标',
+      )[0],
+      'goalTextarea',
+    );
+    expect(doc.activeElement).toBe(goalTextarea);
+
+    const cancelStartBtn = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '取消',
+      )[0],
+      'cancelStartBtn',
+    );
+    act(() => {
+      cancelStartBtn.click();
+    });
+    expect(doc.activeElement).toBe(startBtn);
+
+    // Quick-mention button inserts mention AND focuses board composer textarea
+    const boardTab = must(
+      findElements(
+        container,
+        (el) =>
+          el.getAttribute('role') === 'tab' &&
+          el.textContent.includes('留言板'),
+      )[0],
+      'boardTab',
+    );
+    act(() => {
+      boardTab.dispatchEvent({ type: 'mousedown', button: 0, bubbles: true });
+      boardTab.click();
+    });
+    const mentionBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.trim() === '@reviewer',
+      )[0],
+      'mentionReviewerBtn',
+    );
+    const boardComposer = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'TEXTAREA' &&
+          el.getAttribute('aria-label') === '发送蜂群指导消息',
+      )[0],
+      'boardComposer',
+    );
+    act(() => {
+      mentionBtn.click();
+    });
+    expect(boardComposer.value).toContain('@reviewer');
+    expect(doc.activeElement).toBe(boardComposer);
+
+    // Delete swarm ConfirmAlertDialog keeps AlertDialogDescription plain text & renders checkbox in body slot
+    const deleteBtn = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '删除蜂群',
+      )[0],
+      'deleteSwarmBtn',
+    );
+    act(() => {
+      deleteBtn.click();
+    });
+    const dialog = must(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      )[0],
+      'deleteDialog',
+    );
+    const dialogDesc = must(
+      findElements(
+        dialog,
+        (el) => el.getAttribute('data-slot') === 'alert-dialog-description',
+      )[0],
+      'dialogDesc',
+    );
+    const dialogBody = must(
+      findElements(
+        dialog,
+        (el) => el.getAttribute('data-slot') === 'confirm-alert-dialog-body',
+      )[0],
+      'dialogBody',
+    );
+    expect(
+      findElements(dialogDesc, (el) => el.tagName === 'INPUT').length,
+    ).toBe(0);
+    expect(
+      findElements(dialogDesc, (el) => el.tagName === 'LABEL').length,
+    ).toBe(0);
+    const forceCheckbox = findElements(
+      dialogBody,
+      (el) => el.tagName === 'INPUT' && el.getAttribute('type') === 'checkbox',
+    )[0];
+    expect(forceCheckbox).toBeDefined();
+
+    act(() => root.unmount());
+    portalLayer.parentNode?.removeChild(portalLayer);
+  });
+
+  it('enforces WorkersConfigPanel WCAG 2.2 a11y: h3 headings, OccupancyProgressBar ARIA, 24px chip targets, editor focus restore, and persistent live regions', async () => {
+    const customProfile = makeSampleProfilesResponse().customProfiles[0];
+    let resolveAdapters: ((value: ExternalWorkerProbePublic[]) => void) | null =
+      null;
+    const bridge = {
+      listWorkerProfiles: vi.fn(async () => makeSampleProfilesResponse()),
+      updateWorkerProfiles: vi.fn(async () => makeSampleProfilesResponse()),
+      getWorkerOccupancy: vi.fn(async () => makeSampleOccupancy()),
+      getWorkerConcurrency: vi.fn(async () => makeSampleConcurrency()),
+      updateWorkerConcurrency: vi.fn(async () => makeSampleConcurrency()),
+      listWorkerAdapters: vi.fn(
+        () =>
+          new Promise<ExternalWorkerProbePublic[]>((resolve) => {
+            resolveAdapters = resolve;
+          }),
+      ),
+      listRetainedWorktrees: vi.fn(async () => []),
+      cleanupRetainedWorktree: vi.fn(async () => ({ cleaned: true })),
+    } as unknown as BunnyBridge;
+
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(
+        <MotionRoot>
+          <WorkersConfigPanel bridge={bridge} visible />
+        </MotionRoot>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Zero skipped h4 headings in WorkersConfigPanel & RetainedWorktreesSection; all 4 sections use h3
+    expect(findElements(container, (el) => el.tagName === 'H4').length).toBe(0);
+    const h3Texts = findElements(container, (el) => el.tagName === 'H3').map(
+      (el) => el.textContent,
+    );
+    expect(h3Texts.some((t) => t.includes('8 维并发水位与配额'))).toBe(true);
+    expect(h3Texts.some((t) => t.includes('工作器配置档'))).toBe(true);
+    expect(h3Texts.some((t) => t.includes('外部适配器探测'))).toBe(true);
+    expect(h3Texts.some((t) => t.includes('保留的独立工作树'))).toBe(true);
+
+    // Persistent assertive error region & polite adapter probing region
+    expect(
+      findElements(
+        container,
+        (el) =>
+          el.getAttribute('role') === 'alert' &&
+          el.getAttribute('aria-live') === 'assertive',
+      ).length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(
+      findElements(
+        container,
+        (el) =>
+          el.getAttribute('role') === 'status' &&
+          el.getAttribute('aria-live') === 'polite' &&
+          el.textContent.includes('正在探测本机已安装的外部 ACP / CLI 适配器'),
+      ).length,
+    ).toBe(1);
+
+    await act(async () => {
+      resolveAdapters?.([]);
+      await Promise.resolve();
+    });
+
+    // Both global and per-bucket occupancy bars use OccupancyProgressBar with ARIA attributes & progress-track border
+    const progressbars = findElements(
+      container,
+      (el) => el.getAttribute('role') === 'progressbar',
+    );
+    expect(progressbars.length).toBe(1 + makeSampleOccupancy().buckets.length);
+    for (const bar of progressbars) {
+      expect(bar.getAttribute('aria-label')).toBeTruthy();
+      expect(bar.getAttribute('aria-valuemin')).toBe('0');
+      expect(Number(bar.getAttribute('aria-valuemax'))).toBeGreaterThan(0);
+      expect(bar.getAttribute('aria-valuenow')).not.toBeNull();
+      expect(bar.className).toContain('border-progress-track');
+    }
+
+    // Open fine-grained bucket caps and check >= 24x24px remove button classes + gap-1.5 spacing
+    const capsToggle = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes('细粒度分桶上限'),
+      )[0],
+      'capsToggle',
+    );
+    act(() => {
+      capsToggle.click();
+    });
+    const removeCapBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' &&
+          (el.getAttribute('aria-label') ?? '').startsWith('移除上限 '),
+      )[0],
+      'removeCapBtn',
+    );
+    expect(removeCapBtn.className).toContain('min-h-[24px]');
+    expect(removeCapBtn.className).toContain('min-w-[24px]');
+
+    // Worker Profile editor focus entry & restoration for Create (ID input) and Edit (Display Name input)
+    const newProfileBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes('新建配置档'),
+      )[0],
+      'newProfileBtn',
+    );
+    act(() => {
+      newProfileBtn.click();
+    });
+    const idInput = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'INPUT' &&
+          el.getAttribute('aria-label') === '配置档 ID',
+      )[0],
+      'profileIdInput',
+    );
+    expect(doc.activeElement).toBe(idInput);
+
+    const cancelEditorBtn = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '取消',
+      )[0],
+      'cancelEditorBtn',
+    );
+    act(() => {
+      cancelEditorBtn.click();
+    });
+    expect(doc.activeElement).toBe(newProfileBtn);
+
+    if (customProfile) {
+      const editBtn = must(
+        findElements(
+          container,
+          (el) =>
+            el.tagName === 'BUTTON' &&
+            el.getAttribute('aria-label') === `编辑 ${customProfile.name}`,
+        )[0],
+        'editProfileBtn',
+      );
+      act(() => {
+        editBtn.click();
+      });
+      const nameInput = must(
+        findElements(
+          container,
+          (el) =>
+            el.tagName === 'INPUT' &&
+            el.getAttribute('aria-label') === '配置档名称',
+        )[0],
+        'profileNameInput',
+      );
+      expect(doc.activeElement).toBe(nameInput);
+
+      const cancelEditBtn = must(
+        findElements(
+          container,
+          (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '取消',
+        )[0],
+        'cancelEditBtn',
+      );
+      act(() => {
+        cancelEditBtn.click();
+      });
+      expect(doc.activeElement).toBe(editBtn);
+    }
+
+    act(() => root.unmount());
+  });
+
+  it('mounts persistent debounced LiveStatusRegion in SwarmStrip and restores focus when opening/closing SwarmDetailView in App', async () => {
+    vi.useFakeTimers();
+    try {
+      const root = createRoot(container as unknown as Element);
+      act(() => {
+        root.render(
+          <MotionRoot>
+            <SwarmStrip swarms={[]} onOpenSwarm={() => undefined} />
+          </MotionRoot>,
+        );
+      });
+
+      // Live region is mounted even before any active swarm exists
+      const liveRegion = must(
+        findElements(
+          container,
+          (el) =>
+            el.getAttribute('role') === 'status' &&
+            el.getAttribute('aria-live') === 'polite',
+        )[0],
+        'swarmStripLiveRegion',
+      );
+      expect(liveRegion.textContent.trim()).toBe('');
+
+      // Rapid updates debounce for 1000ms
+      const tick1 = makeSampleSummary({
+        memberCounts: {
+          total: 2,
+          working: 1,
+          pending: 1,
+          waiting: 0,
+          stopped: 0,
+          killed: 0,
+        },
+      });
+      const tick2 = makeSampleSummary({
+        memberCounts: {
+          total: 2,
+          working: 2,
+          pending: 0,
+          waiting: 0,
+          stopped: 0,
+          killed: 0,
+        },
+      });
+      act(() => {
+        root.render(
+          <MotionRoot>
+            <SwarmStrip swarms={[tick1]} onOpenSwarm={() => undefined} />
+          </MotionRoot>,
+        );
+      });
+      act(() => {
+        vi.advanceTimersByTime(500);
+      });
+      expect(liveRegion.textContent.trim()).toBe('');
+
+      act(() => {
+        root.render(
+          <MotionRoot>
+            <SwarmStrip swarms={[tick2]} onOpenSwarm={() => undefined} />
+          </MotionRoot>,
+        );
+      });
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(liveRegion.textContent).toContain('活跃蜂群 1 个，2 运行');
+
+      act(() => root.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Verify App-level SwarmDetailView open/close focus restoration via SwarmStrip trigger
+    const activeSummary = makeSampleSummary({
+      id: 'sw-focus',
+      title: '焦点恢复蜂群',
+    });
+    const shell: ShellState = {
+      mode: { kind: 'bunny' },
+      bunny: {
+        source: { kind: 'bunny' },
+        segmentId: 'bunny-1',
+        status: { state: 'idle', label: '我在' },
+        messages: [],
+      },
+      board: { tasks: [], library: [], miniapps: [] },
+      details: {},
+      cards: [],
+      notices: [],
+      settings: {
+        models: {
+          roles: {
+            bunny: { providerId: '', modelId: '' },
+            planner: { providerId: '', modelId: '' },
+            worker: { providerId: '', modelId: '' },
+            detail: { inheritWorker: true },
+          },
+          providers: [],
+        },
+        connections: [],
+        files: {
+          folders: [],
+          confirmOriginalChanges: true,
+          isolateRepositories: true,
+        },
+        preferences: {
+          theme: 'light',
+          keepInTray: true,
+          history: { searchable: true, content: 'user-and-final' },
+          telemetry: false,
+        },
+      },
+    };
+    const bridge = {
+      getSnapshot: vi.fn(async () => ({ cursor: 'ev-1', state: shell })),
+      subscribe: vi.fn(() => () => undefined),
+      listSwarms: vi.fn(async () => [activeSummary]),
+      getSwarm: vi.fn(async () => makeSampleSnapshot({ swarm: activeSummary })),
+      listWorkerProfiles: vi.fn(async () => makeSampleProfilesResponse()),
+      getWorkerOccupancy: vi.fn(async () => makeSampleOccupancy()),
+      listSwarmMessages: vi.fn(async () => []),
+      listSwarmDecisions: vi.fn(async () => []),
+    } as unknown as BunnyBridge;
+
+    (
+      globalThis as unknown as { window: { tinyBunny?: BunnyBridge } }
+    ).window.tinyBunny = bridge;
+
+    const appRoot = createRoot(container as unknown as Element);
+    await act(async () => {
+      appRoot.render(<App />);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const openPanelBtn = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('data-swarm-action') === 'open-panel',
+      )[0],
+      'swarmStripOpenPanelBtn',
+    );
+    await act(async () => {
+      openPanelBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const swarmPanel = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('data-slot') === 'swarm-panel',
+      )[0],
+      'swarmPanelInApp',
+    );
+    const panelH2 = must(
+      findElements(swarmPanel, (el) => el.tagName === 'H2')[0],
+      'swarmPanelH2',
+    );
+    expect(doc.activeElement).toBe(panelH2);
+
+    const closeBtn = must(
+      findElements(
+        swarmPanel,
+        (el) => el.getAttribute('aria-label') === '关闭蜂群面板',
+      )[0],
+      'closeSwarmPanelBtn',
+    );
+    act(() => {
+      closeBtn.click();
+    });
+    expect(doc.activeElement).toBe(openPanelBtn);
+
+    act(() => appRoot.unmount());
+  });
 });

@@ -21,7 +21,7 @@ export interface TaskListViewProps {
   readonly swarms: readonly SwarmSummary[];
   readonly asideRef?: React.RefObject<HTMLElement | null>;
   readonly onSelectTask: (taskId: string, trigger?: HTMLElement) => void;
-  readonly onOpenSwarm: (swarmId?: string) => void;
+  readonly onOpenSwarm: (swarmId?: string, trigger?: HTMLElement) => void;
   readonly onOpenDrawer?: () => void;
   readonly onClose: () => void;
 }
@@ -100,7 +100,7 @@ export const TaskListView = memo(function TaskListView({
             type="button"
             className="mini-btn"
             data-testid="tasks-open-swarm-btn"
-            onClick={() => onOpenSwarm()}
+            onClick={(e) => onOpenSwarm(undefined, e.currentTarget)}
           >
             <Plus size={12} aria-hidden="true" />
             <span>蜂群</span>
@@ -128,7 +128,7 @@ export const TaskListView = memo(function TaskListView({
                   type="button"
                   className="row task-list-row"
                   data-swarm-row-id={swarm.id}
-                  onClick={() => onOpenSwarm(swarm.id)}
+                  onClick={(e) => onOpenSwarm(swarm.id, e.currentTarget)}
                 >
                   <Users
                     size={16}

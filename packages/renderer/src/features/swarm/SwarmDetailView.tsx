@@ -17,7 +17,8 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { memo } from 'react';
+import { memo, type RefObject, useRef } from 'react';
+import { LiveStatusRegion, useViewFocusRestore } from '@/AccessiblePrimitives';
 import { AnimatedNumber } from '@/components/AnimatedNumber';
 import { ConfirmAlertDialog } from '@/components/ConfirmAlertDialog';
 import { Badge } from '@/components/ui/badge';
@@ -53,6 +54,7 @@ export interface SwarmDetailViewProps {
   readonly onOpenWorkersSettings?: () => void;
   readonly onClose: () => void;
   readonly onNotify?: (message: string) => void;
+  readonly headingRef?: RefObject<HTMLHeadingElement | null>;
 }
 
 export const SwarmDetailView = memo(function SwarmDetailView({
@@ -67,7 +69,12 @@ export const SwarmDetailView = memo(function SwarmDetailView({
   onOpenWorkersSettings,
   onClose,
   onNotify,
+  headingRef,
 }: SwarmDetailViewProps) {
+  const localHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const resolvedHeadingRef = headingRef ?? localHeadingRef;
+  const startFormTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const startFormGoalRef = useRef<HTMLTextAreaElement | null>(null);
   const contextBridge = useOptionalBridge();
   const bridge = bridgeProp ?? contextBridge ?? ({} as BunnyBridge);
   const ctrl = useSwarmController({
@@ -82,6 +89,12 @@ export const SwarmDetailView = memo(function SwarmDetailView({
   });
 
   const hasSwarmBridge = Boolean(bridge.listSwarms || bridge.startSwarm);
+
+  const { captureTrigger: captureStartFormTrigger } = useViewFocusRestore({
+    active: ctrl.startFormOpen,
+    targetRef: startFormGoalRef,
+    fallbackRef: startFormTriggerRef,
+  });
 
   return (
     <aside
@@ -101,9 +114,13 @@ export const SwarmDetailView = memo(function SwarmDetailView({
           </button>
         )}
         <Users className="size-4 shrink-0 text-primary" aria-hidden="true" />
-        <strong className="truncate">
+        <h2
+          ref={resolvedHeadingRef}
+          tabIndex={-1}
+          className="m-0 truncate text-[14px] font-semibold"
+        >
           {ctrl.activeSwarm ? ctrl.activeSwarm.title : '蜂群协同'}
-        </strong>
+        </h2>
         <div className="ml-auto flex items-center gap-1">
           <Button
             size="xs"
@@ -125,9 +142,13 @@ export const SwarmDetailView = memo(function SwarmDetailView({
           </Button>
           {bridge.startSwarm && (
             <Button
+              ref={startFormTriggerRef}
               size="xs"
               variant={ctrl.startFormOpen ? 'secondary' : 'soft'}
-              onClick={() => {
+              onClick={(event) => {
+                if (!ctrl.startFormOpen) {
+                  captureStartFormTrigger(event.currentTarget);
+                }
                 ctrl.setStartFormOpen((prev) => !prev);
                 void ctrl.loadEnabledProfiles();
               }}
@@ -149,11 +170,12 @@ export const SwarmDetailView = memo(function SwarmDetailView({
       </header>
 
       <div className="pages flex flex-col gap-3 p-3.5">
-        {ctrl.panelError && (
-          <div className="account-banner" role="alert" data-tone="error">
-            <span>{ctrl.panelError}</span>
-          </div>
-        )}
+        <LiveStatusRegion
+          message={ctrl.panelError}
+          politeness="assertive"
+          className="account-banner"
+          dataTone="error"
+        />
 
         {!hasSwarmBridge && (
           <div className="account-card">
@@ -183,6 +205,7 @@ export const SwarmDetailView = memo(function SwarmDetailView({
             workerName={ctrl.startWorkerName}
             onWorkerNameChange={ctrl.setStartWorkerName}
             starting={ctrl.startingSwarm}
+            goalInputRef={startFormGoalRef}
             onOpenWorkersSettings={onOpenWorkersSettings}
             onCancel={() => ctrl.setStartFormOpen(false)}
             onSubmit={() => void ctrl.handleStartSwarm()}
@@ -288,9 +311,9 @@ export const SwarmDetailView = memo(function SwarmDetailView({
               className="flex flex-col gap-1.5 rounded-[11px] border border-border bg-background px-3 py-2.5 text-xs"
             >
               <div className="flex flex-wrap items-center gap-1.5">
-                <strong className="text-[13.5px] text-foreground">
+                <h3 className="m-0 text-[13.5px] font-semibold text-foreground">
                   {ctrl.activeSwarm.title}
-                </strong>
+                </h3>
                 <Badge
                   variant={SWARM_STATUS_META[ctrl.activeSwarm.status].variant}
                 >
@@ -441,45 +464,41 @@ export const SwarmDetailView = memo(function SwarmDetailView({
         }}
         title="确认删除该蜂群？"
         description={
-          <span className="flex flex-col gap-2">
-            <span>
-              {ctrl.activeSwarm?.status === 'active'
-                ? `删除「${ctrl.activeSwarm.title}」将先停止所有运行中的成员，并移除蜂群记录与留言板。`
-                : `将永久移除蜂群「${ctrl.activeSwarm?.title ?? ''}」的记录与留言板。`}
-            </span>
-            {ctrl.shareWorktreeMembers.length > 0 && (
-              <span className="flex flex-col gap-1.5 rounded-[9px] border border-warning/40 bg-secondary/75 p-2 text-xs text-foreground">
-                <strong className="text-warning">
-                  Worktree 安全保护（共 {ctrl.shareWorktreeMembers.length}{' '}
-                  个独立工作树）
-                </strong>
-                <span className="text-muted-foreground">
-                  默认仅清理干净的 Worktree；存在未提交修改或未合并提交的脏
-                  Worktree 将被安全保留在磁盘上。
-                </span>
-                <span className="flex flex-col gap-1 font-mono text-[11px] break-all whitespace-pre-wrap">
-                  {ctrl.shareWorktreeMembers.map((mem) => (
-                    <span key={mem.id}>
-                      • @{mem.name}: {mem.branch ?? 'detached'}
-                      {mem.worktreePath ? ` (${mem.worktreePath})` : ''}
-                    </span>
-                  ))}
-                </span>
-                <label className="mt-1 inline-flex items-center gap-2 text-xs text-destructive">
-                  <input
-                    type="checkbox"
-                    checked={ctrl.forceDeleteWorktrees}
-                    onChange={(e) =>
-                      ctrl.setForceDeleteWorktrees(e.target.checked)
-                    }
-                  />
-                  <span>
-                    同时强制删除未提交/未合并的脏 Worktree（不可恢复）
-                  </span>
-                </label>
+          ctrl.activeSwarm?.status === 'active'
+            ? `删除「${ctrl.activeSwarm.title}」将先停止所有运行中的成员，并移除蜂群记录与留言板。`
+            : `将永久移除蜂群「${ctrl.activeSwarm?.title ?? ''}」的记录与留言板。`
+        }
+        body={
+          ctrl.shareWorktreeMembers.length > 0 ? (
+            <div className="flex flex-col gap-1.5 rounded-[9px] border border-warning/40 bg-secondary/75 p-2 text-xs text-foreground">
+              <strong className="text-warning">
+                Worktree 安全保护（共 {ctrl.shareWorktreeMembers.length}{' '}
+                个独立工作树）
+              </strong>
+              <span className="text-muted-foreground">
+                默认仅清理干净的 Worktree；存在未提交修改或未合并提交的脏
+                Worktree 将被安全保留在磁盘上。
               </span>
-            )}
-          </span>
+              <div className="flex flex-col gap-1 font-mono text-[11px] break-all whitespace-pre-wrap">
+                {ctrl.shareWorktreeMembers.map((mem) => (
+                  <span key={mem.id}>
+                    • @{mem.name}: {mem.branch ?? 'detached'}
+                    {mem.worktreePath ? ` (${mem.worktreePath})` : ''}
+                  </span>
+                ))}
+              </div>
+              <label className="mt-1 inline-flex items-center gap-2 text-xs text-destructive">
+                <input
+                  type="checkbox"
+                  checked={ctrl.forceDeleteWorktrees}
+                  onChange={(e) =>
+                    ctrl.setForceDeleteWorktrees(e.target.checked)
+                  }
+                />
+                <span>同时强制删除未提交/未合并的脏 Worktree（不可恢复）</span>
+              </label>
+            </div>
+          ) : undefined
         }
         confirmLabel={
           ctrl.forceDeleteWorktrees ? '强制删除蜂群与工作树' : '确认删除'

@@ -24,12 +24,13 @@ export interface TasksScreenProps {
   readonly isSwarmView: boolean;
   readonly swarmId?: string;
   readonly swarmTab?: SwarmPanelTab;
+  readonly swarmHeadingRef?: React.RefObject<HTMLHeadingElement | null>;
   readonly liveOccupancy?: WorkerOccupancySnapshot | null;
   readonly providers?: SettingsData['models']['providers'];
   readonly cliBridges?: CliBridgesBridge;
   readonly enter: (app?: MiniApp) => void;
   readonly onSelectTask: (taskId: string | null) => void;
-  readonly onOpenSwarm: (swarmId?: string) => void;
+  readonly onOpenSwarm: (swarmId?: string, trigger?: HTMLElement) => void;
   readonly onBackToTasksList: () => void;
   readonly onOpenDrawer: () => void;
   readonly onOpenWorkersSettings: () => void;
@@ -57,6 +58,7 @@ export const TasksScreen = memo(function TasksScreen({
   isSwarmView,
   swarmId,
   swarmTab,
+  swarmHeadingRef: externalSwarmHeadingRef,
   liveOccupancy,
   providers,
   cliBridges,
@@ -78,7 +80,11 @@ export const TasksScreen = memo(function TasksScreen({
 }: TasksScreenProps) {
   const containerRef = useRef<HTMLElement | null>(null);
   const taskDetailHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const localSwarmHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const resolvedSwarmHeadingRef =
+    externalSwarmHeadingRef ?? localSwarmHeadingRef;
   const lastSelectedTaskIdRef = useRef<string | null>(null);
+  const lastOpenedSwarmIdRef = useRef<string | null>(null);
 
   const selectedTask =
     !isSwarmView && selectedTaskId
@@ -102,6 +108,25 @@ export const TasksScreen = memo(function TasksScreen({
     },
   });
 
+  const { captureTrigger: captureLocalSwarmTrigger } = useViewFocusRestore({
+    active: !externalSwarmHeadingRef && isSwarmView,
+    targetRef: localSwarmHeadingRef,
+    fallbackRef: containerRef,
+    resolveTrigger: () => {
+      if (!containerRef.current) return null;
+      const lastId = lastOpenedSwarmIdRef.current;
+      if (lastId) {
+        const row = containerRef.current.querySelector<HTMLElement>(
+          `[data-swarm-row-id="${escapeCssAttrValue(lastId)}"]`,
+        );
+        if (row) return row;
+      }
+      return containerRef.current.querySelector<HTMLElement>(
+        '[data-testid="tasks-open-swarm-btn"]',
+      );
+    },
+  });
+
   if (isSwarmView) {
     return (
       <SwarmDetailView
@@ -116,6 +141,7 @@ export const TasksScreen = memo(function TasksScreen({
         onOpenWorkersSettings={onOpenWorkersSettings}
         onClose={onClose}
         onNotify={onNotify}
+        headingRef={resolvedSwarmHeadingRef}
       />
     );
   }
@@ -150,7 +176,13 @@ export const TasksScreen = memo(function TasksScreen({
         if (trigger) captureTaskTrigger(trigger);
         onSelectTask(taskId);
       }}
-      onOpenSwarm={onOpenSwarm}
+      onOpenSwarm={(nextSwarmId, trigger) => {
+        lastOpenedSwarmIdRef.current = nextSwarmId ?? null;
+        if (!externalSwarmHeadingRef && trigger) {
+          captureLocalSwarmTrigger(trigger);
+        }
+        onOpenSwarm(nextSwarmId, trigger);
+      }}
       onOpenDrawer={onOpenDrawer}
       onClose={onClose}
     />

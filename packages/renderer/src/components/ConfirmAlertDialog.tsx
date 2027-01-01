@@ -15,6 +15,7 @@ export interface ConfirmAlertDialogProps {
   readonly onOpenChange: (open: boolean) => void;
   readonly title: string;
   readonly description: ReactNode;
+  readonly body?: ReactNode;
   readonly confirmLabel?: string;
   readonly cancelLabel?: string;
   readonly destructive?: boolean;
@@ -35,6 +36,7 @@ export function ConfirmAlertDialog({
   onOpenChange,
   title,
   description,
+  body,
   confirmLabel = '确认',
   cancelLabel = '取消',
   destructive = true,
@@ -93,6 +95,14 @@ export function ConfirmAlertDialog({
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
+        {body ? (
+          <div
+            data-slot="confirm-alert-dialog-body"
+            className="flex flex-col gap-2 text-xs text-foreground"
+          >
+            {body}
+          </div>
+        ) : null}
         {confirmError && (
           <p role="alert" className="text-xs text-destructive">
             {confirmError}

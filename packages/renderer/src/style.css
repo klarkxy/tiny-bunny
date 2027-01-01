@@ -37,6 +37,7 @@
   --color-ring: var(--rose);
   --color-success: var(--green);
   --color-warning: var(--amber);
+  --color-progress-track: var(--progress-track);
   --radius-sm: 8px;
   --radius-md: 12px;
   --radius-lg: 14px;
@@ -57,6 +58,7 @@
     --on: white;
     --green: #256f44;
     --amber: #9a5b13;
+    --progress-track: #91818b;
     font:
       14px / 1.65 "Noto Sans SC",
       "Microsoft YaHei UI",
@@ -94,6 +96,7 @@
     --on: white;
     --green: #256f44;
     --amber: #9a5b13;
+    --progress-track: #91818b;
     position: relative;
     display: grid;
     grid-template-columns: minmax(0, 1fr);
@@ -125,6 +128,7 @@
       --on: light-dark(white, #3f001c);
       --green: light-dark(#256f44, #5cb883);
       --amber: light-dark(#9a5b13, #f0b96b);
+      --progress-track: light-dark(#91818b, #7a6b76);
     }
   }
 

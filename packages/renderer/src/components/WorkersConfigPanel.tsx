@@ -30,6 +30,11 @@ import {
   Trash2,
 } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  LiveStatusRegion,
+  OccupancyProgressBar,
+  useViewFocusRestore,
+} from '@/AccessiblePrimitives';
 import { AnimatedNumber } from '@/components/AnimatedNumber';
 import { ConfirmAlertDialog } from '@/components/ConfirmAlertDialog';
 import { Badge, type BadgeProps } from '@/components/ui/badge';
@@ -49,6 +54,7 @@ import {
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { useWorkersBridge } from '@/context/BridgeContext';
+import { escapeCssAttrValue } from '@/features/drawer/history-types';
 import { RetainedWorktreesSection } from '@/features/settings/RetainedWorktreesSection';
 import { cn } from '@/lib/utils';
 
@@ -400,6 +406,26 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
   );
   const [deleteTargetProfile, setDeleteTargetProfile] =
     useState<WorkerProfile | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const newProfileTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const profileEditorFocusRef = useRef<HTMLInputElement | null>(null);
+  const editingProfileIdRef = useRef<string | null>(null);
+
+  const { captureTrigger: captureProfileEditorTrigger } = useViewFocusRestore({
+    active: editorOpen,
+    targetRef: profileEditorFocusRef,
+    fallbackRef: newProfileTriggerRef,
+    resolveTrigger: () => {
+      const editingId = editingProfileIdRef.current;
+      if (editingId && panelRef.current) {
+        const editBtn = panelRef.current.querySelector<HTMLElement>(
+          `[data-profile-id="${escapeCssAttrValue(editingId)}"] button[aria-label^="编辑"]`,
+        );
+        if (editBtn) return editBtn;
+      }
+      return newProfileTriggerRef.current;
+    },
+  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -949,14 +975,16 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
 
   return (
     <div
+      ref={panelRef}
       data-slot="workers-config-panel"
       className="flex flex-col gap-3.5 text-foreground"
     >
-      {errorMessage && (
-        <div className="account-banner" role="alert" data-tone="error">
-          <span>{errorMessage}</span>
-        </div>
-      )}
+      <LiveStatusRegion
+        message={errorMessage}
+        politeness="assertive"
+        className="account-banner"
+        dataTone="error"
+      />
 
       {/* 1. 8-Dim Concurrency Occupancy Watermarks & Editable Limits */}
       <section
@@ -968,7 +996,9 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
             className="size-4 shrink-0 text-primary"
             aria-hidden="true"
           />
-          <h4 className="m-0 text-[13px] font-semibold">8 维并发水位与配额</h4>
+          <h3 className="m-0 text-[13px] font-semibold text-foreground">
+            8 维并发水位与配额
+          </h3>
           <Button
             size="xs"
             variant="ghost"
@@ -1009,22 +1039,13 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
               </span>
             </span>
           </div>
-          <div
-            className="h-1.5 w-full overflow-hidden rounded-full bg-secondary"
-            role="progressbar"
-            aria-label="全局并发水位"
-            aria-valuenow={globalEffectiveActive}
-            aria-valuemin={0}
-            aria-valuemax={globalLimit}
-          >
-            <div
-              className={cn(
-                'h-full rounded-full transition-[width] duration-200',
-                globalHot ? 'bg-warning' : 'bg-primary',
-              )}
-              style={{ width: `${Math.round(globalRatio * 100)}%` }}
-            />
-          </div>
+          <OccupancyProgressBar
+            value={globalEffectiveActive}
+            max={globalLimit}
+            label="全局并发水位"
+            tone={globalHot ? 'warning' : 'default'}
+            size="md"
+          />
         </div>
 
         {/* 8-Dim Dimension Overview Pills */}
@@ -1045,10 +1066,6 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
           <div className="flex flex-col gap-1.5">
             {orderedBuckets.map((bucket) => {
               const effActive = bucket.active + bucket.mirroredActive;
-              const pct =
-                bucket.limit > 0
-                  ? Math.min(100, Math.round((effActive / bucket.limit) * 100))
-                  : 0;
               const activeCooldown = getActiveCooldownLabel(
                 bucket.cooldownUntil,
               );
@@ -1083,15 +1100,13 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                       <Badge variant="destructive">{activeCooldown}</Badge>
                     )}
                   </div>
-                  <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
-                    <div
-                      className={cn(
-                        'h-full rounded-full transition-[width] duration-200',
-                        saturated ? 'bg-warning' : 'bg-primary/80',
-                      )}
-                      style={{ width: `${pct}%` }}
-                    />
-                  </div>
+                  <OccupancyProgressBar
+                    value={effActive}
+                    max={bucket.limit}
+                    label={`${DIMENSION_LABELS[bucket.dimension]} ${bucket.bucketKey} 并发水位`}
+                    tone={saturated ? 'warning' : 'default'}
+                    size="sm"
+                  />
                 </div>
               );
             })}
@@ -1242,11 +1257,11 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                         <span className="text-[11px] font-medium text-muted-foreground">
                           {CAP_CATEGORY_LABELS[cat]}
                         </span>
-                        <div className="flex flex-wrap gap-1">
+                        <div className="flex flex-wrap gap-1.5">
                           {entries.map(([key, limit]) => (
                             <span
                               key={`${cat}:${key}`}
-                              className="inline-flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-[11px]"
+                              className="inline-flex items-center gap-1 rounded-full border border-border bg-background py-0.5 pr-0.5 pl-2 text-[11px]"
                             >
                               <code className="font-mono">{key}</code>
                               <strong className="text-primary">{limit}</strong>
@@ -1256,7 +1271,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                                 disabled={
                                   !concurrencyReady || savingConcurrency
                                 }
-                                className="min-h-4 rounded-full px-1 py-0 text-[10px] text-muted-foreground hover:text-destructive disabled:opacity-45"
+                                className="inline-flex min-h-[24px] min-w-[24px] items-center justify-center rounded-full p-0 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring disabled:opacity-45"
                                 onClick={() => handleRemoveBucketCap(cat, key)}
                               >
                                 ×
@@ -1342,14 +1357,21 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       >
         <div className="flex items-center gap-2">
           <Cpu className="size-4 shrink-0 text-primary" aria-hidden="true" />
-          <h4 className="m-0 text-[13px] font-semibold">工作器配置档</h4>
+          <h3 className="m-0 text-[13px] font-semibold text-foreground">
+            工作器配置档
+          </h3>
           {bridge.updateWorkerProfiles && (
             <Button
+              ref={newProfileTriggerRef}
               size="xs"
               variant="soft"
               className="ml-auto"
               disabled={savingProfiles || !profilesReady}
-              onClick={() => {
+              onClick={(event) => {
+                if (!editorOpen) {
+                  editingProfileIdRef.current = null;
+                  captureProfileEditorTrigger(event.currentTarget);
+                }
                 setProfileDraft(createEmptyProfileDraft(providers));
                 setEditorOpen((prev) => !prev);
               }}
@@ -1379,6 +1401,9 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
               <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
                 <span>配置档 ID</span>
                 <input
+                  ref={
+                    profileDraft.isEditing ? undefined : profileEditorFocusRef
+                  }
                   type="text"
                   aria-label="配置档 ID"
                   placeholder="如 gemini-pro-reviewer"
@@ -1393,6 +1418,9 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
               <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
                 <span>显示名称</span>
                 <input
+                  ref={
+                    profileDraft.isEditing ? profileEditorFocusRef : undefined
+                  }
                   type="text"
                   aria-label="配置档名称"
                   placeholder="如 Gemini 审查专员"
@@ -1745,7 +1773,9 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                     variant="ghost"
                     aria-label={`编辑 ${profile.name}`}
                     disabled={savingProfiles || !profilesReady}
-                    onClick={() => {
+                    onClick={(event) => {
+                      editingProfileIdRef.current = profile.id;
+                      captureProfileEditorTrigger(event.currentTarget);
                       setProfileDraft(profileToDraft(profile));
                       setEditorOpen(true);
                     }}
@@ -1778,7 +1808,9 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       >
         <div className="flex items-center gap-2">
           <Server className="size-4 shrink-0 text-primary" aria-hidden="true" />
-          <h4 className="m-0 text-[13px] font-semibold">外部适配器探测</h4>
+          <h3 className="m-0 text-[13px] font-semibold text-foreground">
+            外部适配器探测
+          </h3>
           <Button
             size="xs"
             variant="ghost"
@@ -1794,12 +1826,23 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
           </Button>
         </div>
 
-        {adapters.length === 0 ? (
-          <p className="text-xs text-muted-foreground">
-            {probingAdapters
+        <LiveStatusRegion
+          message={
+            probingAdapters
               ? '正在探测本机已安装的外部 ACP / CLI 适配器…'
-              : '暂未获取到适配器探测结果。'}
-          </p>
+              : null
+          }
+          politeness="polite"
+          className="text-xs text-muted-foreground"
+          visuallyHidden={adapters.length > 0}
+        />
+
+        {adapters.length === 0 ? (
+          probingAdapters ? null : (
+            <p className="text-xs text-muted-foreground">
+              暂未获取到适配器探测结果。
+            </p>
+          )
         ) : (
           <div className="flex flex-col gap-1.5">
             {adapters.map((probe) => {

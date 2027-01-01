@@ -9,6 +9,7 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import { Rabbit } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useViewFocusRestore } from '@/AccessiblePrimitives';
 import { CommandPalette } from '@/components/CommandPalette';
 import { emitToastNotification, ToasterHost } from '@/components/ToasterHost';
 import { PortalContainerProvider } from '@/components/ui/portal-container';
@@ -28,6 +29,7 @@ import {
   type CurrentConversationMeta,
   useTurnOverAndCompact,
 } from '@/features/chat/useTurnOverAndCompact';
+import { escapeCssAttrValue } from '@/features/drawer/history-types';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { MotionRoot } from '@/lib/motion';
 import { useChatStickToBottom } from '@/lib/use-chat-scroll';
@@ -116,6 +118,8 @@ function LiveApp() {
   );
   const toastTimerRef = useRef<number | undefined>(undefined);
   const lifecycleRef = useRef<ShellLifecycleController | null>(null);
+  const swarmHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const lastOpenedSwarmIdRef = useRef<string | null>(null);
   const navigationGuard = useLatestRequest();
   const chatScroll = useChatStickToBottom();
 
@@ -162,6 +166,29 @@ function LiveApp() {
   });
   const isDeskLayout = layoutMode === 'desk';
   const swarmOpen = isSwarmRoute(route);
+  const { captureTrigger: captureSwarmTrigger } = useViewFocusRestore({
+    active: swarmOpen,
+    targetRef: swarmHeadingRef,
+    resolveTrigger: () => {
+      if (typeof document === 'undefined') return null;
+      const lastId = lastOpenedSwarmIdRef.current;
+      if (lastId) {
+        const row = document.querySelector<HTMLElement>(
+          `[data-swarm-row-id="${escapeCssAttrValue(lastId)}"]`,
+        );
+        if (row) return row;
+      }
+      return (
+        document.querySelector<HTMLElement>(
+          '[data-testid="tasks-open-swarm-btn"]',
+        ) ??
+        document.querySelector<HTMLElement>(
+          '[data-swarm-action="open-panel"]',
+        ) ??
+        document.querySelector<HTMLElement>('[data-testid="tasks-list-view"]')
+      );
+    },
+  });
   const selectedTaskId =
     route.kind === 'tasks' && route.tab !== 'swarm'
       ? (route.taskId ?? null)
@@ -412,10 +439,24 @@ function LiveApp() {
   );
 
   const handleOpenSwarmById = useCallback(
-    (swarmId?: string) => {
+    (swarmId?: string, trigger?: HTMLElement) => {
+      lastOpenedSwarmIdRef.current = swarmId ?? null;
+      captureSwarmTrigger(trigger);
       shellActions.handleOpenSwarmPanel(swarmId ? { swarmId } : undefined);
     },
-    [shellActions.handleOpenSwarmPanel],
+    [captureSwarmTrigger, shellActions.handleOpenSwarmPanel],
+  );
+
+  const handleOpenSwarmFromShell = useCallback(
+    (options?: {
+      readonly swarmId?: string;
+      readonly tab?: 'members' | 'board' | 'decisions';
+    }) => {
+      lastOpenedSwarmIdRef.current = options?.swarmId ?? null;
+      captureSwarmTrigger();
+      shellActions.handleOpenSwarmPanel(options);
+    },
+    [captureSwarmTrigger, shellActions.handleOpenSwarmPanel],
   );
 
   const handleBackToTasksList = useCallback(() => {
@@ -487,6 +528,7 @@ function LiveApp() {
             isSwarmView={swarmOpen}
             swarmId={route.swarmId}
             swarmTab={route.swarmTab}
+            swarmHeadingRef={swarmHeadingRef}
             liveOccupancy={liveWorkerOccupancy}
             providers={liveShell.settings.models.providers}
             enter={shellActions.enter}
@@ -651,7 +693,7 @@ function LiveApp() {
             onOpenPalette={handleOpenPalette}
             onOpenSettings={handleOpenSettingsDefault}
             onManualResync={handleManualResync}
-            onOpenSwarm={shellActions.handleOpenSwarmPanel}
+            onOpenSwarm={handleOpenSwarmFromShell}
             onDismissNoticeAndReturn={handleDismissNoticeAndReturn}
             onEnterMiniApp={shellActions.enter}
             onOpenTaskFromFeed={shellActions.handleOpenTaskFromFeed}
@@ -703,7 +745,7 @@ function LiveApp() {
             onPrefillSlashCommand={slashAndBtw.handlePrefillSlashFromPalette}
             onNavigateChat={handleNavigateChatFromPalette}
             onOpenBoard={shellActions.handleOpenBoard}
-            onOpenSwarm={() => shellActions.handleOpenSwarmPanel()}
+            onOpenSwarm={() => handleOpenSwarmFromShell()}
             onOpenWorkers={shellActions.handleOpenWorkersSettings}
             onOpenHistory={shellActions.handleOpenHistory}
             onOpenUsage={shellActions.handleOpenUsage}
