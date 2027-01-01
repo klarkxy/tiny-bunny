@@ -2,6 +2,7 @@ import type {
   CompactionResult,
   TurnOverResult,
 } from '@tiny-bunny/shared-contract';
+import { SERVICE_NAME } from '@/lib/copy';
 
 export function extractMessageIdFromHistoryEntryId(
   entryId: string,
@@ -35,7 +36,7 @@ export function formatTurnOverFailure(
     case 'stale-segment':
       return '页面状态刚刚更新，已为你保留当前内容，请重新确认翻篇。';
     case 'runtime-unavailable':
-      return '核心服务暂不可用，已为你保留全部对话、草稿和排队消息，请稍后再试。';
+      return `${SERVICE_NAME}暂不可用，已为你保留全部对话、草稿和排队消息，请稍后再试。`;
     case 'reset-failed':
       return '重置上下文未成功，已为你保留全部对话、草稿和排队消息，可稍后重试。';
   }
@@ -73,7 +74,7 @@ export function formatCompactionResult(result: CompactionResult): string {
     case 'busy':
       return '当前正在回复中，请等完成或停止后再压缩上下文';
     case 'runtime-unavailable':
-      return '核心服务暂不可用，稍后再试压缩上下文';
+      return `${SERVICE_NAME}暂不可用，稍后再试压缩上下文`;
     case 'compaction-failed':
       return '压缩上下文未成功，原有对话均已保留';
   }

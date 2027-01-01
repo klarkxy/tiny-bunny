@@ -54,7 +54,7 @@ export function SettingsAppsSection({
     <section data-testid="settings-section-apps">
       <h4 className="tb-page-title">小程序与插件</h4>
       <p className="tb-page-lead">
-        统一管理已安装的小程序、插件市场、本地导入与外部工具（MCP）。
+        装上之后，Bunny 和小程序助手就能用上它们。外部工具通过 MCP 协议接入。
       </p>
 
       {cliExtensions ? (

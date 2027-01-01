@@ -13,3 +13,8 @@ export {
   type StatusBadgeProps,
   type StatusTone,
 } from './StatusBadge';
+export {
+  type TechnicalDetailItem,
+  TechnicalDetails,
+  type TechnicalDetailsProps,
+} from './TechnicalDetails';

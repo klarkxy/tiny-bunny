@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { formatUserFacingError } from '@/lib/copy';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -67,9 +68,7 @@ export function ConfirmAlertDialog({
     console.error('[ConfirmAlertDialog] onConfirm failed:', err);
     onError?.(err);
     if (mountedRef.current) {
-      setConfirmError(
-        err instanceof Error && err.message ? err.message : '操作失败，请重试',
-      );
+      setConfirmError(formatUserFacingError(err, '操作失败，请重试'));
     }
   };
 

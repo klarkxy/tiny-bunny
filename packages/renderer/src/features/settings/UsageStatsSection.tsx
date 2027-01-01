@@ -10,6 +10,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { useCliChatBridge } from '@/context/BridgeContext';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { formatUserFacingError, SERVICE_NAME } from '@/lib/copy';
 
 const RATE_FORMAT = {
   minimumFractionDigits: 1,
@@ -60,7 +61,7 @@ export function UsageStatsSection({
   const loadUsage = useCallback(async () => {
     if (!cliChat) {
       setUsage(null);
-      setUsageError('当前未连接到核心服务，无法读取实时用量。');
+      setUsageError(`当前未连接到${SERVICE_NAME}，无法读取实时用量。`);
       return;
     }
     const token = usageRequest.next();
@@ -73,7 +74,7 @@ export function UsageStatsSection({
       setUsageError(null);
     } catch (err) {
       if (!token.isCurrent()) return;
-      const msg = err instanceof Error ? err.message : '读取用量失败';
+      const msg = formatUserFacingError(err, '读取用量失败');
       setUsageError(msg);
       setBanner({ ok: false, text: msg });
       onNotify?.(msg);

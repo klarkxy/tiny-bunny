@@ -5,13 +5,25 @@ import type {
 import {
   AlertTriangle,
   Clock,
+  Copy,
   GitBranch,
   OctagonX,
   Square,
 } from 'lucide-react';
 import { m } from 'motion/react';
+import {
+  type TechnicalDetailItem,
+  TechnicalDetails,
+} from '@/components/blocks';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+  COPY_GLOSSARY,
+  copyTextToClipboard,
+  formatBuiltinProfileLabel,
+  formatRelativeWorktreeDisplay,
+  formatUserFacingError,
+} from '@/lib/copy';
 import {
   MOTION_CARD_ANIMATE,
   MOTION_CARD_EXIT,
@@ -34,6 +46,7 @@ export interface SwarmMembersTabProps {
   readonly canKillMember: boolean;
   readonly onStopMember: (member: SwarmMemberRecord) => void;
   readonly onRequestKillMember: (member: SwarmMemberRecord) => void;
+  readonly onNotify?: (message: string) => void;
 }
 
 export function SwarmMembersTab({
@@ -45,12 +58,13 @@ export function SwarmMembersTab({
   canKillMember,
   onStopMember,
   onRequestKillMember,
+  onNotify,
 }: SwarmMembersTabProps) {
   if (!activeSwarm) {
     return (
       <div className="account-card">
         <p className="account-hint">
-          当前还没有蜂群任务。点击右上角「发起蜂群」从已启用的工作器配置档中启动协同任务。
+          当前还没有蜂群任务。点击右上角「发起蜂群」让多位助手一起协作。
         </p>
       </div>
     );
@@ -63,6 +77,15 @@ export function SwarmMembersTab({
   }
 
   const swarmActive = activeSwarm.status === 'active';
+
+  const handleCopyWorktreePath = async (worktreePath: string) => {
+    const ok = await copyTextToClipboard(worktreePath);
+    onNotify?.(
+      ok
+        ? COPY_GLOSSARY.copyFullPathSuccess
+        : COPY_GLOSSARY.copyFullPathFailure,
+    );
+  };
 
   return (
     <div data-slot="swarm-member-roster" className="flex flex-col gap-2">
@@ -82,6 +105,30 @@ export function SwarmMembersTab({
           canKillMember &&
           member.role !== 'coordinator' &&
           member.state !== 'killed';
+        const profileLabel = formatBuiltinProfileLabel(member.profileId);
+        const relativeWorktree = member.worktreePath
+          ? formatRelativeWorktreeDisplay(member.worktreePath)
+          : '';
+        const detailItems: TechnicalDetailItem[] = [
+          { label: '成员编号', value: member.id },
+          { label: '配置档', value: member.profileId },
+          { label: '执行方式', value: member.backendKind },
+        ];
+        if (member.resolvedModel) {
+          detailItems.push({ label: '模型', value: member.resolvedModel });
+        }
+        if (member.fallbackFromProfileId) {
+          detailItems.push({
+            label: '回退来源',
+            value: member.fallbackFromProfileId,
+          });
+        }
+        if (member.blockedBy && member.blockedBy.length > 0) {
+          detailItems.push({
+            label: '等待限制',
+            value: member.blockedBy.join('、'),
+          });
+        }
 
         return (
           <m.article
@@ -145,42 +192,46 @@ export function SwarmMembersTab({
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-              <span>
-                配置档：
-                <code className="font-mono text-foreground">
-                  {member.profileId}
-                </code>
-              </span>
-              {member.fallbackFromProfileId && (
-                <Badge variant="warning">
-                  回退自 {member.fallbackFromProfileId}
-                </Badge>
-              )}
-              {member.resolvedModel && (
-                <span className="break-all font-mono text-foreground">
-                  模型：{member.resolvedModel}
-                </span>
-              )}
-            </div>
+            {profileLabel !== member.profileId && (
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                <span>助手：{profileLabel}</span>
+                {member.fallbackFromProfileId && (
+                  <Badge variant="warning">已自动切换备用助手</Badge>
+                )}
+              </div>
+            )}
 
-            {(member.branch || member.worktreePath) && (
+            {(member.branch || relativeWorktree) && (
               <div
                 data-slot="member-worktree-badge"
-                className="flex items-start gap-1.5 rounded-sm border border-border bg-card px-2 py-1.5 font-mono text-xs leading-relaxed text-foreground"
+                className="flex items-center gap-1.5 rounded-sm border border-border bg-card px-2 py-1.5 text-xs leading-relaxed text-foreground"
               >
                 <GitBranch
-                  className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
+                  className="size-3.5 shrink-0 text-muted-foreground"
                   aria-hidden="true"
                 />
-                <div className="min-w-0 flex-1 break-all whitespace-pre-wrap">
+                <div className="min-w-0 flex-1 break-all font-mono">
                   {member.branch && <div>分支：{member.branch}</div>}
-                  {member.worktreePath && (
+                  {relativeWorktree && (
                     <div className="text-muted-foreground">
-                      Worktree：{member.worktreePath}
+                      目录：{relativeWorktree}
                     </div>
                   )}
                 </div>
+                {member.worktreePath && (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    className="shrink-0"
+                    data-testid={`copy-member-worktree-${member.id}`}
+                    onClick={() =>
+                      void handleCopyWorktreePath(member.worktreePath ?? '')
+                    }
+                  >
+                    <Copy className="size-3" aria-hidden="true" />
+                    <span>{COPY_GLOSSARY.copyFullPathLabel}</span>
+                  </Button>
+                )}
               </div>
             )}
 
@@ -195,24 +246,13 @@ export function SwarmMembersTab({
                 />
                 {member.queuePosition !== undefined && (
                   <Badge variant="warning">
-                    队列位次 #{member.queuePosition}
+                    排队中 · 第 {member.queuePosition} 位
                   </Badge>
                 )}
                 {member.blockedBy && member.blockedBy.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1">
-                    <span className="text-muted-foreground">
-                      受限于并发桶：
-                    </span>
-                    {member.blockedBy.map((bucket) => (
-                      <Badge
-                        key={bucket}
-                        variant="outline"
-                        className="break-all font-mono text-xs"
-                      >
-                        {bucket}
-                      </Badge>
-                    ))}
-                  </div>
+                  <span className="text-muted-foreground">
+                    正在等待同时运行名额
+                  </span>
                 )}
               </div>
             )}
@@ -226,9 +266,16 @@ export function SwarmMembersTab({
                   className="mt-0.5 size-3.5 shrink-0"
                   aria-hidden="true"
                 />
-                <span className="break-words">{member.lastError}</span>
+                <span className="break-words">
+                  {formatUserFacingError(member.lastError, member.lastError)}
+                </span>
               </div>
             )}
+
+            <TechnicalDetails
+              items={detailItems}
+              testId={`member-details-${member.id}`}
+            />
           </m.article>
         );
       })}

@@ -86,7 +86,7 @@ export function SwarmStartForm({
             aria-pressed={mode === 'team'}
             onClick={() => onModeChange('team')}
           >
-            协同团队 (team)
+            协同团队
           </Button>
           <Button
             size="sm"
@@ -95,7 +95,7 @@ export function SwarmStartForm({
             aria-pressed={mode === 'direct-worker'}
             onClick={() => onModeChange('direct-worker')}
           >
-            直连工作器 (direct-worker)
+            单个助手
           </Button>
         </div>
       </div>
@@ -190,8 +190,8 @@ export function SwarmStartForm({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="read-write">读写 (read-write)</SelectItem>
-              <SelectItem value="read">只读 (read)</SelectItem>
+              <SelectItem value="read-write">读写</SelectItem>
+              <SelectItem value="read">只读</SelectItem>
             </SelectContent>
           </Select>
         </div>
@@ -210,8 +210,8 @@ export function SwarmStartForm({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="share">独立 Worktree (share)</SelectItem>
-              <SelectItem value="inherit">共享当前工作区 (inherit)</SelectItem>
+              <SelectItem value="share">独立分支目录</SelectItem>
+              <SelectItem value="inherit">共享当前目录</SelectItem>
             </SelectContent>
           </Select>
         </div>

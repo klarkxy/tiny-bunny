@@ -31,6 +31,10 @@ import {
 } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatedNumber } from '@/components/AnimatedNumber';
+import {
+  type TechnicalDetailItem,
+  TechnicalDetails,
+} from '@/components/blocks';
 import { ConfirmAlertDialog } from '@/components/ConfirmAlertDialog';
 import { Badge, type BadgeProps } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -50,6 +54,15 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { useWorkersBridge } from '@/context/BridgeContext';
 import { RetainedWorktreesSection } from '@/features/settings/RetainedWorktreesSection';
+import {
+  CONCURRENCY_DIMENSION_LABELS,
+  COPY_GLOSSARY,
+  formatBuiltinProfileLabel,
+  formatExternalBackendLabel,
+  formatUserFacingError,
+  SERVICE_NAME,
+  WORKER_ROLE_HINT_LABELS,
+} from '@/lib/copy';
 import { cn } from '@/lib/utils';
 
 export type WorkersBridgeSlice = Pick<
@@ -86,31 +99,17 @@ const DIMENSION_ORDER: readonly WorkerConcurrencyDimension[] = [
   'workspace',
 ];
 
-const DIMENSION_LABELS: Record<WorkerConcurrencyDimension, string> = {
-  global: '全局总并发',
-  backend: '执行后端',
-  adapter: '外部适配器',
-  provider: '供应商认证',
-  model: '单模型',
-  profile: '工作器配置档',
-  'external-pool': '外部进程池',
-  workspace: '工作区写锁',
-};
+const DIMENSION_LABELS: Record<WorkerConcurrencyDimension, string> =
+  CONCURRENCY_DIMENSION_LABELS;
 
 const ROUTING_MODE_LABELS: Record<WorkerRoutingMode, string> = {
   'profiles-only': '仅配置档（推荐）',
-  'static-roles': '仅静态四角色',
+  'static-roles': '仅默认角色',
   'profiles-and-allowlist': '配置档 + 模型白名单',
 };
 
-const ROLE_HINT_LABELS: Record<WorkerRoleHint, string> = {
-  bunny: 'Bunny',
-  planner: 'Planner',
-  worker: 'Worker',
-  detail: 'MiniApp Detail',
-  verifier: 'Verifier',
-  custom: 'Custom',
-};
+const ROLE_HINT_LABELS: Record<WorkerRoleHint, string> =
+  WORKER_ROLE_HINT_LABELS;
 
 const COST_TIER_LABELS: Record<WorkerCostTier, string> = {
   low: '低成本',
@@ -151,7 +150,7 @@ const AUTH_STATUS_META: Record<
   ExternalWorkerProbePublic['authStatus'],
   { readonly label: string; readonly variant: BadgeProps['variant'] }
 > = {
-  ready: { label: '认证就绪', variant: 'success' },
+  ready: { label: '已登录', variant: 'success' },
   unauthenticated: { label: '未登录', variant: 'warning' },
   unknown: { label: '待确认', variant: 'secondary' },
   unsupported: { label: '不支持', variant: 'secondary' },
@@ -165,11 +164,11 @@ type CapCategoryKey =
   | 'profileLimits';
 
 const CAP_CATEGORY_LABELS: Record<CapCategoryKey, string> = {
-  backendLimits: '后端上限 (backend)',
-  adapterLimits: '适配器上限 (adapter)',
-  providerAuthLimits: '供应商认证上限 (provider:authMode)',
-  modelLimits: '模型上限 (provider/model)',
-  profileLimits: '配置档上限 (profileId)',
+  backendLimits: '按执行方式限制',
+  adapterLimits: '按外部助手限制',
+  providerAuthLimits: '按模型来源与认证限制',
+  modelLimits: COPY_GLOSSARY.concurrencyPerModelLabel,
+  profileLimits: '按助手配置限制',
 };
 
 const WORKER_PROFILE_ID_RE = /^[a-z0-9][a-z0-9:._-]{0,63}$/u;
@@ -451,9 +450,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       }
     } catch (err) {
       if (!mountedRef.current || seq !== profilesReqSeqRef.current) return;
-      setErrorMessage(
-        err instanceof Error ? err.message : '加载工作器配置档失败',
-      );
+      setErrorMessage(formatUserFacingError(err, '加载助手配置失败'));
     }
   }, [bridge]);
 
@@ -466,7 +463,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       setOccupancy(snap);
     } catch (err) {
       if (!mountedRef.current || seq !== occupancyReqSeqRef.current) return;
-      setErrorMessage(err instanceof Error ? err.message : '加载并发水位失败');
+      setErrorMessage(formatUserFacingError(err, '加载运行占用失败'));
     }
   }, [bridge]);
 
@@ -482,7 +479,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       }
     } catch (err) {
       if (!mountedRef.current || seq !== concurrencyReqSeqRef.current) return;
-      setErrorMessage(err instanceof Error ? err.message : '加载并发配置失败');
+      setErrorMessage(formatUserFacingError(err, '加载并发设置失败'));
     }
   }, [bridge, hydrateConcurrencyDraft]);
 
@@ -496,9 +493,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       setAdapters(list);
     } catch (err) {
       if (!mountedRef.current || seq !== adaptersReqSeqRef.current) return;
-      setErrorMessage(
-        err instanceof Error ? err.message : '探测外部适配器失败',
-      );
+      setErrorMessage(formatUserFacingError(err, '检测外部助手失败'));
     } finally {
       if (mountedRef.current && seq === adaptersReqSeqRef.current) {
         setProbingAdapters(false);
@@ -575,10 +570,10 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       setConcurrency(updated);
       hydrateConcurrencyDraft(updated);
       void loadOccupancy();
-      onNotify?.('已保存 8 维并发上限配置');
+      onNotify?.('已保存并发设置');
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = err instanceof Error ? err.message : '保存并发配置失败';
+      const msg = formatUserFacingError(err, '保存并发设置失败');
       setErrorMessage(msg);
       onNotify?.(msg);
     } finally {
@@ -621,7 +616,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       routingDirtyRef.current = false;
       setRoutingModeDraft(prevMode);
       setAutoFallbackDraft(prevAutoFallback);
-      const msg = err instanceof Error ? err.message : '更新路由策略失败';
+      const msg = formatUserFacingError(err, '更新路由策略失败');
       setErrorMessage(msg);
       onNotify?.(msg);
     } finally {
@@ -655,7 +650,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       onNotify?.(`${profile.name} 已${enabled ? '启用' : '停用'}`);
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = err instanceof Error ? err.message : '切换工作器状态失败';
+      const msg = formatUserFacingError(err, '切换助手状态失败');
       setErrorMessage(msg);
       onNotify?.(msg);
     } finally {
@@ -684,7 +679,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       onNotify?.(`${profile.name} 已${enabled ? '启用' : '停用'}`);
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = err instanceof Error ? err.message : '更新自定义配置档失败';
+      const msg = formatUserFacingError(err, '更新自定义配置失败');
       setErrorMessage(msg);
       onNotify?.(msg);
     } finally {
@@ -831,7 +826,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       onNotify?.(`已保存工作器配置档「${builtProfile.name}」`);
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = err instanceof Error ? err.message : '保存工作器配置档失败';
+      const msg = formatUserFacingError(err, '保存助手配置失败');
       setErrorMessage(msg);
       onNotify?.(msg);
     } finally {
@@ -922,7 +917,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
     return (
       <div className="account-card">
         <p className="account-hint">
-          当前核心桥接暂未提供工作器与 8 维并发管理接口。
+          当前{SERVICE_NAME}暂未提供同时运行与外部助手管理接口。
         </p>
       </div>
     );
@@ -958,7 +953,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
         </div>
       )}
 
-      {/* 1. 8-Dim Concurrency Occupancy Watermarks & Editable Limits */}
+      {/* 1. Concurrency Controls (Plain top-level + Fine-tune Collapsible) */}
       <section
         data-section="occupancy-concurrency"
         className="flex flex-col gap-3 rounded-md border border-border bg-background p-3"
@@ -969,7 +964,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
             aria-hidden="true"
           />
           <h4 className="m-0 text-sm font-semibold text-foreground">
-            8 维并发水位与配额
+            {COPY_GLOSSARY.concurrencyTitle}
           </h4>
           <Button
             size="sm"
@@ -991,14 +986,14 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
           className="flex flex-col gap-1.5 rounded-sm border border-border bg-card p-2.5"
         >
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="font-medium text-foreground">全局并发</span>
+            <span className="font-medium text-foreground">当前同时运行</span>
             <span className="font-mono text-xs font-semibold text-foreground">
               <AnimatedNumber value={globalEffectiveActive} /> /{' '}
               <AnimatedNumber value={globalLimit} />
             </span>
             {(occupancy?.globalMirroredActive ?? 0) > 0 && (
               <Badge variant="secondary">
-                含原生镜像{' '}
+                含主对话{' '}
                 <AnimatedNumber value={occupancy?.globalMirroredActive ?? 0} />
               </Badge>
             )}
@@ -1014,84 +1009,11 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
           <progress
             className="tb-meter"
             data-tone={globalHot ? 'warning' : 'default'}
-            aria-label="全局并发水位"
+            aria-label="当前同时运行水位"
             value={Math.round(globalRatio * 100)}
             max={100}
           />
         </div>
-
-        {/* 8-Dim Dimension Overview Pills */}
-        <div className="flex flex-wrap gap-1">
-          {DIMENSION_ORDER.map((dim) => (
-            <Badge
-              key={dim}
-              variant={presentDimensions.has(dim) ? 'outline' : 'secondary'}
-              data-concurrency-dim={dim}
-            >
-              {DIMENSION_LABELS[dim]}
-            </Badge>
-          ))}
-        </div>
-
-        {/* Active Bucket Watermarks */}
-        {orderedBuckets.length > 0 ? (
-          <div className="flex flex-col gap-1.5">
-            {orderedBuckets.map((bucket) => {
-              const effActive = bucket.active + bucket.mirroredActive;
-              const pct =
-                bucket.limit > 0
-                  ? Math.min(100, Math.round((effActive / bucket.limit) * 100))
-                  : 0;
-              const activeCooldown = getActiveCooldownLabel(
-                bucket.cooldownUntil,
-              );
-              const saturated =
-                effActive >= bucket.limit ||
-                bucket.queued > 0 ||
-                Boolean(activeCooldown);
-              return (
-                <div
-                  key={bucket.bucketKey}
-                  data-bucket-key={bucket.bucketKey}
-                  data-bucket-dimension={bucket.dimension}
-                  className="flex flex-col gap-1 rounded-sm border border-border bg-card px-2.5 py-2 text-xs"
-                >
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge variant="outline">
-                      {DIMENSION_LABELS[bucket.dimension]}
-                    </Badge>
-                    <code className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">
-                      {bucket.bucketKey}
-                    </code>
-                    <span className="shrink-0 font-mono text-xs font-medium">
-                      <AnimatedNumber value={effActive} /> /{' '}
-                      <AnimatedNumber value={bucket.limit} />
-                    </span>
-                    {bucket.queued > 0 && (
-                      <Badge variant="warning">
-                        排队 <AnimatedNumber value={bucket.queued} />
-                      </Badge>
-                    )}
-                    {activeCooldown && (
-                      <Badge variant="destructive">{activeCooldown}</Badge>
-                    )}
-                  </div>
-                  <progress
-                    className="tb-meter"
-                    data-tone={saturated ? 'warning' : 'default'}
-                    aria-label={bucket.bucketKey}
-                    value={pct}
-                    max={100}
-                  />
-                </div>
-              );
-            })}
-          </div>
-        ) : (
-          <p className="text-xs text-muted-foreground">
-            当前无活跃并发桶占用，调度器空闲待命。
-          </p>
-        )}
 
         {/* Editable Concurrency & Routing Policy Controls */}
         <div className="flex flex-col gap-2 border-t border-border pt-2.5">
@@ -1101,17 +1023,17 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
               role="status"
               className="rounded-sm border border-warning/40 bg-warning-soft px-2.5 py-1.5 text-xs text-foreground"
             >
-              当前并发配置尚未加载成功，已锁定保存操作以防覆盖既有配额，请先点击「刷新」重试。
+              当前并发设置尚未加载成功，已锁定保存操作以防覆盖既有设置，请先点击「刷新」重试。
             </div>
           )}
           <div className="grid grid-cols-3 gap-2">
             <label className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
-              <span>全局并发 (1–32)</span>
+              <span>{COPY_GLOSSARY.concurrencyMaxTasksLabel} (1–32)</span>
               <input
                 type="number"
                 min={1}
                 max={32}
-                aria-label="全局并发上限"
+                aria-label={COPY_GLOSSARY.concurrencyMaxTasksLabel}
                 disabled={!concurrencyReady}
                 className="tb-input h-7 text-xs"
                 value={globalMaxDraft}
@@ -1122,12 +1044,12 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
               />
             </label>
             <label className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
-              <span>外部进程池 (1–32)</span>
+              <span>{COPY_GLOSSARY.concurrencyExternalMaxLabel} (1–32)</span>
               <input
                 type="number"
                 min={1}
                 max={32}
-                aria-label="外部进程池上限"
+                aria-label={COPY_GLOSSARY.concurrencyExternalMaxLabel}
                 disabled={!concurrencyReady}
                 className="tb-input h-7 text-xs"
                 value={externalPoolMaxDraft}
@@ -1138,12 +1060,12 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
               />
             </label>
             <label className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
-              <span>空闲回收 (秒)</span>
+              <span>{COPY_GLOSSARY.concurrencyIdleReleaseLabel}</span>
               <input
                 type="number"
                 min={5}
                 max={3600}
-                aria-label="外部进程空闲回收秒数"
+                aria-label="空闲后自动释放秒数"
                 disabled={!concurrencyReady}
                 className="tb-input h-7 text-xs"
                 value={externalIdleSecDraft}
@@ -1160,6 +1082,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
               <Button
                 variant="ghost"
                 size="sm"
+                data-testid="concurrency-fine-tune-trigger"
                 className="w-full justify-start bg-secondary/70 px-2 text-muted-foreground hover:bg-secondary hover:text-foreground"
               >
                 <ChevronRight
@@ -1169,21 +1092,97 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                   )}
                   aria-hidden="true"
                 />
-                <span>
-                  细粒度分桶上限（backend / adapter / provider / model /
-                  profile）
-                </span>
+                <span>{COPY_GLOSSARY.concurrencyFineTuneLabel}</span>
               </Button>
             </CollapsibleTrigger>
-            <CollapsibleContent className="mt-2 flex flex-col gap-2 rounded-sm border border-border bg-card p-2.5">
-              <div className="flex flex-wrap items-center gap-1.5">
+            <CollapsibleContent className="mt-2 flex flex-col gap-2.5 rounded-sm border border-border bg-card p-2.5">
+              {/* Dimension Overview & Live Bucket Watermarks */}
+              <div className="flex flex-wrap gap-1">
+                {DIMENSION_ORDER.map((dim) => (
+                  <Badge
+                    key={dim}
+                    variant={
+                      presentDimensions.has(dim) ? 'outline' : 'secondary'
+                    }
+                    data-concurrency-dim={dim}
+                  >
+                    {DIMENSION_LABELS[dim]}
+                  </Badge>
+                ))}
+              </div>
+
+              {orderedBuckets.length > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  {orderedBuckets.map((bucket) => {
+                    const effActive = bucket.active + bucket.mirroredActive;
+                    const pct =
+                      bucket.limit > 0
+                        ? Math.min(
+                            100,
+                            Math.round((effActive / bucket.limit) * 100),
+                          )
+                        : 0;
+                    const activeCooldown = getActiveCooldownLabel(
+                      bucket.cooldownUntil,
+                    );
+                    const saturated =
+                      effActive >= bucket.limit ||
+                      bucket.queued > 0 ||
+                      Boolean(activeCooldown);
+                    return (
+                      <div
+                        key={bucket.bucketKey}
+                        data-bucket-key={bucket.bucketKey}
+                        data-bucket-dimension={bucket.dimension}
+                        className="flex flex-col gap-1 rounded-sm border border-border bg-background px-2.5 py-2 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant="outline">
+                            {DIMENSION_LABELS[bucket.dimension]}
+                          </Badge>
+                          <code className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">
+                            {bucket.bucketKey}
+                          </code>
+                          <span className="shrink-0 font-mono text-xs font-medium">
+                            <AnimatedNumber value={effActive} /> /{' '}
+                            <AnimatedNumber value={bucket.limit} />
+                          </span>
+                          {bucket.queued > 0 && (
+                            <Badge variant="warning">
+                              排队 <AnimatedNumber value={bucket.queued} />
+                            </Badge>
+                          )}
+                          {activeCooldown && (
+                            <Badge variant="destructive">
+                              {activeCooldown}
+                            </Badge>
+                          )}
+                        </div>
+                        <progress
+                          className="tb-meter"
+                          data-tone={saturated ? 'warning' : 'default'}
+                          aria-label={bucket.bucketKey}
+                          value={pct}
+                          max={100}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="m-0 text-xs text-muted-foreground">
+                  当前没有运行中的细项占用。
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center gap-1.5 border-t border-border pt-2">
                 <Select
                   value={capCategory}
                   onValueChange={(v) => setCapCategory(v as CapCategoryKey)}
                 >
                   <SelectTrigger
                     size="sm"
-                    aria-label="选择分桶维度"
+                    aria-label="选择限制维度"
                     className="min-w-40"
                   >
                     <SelectValue />
@@ -1203,7 +1202,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 <input
                   type="text"
                   aria-label="分桶键名"
-                  placeholder="如 native:claude-sdk 或 *:local-cli-session"
+                  placeholder="如 minimax/MiniMax-M2.5 或 acp:gemini"
                   className="tb-input h-7 min-w-36 flex-1 text-xs"
                   value={capKeyInput}
                   onChange={(e) => setCapKeyInput(e.target.value)}
@@ -1279,7 +1278,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
               onClick={() => void handleSaveConcurrency()}
             >
               <Save className="size-3.5" aria-hidden="true" />
-              <span>{savingConcurrency ? '保存中…' : '保存并发上限'}</span>
+              <span>{savingConcurrency ? '保存中…' : '保存并发设置'}</span>
             </Button>
 
             <div className="ml-auto flex flex-wrap items-center gap-2">
@@ -1450,7 +1449,9 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="builtin">内置模型</SelectItem>
-                    <SelectItem value="external">外部 ACP/CLI</SelectItem>
+                    <SelectItem value="external">
+                      {COPY_GLOSSARY.externalAssistantLabel}
+                    </SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -1730,115 +1731,144 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
         {/* Built-in auto-projected profiles */}
         {builtinProfiles.length > 0 && (
           <div className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-faint">
-              内置四角色自动映射
-            </span>
-            {builtinProfiles.map((profile) => (
-              <div
-                key={profile.id}
-                data-profile-id={profile.id}
-                className="flex flex-wrap items-center gap-2 rounded-sm border border-border bg-card px-3 py-2 text-xs"
-              >
-                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <strong className="text-foreground">{profile.name}</strong>
-                    <code className="font-mono text-xs text-faint">
-                      {profile.id}
-                    </code>
-                    <Badge variant="secondary">
-                      {COST_TIER_LABELS[profile.costTier]}
-                    </Badge>
+            <span className="text-xs font-medium text-faint">默认助手配置</span>
+            {builtinProfiles.map((profile) => {
+              const displayName = formatBuiltinProfileLabel(
+                profile.id,
+                profile.name,
+              );
+              const friendlySummary =
+                profile.target.kind === 'builtin'
+                  ? profile.target.modelId
+                  : formatExternalBackendLabel(profile.target.backendId);
+              return (
+                <div
+                  key={profile.id}
+                  data-profile-id={profile.id}
+                  className="flex flex-col gap-1.5 rounded-sm border border-border bg-card px-3 py-2 text-xs"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <strong className="text-foreground">
+                          {displayName}
+                        </strong>
+                        <Badge variant="secondary">
+                          {COST_TIER_LABELS[profile.costTier]}
+                        </Badge>
+                      </div>
+                      <span className="truncate text-xs text-muted-foreground">
+                        {friendlySummary}
+                      </span>
+                    </div>
+                    <Switch
+                      aria-label={`启用 ${profile.name}`}
+                      checked={profile.enabled}
+                      disabled={routingControlsDisabled}
+                      onCheckedChange={(checked) =>
+                        void handleToggleBuiltinProfile(profile, checked)
+                      }
+                    />
                   </div>
-                  <span className="break-all font-mono text-xs text-muted-foreground">
-                    {formatTargetBadge(profile)}
-                  </span>
+                  <TechnicalDetails
+                    testId={`profile-details-${profile.id}`}
+                    items={[
+                      { label: '配置档编号', value: profile.id },
+                      { label: '目标', value: formatTargetBadge(profile) },
+                    ]}
+                  />
                 </div>
-                <Switch
-                  aria-label={`启用 ${profile.name}`}
-                  checked={profile.enabled}
-                  disabled={routingControlsDisabled}
-                  onCheckedChange={(checked) =>
-                    void handleToggleBuiltinProfile(profile, checked)
-                  }
-                />
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
         {/* Custom profiles */}
         <div className="flex flex-col gap-1.5">
           <span className="text-xs font-medium text-faint">
-            自定义多模型 / 外部配置档（{customProfiles.length}）
+            自定义助手配置（{customProfiles.length}）
           </span>
           {customProfiles.length === 0 ? (
             <p className="text-xs text-muted-foreground">
-              尚未添加自定义配置档，点击上方「新建配置档」接入多模型或外部 ACP
-              代理。
+              尚未添加自定义配置档，点击上方「新建配置档」接入更多模型或外部助手。
             </p>
           ) : (
-            customProfiles.map((profile) => (
-              <div
-                key={profile.id}
-                data-profile-id={profile.id}
-                className="flex flex-wrap items-center gap-2 rounded-sm border border-border bg-card px-3 py-2 text-xs"
-              >
-                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <strong className="text-foreground">{profile.name}</strong>
-                    <code className="font-mono text-xs text-faint">
-                      {profile.id}
-                    </code>
-                    <Badge variant="outline">
-                      {ROLE_HINT_LABELS[profile.roleHint]}
-                    </Badge>
-                    <Badge variant="secondary">
-                      {COST_TIER_LABELS[profile.costTier]}
-                    </Badge>
+            customProfiles.map((profile) => {
+              const friendlySummary =
+                profile.target.kind === 'builtin'
+                  ? profile.target.modelId
+                  : `${formatExternalBackendLabel(profile.target.backendId)}${profile.target.model?.modelId ? ` · ${profile.target.model.modelId}` : ''}`;
+              return (
+                <div
+                  key={profile.id}
+                  data-profile-id={profile.id}
+                  className="flex flex-col gap-1.5 rounded-sm border border-border bg-card px-3 py-2 text-xs"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <strong className="text-foreground">
+                          {profile.name}
+                        </strong>
+                        <Badge variant="outline">
+                          {ROLE_HINT_LABELS[profile.roleHint]}
+                        </Badge>
+                        <Badge variant="secondary">
+                          {COST_TIER_LABELS[profile.costTier]}
+                        </Badge>
+                      </div>
+                      <span className="truncate text-xs text-muted-foreground">
+                        {friendlySummary}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <Switch
+                        aria-label={`启用 ${profile.name}`}
+                        checked={profile.enabled}
+                        disabled={routingControlsDisabled}
+                        onCheckedChange={(checked) =>
+                          void handleToggleCustomProfile(profile, checked)
+                        }
+                      />
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`编辑 ${profile.name}`}
+                        disabled={savingProfiles || !profilesReady}
+                        onClick={() => {
+                          setProfileDraft(profileToDraft(profile));
+                          setEditorOpen(true);
+                        }}
+                      >
+                        编辑
+                      </Button>
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                        aria-label={`删除 ${profile.name}`}
+                        disabled={savingProfiles || !profilesReady}
+                        onClick={() => setDeleteTargetProfile(profile)}
+                      >
+                        <Trash2 className="size-3.5" aria-hidden="true" />
+                      </Button>
+                    </div>
                   </div>
-                  <span className="break-all font-mono text-xs text-muted-foreground">
-                    {formatTargetBadge(profile)}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1">
-                  <Switch
-                    aria-label={`启用 ${profile.name}`}
-                    checked={profile.enabled}
-                    disabled={routingControlsDisabled}
-                    onCheckedChange={(checked) =>
-                      void handleToggleCustomProfile(profile, checked)
-                    }
+                  <TechnicalDetails
+                    testId={`profile-details-${profile.id}`}
+                    items={[
+                      { label: '配置档编号', value: profile.id },
+                      { label: '目标', value: formatTargetBadge(profile) },
+                    ]}
                   />
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={`编辑 ${profile.name}`}
-                    disabled={savingProfiles || !profilesReady}
-                    onClick={() => {
-                      setProfileDraft(profileToDraft(profile));
-                      setEditorOpen(true);
-                    }}
-                  >
-                    编辑
-                  </Button>
-                  <Button
-                    size="icon-xs"
-                    variant="ghost"
-                    className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                    aria-label={`删除 ${profile.name}`}
-                    disabled={savingProfiles || !profilesReady}
-                    onClick={() => setDeleteTargetProfile(profile)}
-                  >
-                    <Trash2 className="size-3.5" aria-hidden="true" />
-                  </Button>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </section>
 
-      {/* 3. External Adapter Probes (Strictly Public Sanitized DTOs) */}
+      {/* 3. External Assistant Probes (Strictly Public Sanitized DTOs) */}
       <section
         data-section="external-adapters"
         className="flex flex-col gap-2 rounded-md border border-border bg-background p-3"
@@ -1849,7 +1879,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
             aria-hidden="true"
           />
           <h4 className="m-0 text-sm font-semibold text-foreground">
-            外部适配器探测
+            可用的外部助手
           </h4>
           <Button
             size="sm"
@@ -1862,15 +1892,15 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
               className={cn('size-3.5', probingAdapters && 'animate-spin')}
               aria-hidden="true"
             />
-            <span>{probingAdapters ? '探测中…' : '重新探测'}</span>
+            <span>{probingAdapters ? '检测中…' : '重新检测'}</span>
           </Button>
         </div>
 
         {adapters.length === 0 ? (
           <p className="text-xs text-muted-foreground">
             {probingAdapters
-              ? '正在探测本机已安装的外部 ACP / CLI 适配器…'
-              : '暂未获取到适配器探测结果。'}
+              ? '正在检测本机已安装的外部助手…'
+              : '暂未获取到外部助手检测结果。'}
           </p>
         ) : (
           <div className="flex flex-col gap-1.5">
@@ -1886,6 +1916,18 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 : probe.healthy
                   ? '可用'
                   : '异常';
+              const probeDetails: TechnicalDetailItem[] = [
+                { label: '标识', value: probe.backendId },
+              ];
+              if (probe.version) {
+                probeDetails.push({
+                  label: '版本',
+                  value: `v${probe.version}`,
+                });
+              }
+              if (probe.reason) {
+                probeDetails.push({ label: '诊断说明', value: probe.reason });
+              }
               return (
                 <div
                   key={probe.backendId}
@@ -1893,16 +1935,11 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                   className="flex flex-col gap-1 rounded-sm border border-border bg-card px-3 py-2 text-xs"
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <code className="font-mono text-xs font-semibold text-foreground">
-                      {probe.backendId}
-                    </code>
+                    <strong className="text-xs font-semibold text-foreground">
+                      {formatExternalBackendLabel(probe.backendId)}
+                    </strong>
                     <Badge variant={statusVariant}>{statusText}</Badge>
                     <Badge variant={authMeta.variant}>{authMeta.label}</Badge>
-                    {probe.version && (
-                      <span className="font-mono text-xs text-faint">
-                        v{probe.version}
-                      </span>
-                    )}
                     <div className="ml-auto flex items-center gap-1">
                       {probe.supportsDynamicModel && (
                         <Badge variant="outline">动态模型</Badge>
@@ -1912,11 +1949,10 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                       )}
                     </div>
                   </div>
-                  {probe.reason && (
-                    <p className="m-0 break-words text-xs text-muted-foreground">
-                      {probe.reason}
-                    </p>
-                  )}
+                  <TechnicalDetails
+                    testId={`adapter-details-${probe.backendId}`}
+                    items={probeDetails}
+                  />
                 </div>
               );
             })}

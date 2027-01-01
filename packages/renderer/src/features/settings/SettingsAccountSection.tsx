@@ -18,21 +18,14 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 
-const MODEL_ROLES = {
-  bunny: 'Bunny · 主对话',
-  worker: 'Worker · 后台任务',
-  planner: 'Planner · 规划',
-  detail: 'MiniApp · 专属 Agent',
-} as const;
+import {
+  COPY_GLOSSARY,
+  MODEL_ROLE_DESCRIPTIONS,
+  MODEL_ROLE_LABELS,
+  SERVICE_NAME,
+} from '@/lib/copy';
 
-const MODEL_ROLE_DESCRIPTIONS: Record<keyof typeof MODEL_ROLES, string> = {
-  bunny: '理解需求、分派任务与汇报',
-  worker: '后台动手执行具体任务',
-  planner: '复杂任务先调研、拆方案（只读）',
-  detail: '陪你在小程序中细磨与施工',
-};
-
-const ALL_MODEL_ROLES: readonly (keyof typeof MODEL_ROLES)[] = [
+const ALL_MODEL_ROLES: readonly (keyof typeof MODEL_ROLE_LABELS)[] = [
   'bunny',
   'worker',
   'planner',
@@ -160,7 +153,7 @@ export function SettingsAccountSection({
 
   const enqueueRoleModelPatch = useCallback(
     (
-      roleKey: keyof typeof MODEL_ROLES,
+      roleKey: keyof typeof MODEL_ROLE_LABELS,
       patch: (prev: ModelSettings) => ModelSettings,
     ) => {
       if (!onChange) return;
@@ -218,7 +211,7 @@ export function SettingsAccountSection({
     [onChange, onAccountUpdated, onNotify],
   );
 
-  function renderRoleModelRow(k: keyof typeof MODEL_ROLES) {
+  function renderRoleModelRow(k: keyof typeof MODEL_ROLE_LABELS) {
     const currentRef =
       k === 'detail'
         ? effectiveRoles.detail.inheritWorker
@@ -236,7 +229,7 @@ export function SettingsAccountSection({
         className="border-b border-border last:border-b-0"
       >
         <SettingRow
-          label={MODEL_ROLES[k]}
+          label={MODEL_ROLE_LABELS[k]}
           description={
             isInvalidRef ? (
               <span className="text-destructive">
@@ -274,7 +267,7 @@ export function SettingsAccountSection({
               }}
             >
               <SelectTrigger
-                aria-label={MODEL_ROLES[k]}
+                aria-label={MODEL_ROLE_LABELS[k]}
                 className="w-48 max-w-56"
               >
                 <SelectValue />
@@ -282,7 +275,7 @@ export function SettingsAccountSection({
               <SelectContent align="end">
                 {k === 'detail' && (
                   <SelectItem value="inherit">
-                    跟随 Worker{workerModel ? `（${workerModel}）` : ''}
+                    跟随后台助手{workerModel ? `（${workerModel}）` : ''}
                   </SelectItem>
                 )}
                 {isInvalidRef && currentRef && (
@@ -332,9 +325,7 @@ export function SettingsAccountSection({
   return (
     <section data-testid="settings-section-account">
       <h4 className="tb-page-title">账号与模型</h4>
-      <p className="tb-page-lead">
-        模型来源与各角色分工（包括规划模型 Planner）统一在这里配置。
-      </p>
+      <p className="tb-page-lead">Bunny 用哪个模型干活，都在这一页定。</p>
 
       {cliAccount ? (
         <CliAccountPanel
@@ -349,21 +340,23 @@ export function SettingsAccountSection({
       ) : (
         <div className="tb-card">
           <p className="account-hint">
-            账号与模型来源服务暂不可用，请确认 Core 处于在线运行状态。
+            账号与模型来源服务暂不可用，请确认{SERVICE_NAME}正在运行。
           </p>
         </div>
       )}
 
-      <div className="tb-section-label">角色分工模型</div>
-      {runnableProviders.length === 0 && (
-        <p className="account-hint mb-2">
-          当前尚无可用模型来源，请先在上方登录 MiniMax/Codex、填入 API
-          密钥或添加自定义端点。
-        </p>
+      <div className="tb-section-label">谁用哪个模型</div>
+      {runnableProviders.length === 0 ? (
+        <div className="tb-card" data-testid="account-roles-unconfigured-hint">
+          <p className="account-hint">
+            {COPY_GLOSSARY.accountRolesUnconfiguredHint}
+          </p>
+        </div>
+      ) : (
+        <div className="tb-rows">
+          {ALL_MODEL_ROLES.map((role) => renderRoleModelRow(role))}
+        </div>
       )}
-      <div className="tb-rows">
-        {ALL_MODEL_ROLES.map((role) => renderRoleModelRow(role))}
-      </div>
     </section>
   );
 }

@@ -7,6 +7,7 @@ import {
   AgentConfirmationCard,
   type AgentConfirmationResolution,
 } from '@/components/agent/AgentConfirmationCard';
+import { TechnicalDetails } from '@/components/blocks';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { MotionPresence } from '@/lib/motion';
@@ -73,14 +74,9 @@ export function SwarmDecisionsTab({
                 className="flex flex-col gap-1.5"
               >
                 <div className="flex flex-wrap items-center gap-1 text-xs">
-                  <Badge variant="outline">
-                    蜂群 {decisionRecord.swarmMeta.swarmId}
-                  </Badge>
+                  <Badge variant="outline">{activeSwarm.title}</Badge>
                   <Badge variant="default">
-                    成员 @{decisionRecord.swarmMeta.memberName}
-                  </Badge>
-                  <Badge variant="secondary" className="font-mono">
-                    {decisionRecord.swarmMeta.memberId}
+                    来自 @{decisionRecord.swarmMeta.memberName}
                   </Badge>
                 </div>
                 <AgentConfirmationCard
@@ -90,6 +86,20 @@ export function SwarmDecisionsTab({
                   resolve={(label, payload) =>
                     onResolve(decisionRecord, label, payload)
                   }
+                />
+                <TechnicalDetails
+                  testId={`decision-details-${decisionRecord.id}`}
+                  items={[
+                    {
+                      label: '蜂群编号',
+                      value: decisionRecord.swarmMeta.swarmId,
+                    },
+                    {
+                      label: '成员编号',
+                      value: decisionRecord.swarmMeta.memberId,
+                    },
+                    { label: '工具', value: decisionRecord.toolName },
+                  ]}
                 />
               </div>
             ))}

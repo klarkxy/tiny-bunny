@@ -43,6 +43,10 @@ import {
   SelectValue,
 } from './components/ui/select';
 import { useLatestRequest } from './hooks/useLatestRequest';
+import {
+  formatUserFacingError,
+  isOfflineRuntimeUnavailableError,
+} from './lib/copy';
 import { cn } from './lib/utils';
 
 const VIOLATION_OP_LABELS: Record<CliSandboxViolation['operation'], string> = {
@@ -366,8 +370,8 @@ export function CliSecurityPanel({
       setModeLoadError(null);
     } catch (err) {
       if (!token.isCurrent()) return;
-      const msg =
-        err instanceof Error ? err.message : '读取权限模式失败，请重试';
+      if (isOfflineRuntimeUnavailableError(err)) return;
+      const msg = formatUserFacingError(err, '读取权限模式失败，请重试');
       setModeLoadError(msg);
       setBanner({ ok: false, text: msg });
     }
@@ -406,10 +410,11 @@ export function CliSecurityPanel({
         }
       } catch (err) {
         if (!token.isCurrent()) return;
-        const msg =
-          err instanceof Error
-            ? err.message
-            : '读取权限与沙箱配置失败，请稍后重试';
+        if (isOfflineRuntimeUnavailableError(err)) return;
+        const msg = formatUserFacingError(
+          err,
+          '读取权限与沙箱配置失败，请稍后重试',
+        );
         if (modeToken.isCurrent()) {
           setModeLoadError(msg);
         }
@@ -433,9 +438,7 @@ export function CliSecurityPanel({
       setViolationsLoaded(true);
     } catch (err) {
       if (!token.isCurrent()) return;
-      setViolationsError(
-        err instanceof Error ? err.message : '读取沙箱拦截记录失败',
-      );
+      setViolationsError(formatUserFacingError(err, '读取沙箱拦截记录失败'));
     } finally {
       if (token.isCurrent()) setViolationsLoading(false);
     }
@@ -548,7 +551,7 @@ export function CliSecurityPanel({
           : `全局权限模式已保存为「${MODE_LABELS[updated.configured]}」（当前生效「${MODE_LABELS[updated.effective]}」）`,
       );
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '保存权限模式失败');
+      report(false, formatUserFacingError(err, '保存权限模式失败'));
     } finally {
       setSavingMode(false);
     }
@@ -653,7 +656,7 @@ export function CliSecurityPanel({
           '规则列表已在别处更新，已为你刷新最新规则，请核对后再保存',
         );
       } else {
-        report(false, err instanceof Error ? err.message : '保存权限规则失败');
+        report(false, formatUserFacingError(err, '保存权限规则失败'));
       }
     } finally {
       setRuleBusy(false);
@@ -682,7 +685,7 @@ export function CliSecurityPanel({
         if (fresh) setRulesData(fresh);
         report(false, '规则版本已变化，已刷新最新列表，请再次确认删除');
       } else {
-        report(false, err instanceof Error ? err.message : '删除权限规则失败');
+        report(false, formatUserFacingError(err, '删除权限规则失败'));
       }
     } finally {
       setRuleBusy(false);
@@ -754,7 +757,7 @@ export function CliSecurityPanel({
         report(true, `沙箱配置已保存，但当前系统未强制隔离：${updated.reason}`);
       }
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '保存沙箱配置失败');
+      report(false, formatUserFacingError(err, '保存沙箱配置失败'));
     } finally {
       setSavingSandbox(false);
     }

@@ -16,6 +16,7 @@ import {
   isLocalBtwCommand,
   mergeLocalSlashCommands,
 } from '@/lib/btw';
+import { formatUserFacingError, SERVICE_NAME } from '@/lib/copy';
 import { normalizeCommandName } from '@/SlashMenu';
 import {
   type AppStores,
@@ -285,7 +286,7 @@ export function useSlashAndBtw({
 
       const cliChat = liveBridge.cliChat;
       if (!cliChat) {
-        notify('当前核心服务未提供快捷命令通道');
+        notify(`当前${SERVICE_NAME}未提供快捷命令通道`);
         return;
       }
 
@@ -428,7 +429,7 @@ export function useSlashAndBtw({
         }
       } catch (err) {
         restoreDraftIfEmpty();
-        notify(err instanceof Error ? err.message : `执行 /${name} 失败`);
+        notify(formatUserFacingError(err, `执行 /${name} 失败`));
       }
     },
     [
