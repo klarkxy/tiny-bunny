@@ -221,6 +221,7 @@ import {
   type SessionAccessContext,
   type SessionAccessDecision,
 } from './session-access.js';
+import { readSessionState } from './session-recovery.js';
 import { SettingsStore } from './settings-store.js';
 import { HttpError } from './validation.js';
 
@@ -2473,248 +2474,257 @@ export class TinyBunnyCoreEngine {
   }
 
   private loadState(): PersistedCoreState {
-    if (!existsSync(this.statePath)) {
-      return createInitialPersistedState();
+    const snapshot = readSessionState(this.statePath);
+    if (!snapshot) return createInitialPersistedState();
+    const state = this.restoreState(
+      snapshot.data as Partial<PersistedCoreState>,
+    );
+    if (snapshot.damaged) {
+      state.bunny.messages = [
+        ...state.bunny.messages,
+        {
+          id: `recovery-${randomUUID()}`,
+          at: new Date().toISOString(),
+          kind: 'notice',
+          tone: 'error',
+          text: '部分会话数据损坏，已保留原文件副本并恢复可读取的记录。可在「找以前的对话」中查找原话和答复。重发前请先核对任务进度。',
+        },
+      ];
+      writeJsonAtomic(this.statePath, state);
     }
-    try {
-      const parsed = JSON.parse(
-        readFileSync(this.statePath, 'utf8'),
-      ) as Partial<PersistedCoreState>;
-      const initial = createInitialPersistedState();
-      const loadedQueues: Record<string, PersistedConversationQueue> = {};
-      if (
-        parsed.queues &&
-        typeof parsed.queues === 'object' &&
-        !Array.isArray(parsed.queues)
-      ) {
-        for (const [convId, rawQueue] of Object.entries(parsed.queues)) {
-          if (
-            rawQueue &&
-            typeof rawQueue === 'object' &&
-            typeof rawQueue.revisionSeq === 'number' &&
-            Array.isArray(rawQueue.messages)
-          ) {
-            loadedQueues[convId] = {
-              revisionSeq: Math.max(0, Math.floor(rawQueue.revisionSeq)),
-              messages: [...rawQueue.messages],
-            };
-          }
-        }
-      }
-      const loadedRequestDedupe: Record<string, RequestDedupeEntry[]> = {};
-      if (
-        parsed.requestDedupe &&
-        typeof parsed.requestDedupe === 'object' &&
-        !Array.isArray(parsed.requestDedupe)
-      ) {
-        for (const [convId, rawEntries] of Object.entries(
-          parsed.requestDedupe,
-        )) {
-          if (Array.isArray(rawEntries)) {
-            loadedRequestDedupe[convId] = rawEntries.filter(
-              (e): e is RequestDedupeEntry =>
-                Boolean(
-                  e &&
-                    typeof e === 'object' &&
-                    typeof e.requestId === 'string' &&
-                    typeof e.fingerprint === 'string' &&
-                    e.result &&
-                    typeof e.result === 'object',
-                ),
-            );
-          }
-        }
-      }
-      const loadedDetails: Record<string, DetailState> = {};
-      if (
-        parsed.details &&
-        typeof parsed.details === 'object' &&
-        !Array.isArray(parsed.details)
-      ) {
-        for (const [appId, detail] of Object.entries(parsed.details)) {
-          if (
-            FORBIDDEN_APP_KEYS.has(appId) ||
-            !detail ||
-            typeof detail !== 'object' ||
-            !Array.isArray(detail.plugins) ||
-            !Array.isArray(detail.messages)
-          ) {
-            continue;
-          }
-          loadedDetails[appId] = {
-            ...detail,
-            conversationId: toMiniAppConversationId(appId),
+    return state;
+  }
+
+  private restoreState(
+    parsed: Partial<PersistedCoreState>,
+  ): PersistedCoreState {
+    const initial = createInitialPersistedState();
+    const loadedQueues: Record<string, PersistedConversationQueue> = {};
+    if (
+      parsed.queues &&
+      typeof parsed.queues === 'object' &&
+      !Array.isArray(parsed.queues)
+    ) {
+      for (const [convId, rawQueue] of Object.entries(parsed.queues)) {
+        if (
+          rawQueue &&
+          typeof rawQueue === 'object' &&
+          typeof rawQueue.revisionSeq === 'number' &&
+          Array.isArray(rawQueue.messages)
+        ) {
+          loadedQueues[convId] = {
+            revisionSeq: Math.max(0, Math.floor(rawQueue.revisionSeq)),
+            messages: [...rawQueue.messages],
           };
         }
       }
-      return {
-        schemaVersion: 1,
-        mode: parsed.mode ?? initial.mode,
-        bunnySegmentSeq:
-          typeof parsed.bunnySegmentSeq === 'number' &&
-          parsed.bunnySegmentSeq >= 1
-            ? parsed.bunnySegmentSeq
-            : 1,
-        bunnyCreatedAtMs:
-          typeof parsed.bunnyCreatedAtMs === 'number' &&
-          parsed.bunnyCreatedAtMs > 0
-            ? parsed.bunnyCreatedAtMs
-            : initial.bunnyCreatedAtMs,
-        bunnyUpdatedAtMs:
-          typeof parsed.bunnyUpdatedAtMs === 'number' &&
-          parsed.bunnyUpdatedAtMs > 0
-            ? parsed.bunnyUpdatedAtMs
-            : initial.bunnyUpdatedAtMs,
-        bunny: parsed.bunny
-          ? {
-              conversationId: BUNNY_CONVERSATION_ID,
-              source: { kind: 'bunny' },
-              segmentId:
-                typeof parsed.bunny.segmentId === 'string' &&
-                parsed.bunny.segmentId
-                  ? parsed.bunny.segmentId
-                  : 'bunny-seg-1',
-              status: parsed.bunny.status ?? { ...IDLE_STATUS },
-              messages: Array.isArray(parsed.bunny.messages)
-                ? [...parsed.bunny.messages]
-                : [],
-            }
-          : initial.bunny,
-        board: {
-          tasks: Array.isArray(parsed.board?.tasks)
-            ? [...parsed.board.tasks]
-            : [],
-          library: Array.isArray(parsed.board?.library)
-            ? [...parsed.board.library]
-            : [],
-          miniapps: Array.isArray(parsed.board?.miniapps)
-            ? [...parsed.board.miniapps]
-            : [],
-        },
-        details: loadedDetails,
-        miniAppSegmentSeq:
-          parsed.miniAppSegmentSeq &&
-          typeof parsed.miniAppSegmentSeq === 'object' &&
-          !Array.isArray(parsed.miniAppSegmentSeq)
-            ? Object.fromEntries(
-                Object.entries(parsed.miniAppSegmentSeq).filter(
-                  ([k]) => !FORBIDDEN_APP_KEYS.has(k),
-                ),
-              )
-            : {},
-        miniAppDrafts:
-          parsed.miniAppDrafts &&
-          typeof parsed.miniAppDrafts === 'object' &&
-          !Array.isArray(parsed.miniAppDrafts)
-            ? Object.fromEntries(
-                Object.entries(parsed.miniAppDrafts).filter(
-                  ([k, value]) =>
-                    !FORBIDDEN_APP_KEYS.has(k) &&
-                    typeof value === 'string' &&
-                    value.length > 0,
-                ),
-              )
-            : {},
-        miniAppSessionTimestamps:
-          parsed.miniAppSessionTimestamps &&
-          typeof parsed.miniAppSessionTimestamps === 'object' &&
-          !Array.isArray(parsed.miniAppSessionTimestamps)
-            ? Object.fromEntries(
-                Object.entries(parsed.miniAppSessionTimestamps).filter(
-                  ([k]) => !FORBIDDEN_APP_KEYS.has(k),
-                ),
-              )
-            : {},
-        queues: loadedQueues,
-        requestDedupe: loadedRequestDedupe,
-        cards: Array.isArray(parsed.cards) ? [...parsed.cards] : [],
-        notices: Array.isArray(parsed.notices) ? [...parsed.notices] : [],
-        sessionMessages:
-          parsed.sessionMessages &&
-          typeof parsed.sessionMessages === 'object' &&
-          !Array.isArray(parsed.sessionMessages)
-            ? { ...parsed.sessionMessages }
-            : {},
-        bunnyProjectedRuntimeMessageIds: Array.isArray(
-          parsed.bunnyProjectedRuntimeMessageIds,
-        )
-          ? parsed.bunnyProjectedRuntimeMessageIds
-              .filter(
-                (id): id is string =>
-                  typeof id === 'string' && id.trim().length > 0,
-              )
-              .slice(-MAX_PROJECTED_BUNNY_RUNTIME_IDS)
-          : [],
-        bunnyProjectedRuntimeTurnIds: Array.isArray(
-          parsed.bunnyProjectedRuntimeTurnIds,
-        )
-          ? parsed.bunnyProjectedRuntimeTurnIds
-              .filter(
-                (id): id is string =>
-                  typeof id === 'string' && id.trim().length > 0,
-              )
-              .slice(-MAX_PROJECTED_BUNNY_RUNTIME_IDS)
-          : [],
-        deletedHistoryEntryIds: Array.isArray(parsed.deletedHistoryEntryIds)
-          ? parsed.deletedHistoryEntryIds.filter(
-              (id): id is string =>
-                typeof id === 'string' && id.trim().length > 0,
-            )
-          : [],
-        pendingHistoryEntries: Array.isArray(parsed.pendingHistoryEntries)
-          ? parsed.pendingHistoryEntries
-              .map((raw) => sanitizeHistoryEntry(raw))
-              .filter((entry): entry is HistoryEntry => Boolean(entry))
-              .slice(-MAX_NON_RECONSTRUCTABLE_PENDING_HISTORY_ENTRIES)
-          : [],
-        unadmittedStartupSteerMessageIds: Array.isArray(
-          parsed.unadmittedStartupSteerMessageIds,
-        )
-          ? parsed.unadmittedStartupSteerMessageIds.filter(
-              (id): id is string =>
-                typeof id === 'string' && id.trim().length > 0,
-            )
-          : [],
-        ...(parsed.bunnySegmentProjectId === null
-          ? { bunnySegmentProjectId: null }
-          : typeof parsed.bunnySegmentProjectId === 'string' &&
-              parsed.bunnySegmentProjectId.trim().length > 0
-            ? { bunnySegmentProjectId: parsed.bunnySegmentProjectId.trim() }
-            : {}),
-        miniAppSegmentProjectIds:
-          parsed.miniAppSegmentProjectIds &&
-          typeof parsed.miniAppSegmentProjectIds === 'object' &&
-          !Array.isArray(parsed.miniAppSegmentProjectIds)
-            ? Object.fromEntries(
-                Object.entries(parsed.miniAppSegmentProjectIds)
-                  .filter(
-                    ([k, v]) =>
-                      !FORBIDDEN_APP_KEYS.has(k) &&
-                      (v === null ||
-                        (typeof v === 'string' && v.trim().length > 0)),
-                  )
-                  .map(([k, v]) => [
-                    k,
-                    v === null ? null : (v as string).trim(),
-                  ]),
-              )
-            : {},
-        knownBunnyRootSessionIds: Array.isArray(parsed.knownBunnyRootSessionIds)
-          ? [
-              ...new Set(
-                parsed.knownBunnyRootSessionIds
-                  .filter(
-                    (id): id is string =>
-                      typeof id === 'string' && id.trim().length > 0,
-                  )
-                  .map((id) => id.trim()),
-              ),
-            ].slice(-MAX_KNOWN_BUNNY_ROOT_IDS)
-          : [],
-      };
-    } catch {
-      return createInitialPersistedState();
     }
+    const loadedRequestDedupe: Record<string, RequestDedupeEntry[]> = {};
+    if (
+      parsed.requestDedupe &&
+      typeof parsed.requestDedupe === 'object' &&
+      !Array.isArray(parsed.requestDedupe)
+    ) {
+      for (const [convId, rawEntries] of Object.entries(parsed.requestDedupe)) {
+        if (Array.isArray(rawEntries)) {
+          loadedRequestDedupe[convId] = rawEntries.filter(
+            (e): e is RequestDedupeEntry =>
+              Boolean(
+                e &&
+                  typeof e === 'object' &&
+                  typeof e.requestId === 'string' &&
+                  typeof e.fingerprint === 'string' &&
+                  e.result &&
+                  typeof e.result === 'object',
+              ),
+          );
+        }
+      }
+    }
+    const loadedDetails: Record<string, DetailState> = {};
+    if (
+      parsed.details &&
+      typeof parsed.details === 'object' &&
+      !Array.isArray(parsed.details)
+    ) {
+      for (const [appId, detail] of Object.entries(parsed.details)) {
+        if (
+          FORBIDDEN_APP_KEYS.has(appId) ||
+          !detail ||
+          typeof detail !== 'object' ||
+          !Array.isArray(detail.plugins) ||
+          !Array.isArray(detail.messages)
+        ) {
+          continue;
+        }
+        loadedDetails[appId] = {
+          ...detail,
+          conversationId: toMiniAppConversationId(appId),
+        };
+      }
+    }
+    return {
+      schemaVersion: 1,
+      mode: parsed.mode ?? initial.mode,
+      bunnySegmentSeq:
+        typeof parsed.bunnySegmentSeq === 'number' &&
+        parsed.bunnySegmentSeq >= 1
+          ? parsed.bunnySegmentSeq
+          : 1,
+      bunnyCreatedAtMs:
+        typeof parsed.bunnyCreatedAtMs === 'number' &&
+        parsed.bunnyCreatedAtMs > 0
+          ? parsed.bunnyCreatedAtMs
+          : initial.bunnyCreatedAtMs,
+      bunnyUpdatedAtMs:
+        typeof parsed.bunnyUpdatedAtMs === 'number' &&
+        parsed.bunnyUpdatedAtMs > 0
+          ? parsed.bunnyUpdatedAtMs
+          : initial.bunnyUpdatedAtMs,
+      bunny: parsed.bunny
+        ? {
+            conversationId: BUNNY_CONVERSATION_ID,
+            source: { kind: 'bunny' },
+            segmentId:
+              typeof parsed.bunny.segmentId === 'string' &&
+              parsed.bunny.segmentId
+                ? parsed.bunny.segmentId
+                : 'bunny-seg-1',
+            status: parsed.bunny.status ?? { ...IDLE_STATUS },
+            messages: Array.isArray(parsed.bunny.messages)
+              ? [...parsed.bunny.messages]
+              : [],
+          }
+        : initial.bunny,
+      board: {
+        tasks: Array.isArray(parsed.board?.tasks)
+          ? [...parsed.board.tasks]
+          : [],
+        library: Array.isArray(parsed.board?.library)
+          ? [...parsed.board.library]
+          : [],
+        miniapps: Array.isArray(parsed.board?.miniapps)
+          ? [...parsed.board.miniapps]
+          : [],
+      },
+      details: loadedDetails,
+      miniAppSegmentSeq:
+        parsed.miniAppSegmentSeq &&
+        typeof parsed.miniAppSegmentSeq === 'object' &&
+        !Array.isArray(parsed.miniAppSegmentSeq)
+          ? Object.fromEntries(
+              Object.entries(parsed.miniAppSegmentSeq).filter(
+                ([k]) => !FORBIDDEN_APP_KEYS.has(k),
+              ),
+            )
+          : {},
+      miniAppDrafts:
+        parsed.miniAppDrafts &&
+        typeof parsed.miniAppDrafts === 'object' &&
+        !Array.isArray(parsed.miniAppDrafts)
+          ? Object.fromEntries(
+              Object.entries(parsed.miniAppDrafts).filter(
+                ([k, value]) =>
+                  !FORBIDDEN_APP_KEYS.has(k) &&
+                  typeof value === 'string' &&
+                  value.length > 0,
+              ),
+            )
+          : {},
+      miniAppSessionTimestamps:
+        parsed.miniAppSessionTimestamps &&
+        typeof parsed.miniAppSessionTimestamps === 'object' &&
+        !Array.isArray(parsed.miniAppSessionTimestamps)
+          ? Object.fromEntries(
+              Object.entries(parsed.miniAppSessionTimestamps).filter(
+                ([k]) => !FORBIDDEN_APP_KEYS.has(k),
+              ),
+            )
+          : {},
+      queues: loadedQueues,
+      requestDedupe: loadedRequestDedupe,
+      cards: Array.isArray(parsed.cards) ? [...parsed.cards] : [],
+      notices: Array.isArray(parsed.notices) ? [...parsed.notices] : [],
+      sessionMessages:
+        parsed.sessionMessages &&
+        typeof parsed.sessionMessages === 'object' &&
+        !Array.isArray(parsed.sessionMessages)
+          ? { ...parsed.sessionMessages }
+          : {},
+      bunnyProjectedRuntimeMessageIds: Array.isArray(
+        parsed.bunnyProjectedRuntimeMessageIds,
+      )
+        ? parsed.bunnyProjectedRuntimeMessageIds
+            .filter(
+              (id): id is string =>
+                typeof id === 'string' && id.trim().length > 0,
+            )
+            .slice(-MAX_PROJECTED_BUNNY_RUNTIME_IDS)
+        : [],
+      bunnyProjectedRuntimeTurnIds: Array.isArray(
+        parsed.bunnyProjectedRuntimeTurnIds,
+      )
+        ? parsed.bunnyProjectedRuntimeTurnIds
+            .filter(
+              (id): id is string =>
+                typeof id === 'string' && id.trim().length > 0,
+            )
+            .slice(-MAX_PROJECTED_BUNNY_RUNTIME_IDS)
+        : [],
+      deletedHistoryEntryIds: Array.isArray(parsed.deletedHistoryEntryIds)
+        ? parsed.deletedHistoryEntryIds.filter(
+            (id): id is string =>
+              typeof id === 'string' && id.trim().length > 0,
+          )
+        : [],
+      pendingHistoryEntries: Array.isArray(parsed.pendingHistoryEntries)
+        ? parsed.pendingHistoryEntries
+            .map((raw) => sanitizeHistoryEntry(raw))
+            .filter((entry): entry is HistoryEntry => Boolean(entry))
+            .slice(-MAX_NON_RECONSTRUCTABLE_PENDING_HISTORY_ENTRIES)
+        : [],
+      unadmittedStartupSteerMessageIds: Array.isArray(
+        parsed.unadmittedStartupSteerMessageIds,
+      )
+        ? parsed.unadmittedStartupSteerMessageIds.filter(
+            (id): id is string =>
+              typeof id === 'string' && id.trim().length > 0,
+          )
+        : [],
+      ...(parsed.bunnySegmentProjectId === null
+        ? { bunnySegmentProjectId: null }
+        : typeof parsed.bunnySegmentProjectId === 'string' &&
+            parsed.bunnySegmentProjectId.trim().length > 0
+          ? { bunnySegmentProjectId: parsed.bunnySegmentProjectId.trim() }
+          : {}),
+      miniAppSegmentProjectIds:
+        parsed.miniAppSegmentProjectIds &&
+        typeof parsed.miniAppSegmentProjectIds === 'object' &&
+        !Array.isArray(parsed.miniAppSegmentProjectIds)
+          ? Object.fromEntries(
+              Object.entries(parsed.miniAppSegmentProjectIds)
+                .filter(
+                  ([k, v]) =>
+                    !FORBIDDEN_APP_KEYS.has(k) &&
+                    (v === null ||
+                      (typeof v === 'string' && v.trim().length > 0)),
+                )
+                .map(([k, v]) => [k, v === null ? null : (v as string).trim()]),
+            )
+          : {},
+      knownBunnyRootSessionIds: Array.isArray(parsed.knownBunnyRootSessionIds)
+        ? [
+            ...new Set(
+              parsed.knownBunnyRootSessionIds
+                .filter(
+                  (id): id is string =>
+                    typeof id === 'string' && id.trim().length > 0,
+                )
+                .map((id) => id.trim()),
+            ),
+          ].slice(-MAX_KNOWN_BUNNY_ROOT_IDS)
+        : [],
+    };
   }
 
   private persistState(): void {

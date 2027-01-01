@@ -87,6 +87,7 @@ import {
   type IpcMainEvent,
   type IpcMainInvokeEvent,
   ipcMain,
+  safeStorage,
   session,
   shell,
 } from 'electron';
@@ -102,6 +103,7 @@ import {
   type CredentialEditTarget,
   MainCredentialManager,
 } from './credential-prompt.js';
+import { createDraftStore } from './draft-store.js';
 import {
   MainHookConfigManager,
   toCoreHookDefinitionInput,
@@ -2119,9 +2121,24 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
     return contentsMap;
   };
 
+  const drafts = createDraftStore(coreManager.dataDir, safeStorage);
   const invokeHandlers: Array<
     [string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown]
   > = [
+    [
+      IPC_CHANNELS.draftsLoad,
+      (event) => {
+        assertTrustedSender(event);
+        return drafts.load();
+      },
+    ],
+    [
+      IPC_CHANNELS.draftsSave,
+      (event, entry) => {
+        assertTrustedSender(event);
+        return drafts.save(entry);
+      },
+    ],
     [
       IPC_CHANNELS.getSnapshot,
       (event) => {
@@ -2501,12 +2518,15 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
     ],
     [
       IPC_CHANNELS.realtimeSend,
-      (event, conversationId, input) => {
+      async (event, conversationId, input) => {
         assertTrustedSender(event);
-        return coreManager.sendConversationMessage(
-          assertNonEmptyString(conversationId, 'conversationId'),
+        const id = assertNonEmptyString(conversationId, 'conversationId');
+        const result = await coreManager.sendConversationMessage(
+          id,
           assertSendConversationInput(input),
         );
+        drafts.admit(id, result.requestId);
+        return result;
       },
     ],
     [
@@ -4436,6 +4456,7 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
   ipcMain.on(IPC_CHANNELS.shellLayoutMode, onLayoutMode);
 
   return () => {
+    drafts.dispose();
     for (const [channel] of activeInvokeHandlers) {
       ipcMain.removeHandler(channel);
     }

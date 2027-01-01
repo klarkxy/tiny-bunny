@@ -194,6 +194,91 @@ async function verifyOwnChatAfterReset(engine: TinyBunnyCoreEngine) {
   assert.equal((await call({ query })).isError, true);
 }
 
+async function verifySessionRecovery(root: string) {
+  const dataDir = path.join(root, 'session-recovery');
+  mkdirSync(dataDir, { recursive: true });
+  const file = path.join(dataDir, 'state.json');
+  const backups = () =>
+    readdirSync(dataDir).filter((name) => name.startsWith('state.corrupt-'));
+  const open = () =>
+    startCoreServer({ dataDir, runtimeMode: 'offline', writeIpcFile: false });
+  const truncated = '{"schemaVersion":1,"bunny":';
+  writeFileSync(file, truncated);
+  const fresh = await open();
+  try {
+    const copies = backups();
+    assert.equal(copies.length, 1);
+    const [backup] = copies;
+    assert.ok(backup);
+    assert.equal(readFileSync(path.join(dataDir, backup), 'utf8'), truncated);
+    const messages = fresh.engine.getSnapshot().state.bunny.messages;
+    assert.ok(
+      messages.some(
+        (m) => m.kind === 'notice' && m.text.includes('找以前的对话'),
+      ),
+    );
+  } finally {
+    await fresh.close();
+  }
+  const message = {
+    id: 'kept',
+    at: '2026-01-01T00:00:00Z',
+    kind: 'user',
+    text: 'kept original',
+    attachments: [],
+    folders: [],
+  };
+  const detail = {
+    source: { kind: 'miniapp', appId: 'notes' },
+    sessionId: 'notes-session',
+    segmentId: 'notes-1',
+    plugins: [],
+    status: { state: 'idle', label: '我在' },
+    messages: [null, { ...message, id: 'notes-message' }],
+  };
+  const partial = JSON.stringify({
+    schemaVersion: 1,
+    bunny: {
+      segmentId: 'bunny-seg-2',
+      messages: [message, null, { ...message, text: 45 }],
+    },
+    details: { notes: detail, broken: null },
+    mode: { kind: 'miniapp', appId: 'broken' },
+    board: { tasks: [null] },
+    queues: { bunny: { revisionSeq: 1, messages: [null] } },
+    sessionMessages: { broken: [null] },
+  });
+  writeFileSync(file, partial);
+  for (let n = 0; n < 2; n++) {
+    const server = await open();
+    try {
+      const state = server.engine.getSnapshot().state;
+      assert.equal(state.mode.kind, 'bunny');
+      assert.deepEqual(
+        state.bunny.messages.filter((m) => m.kind === 'user'),
+        [message],
+      );
+      assert.equal(
+        state.bunny.messages.filter((m) => m.kind === 'notice').length,
+        1,
+      );
+      assert.deepEqual(
+        state.details.notes?.messages.map((m) => m.id),
+        ['notes-message'],
+      );
+      assert.equal(state.details.broken, undefined);
+      assert.equal(backups().length, 2);
+      assert.ok(
+        backups().some(
+          (name) => readFileSync(path.join(dataDir, name), 'utf8') === partial,
+        ),
+      );
+    } finally {
+      await server.close();
+    }
+  }
+}
+
 interface RawHttpResult {
   readonly status: number;
   readonly headers: http.IncomingHttpHeaders;
@@ -433,6 +518,10 @@ export async function runM1ServerVerify(
     });
 
     // 1. ipc.json atomic write & structure
+    await verifySessionRecovery(dataDir);
+    pass(
+      'Corrupt session quarantine, intact message recovery and clean restart',
+    );
     verifyAtomicWrite(dataDir);
     pass(
       'Shared atomic text/JSON writer (parent mkdir, 0o600 mode, EPERM/EBUSY/EACCES retry, failure .tmp cleanup) verified',

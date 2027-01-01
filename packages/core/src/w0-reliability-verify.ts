@@ -40,6 +40,7 @@ import {
   enforceZeroTelemetryEnvironment,
   resolveIsolatedDataDir,
 } from './data-dir.js';
+import { verifyProviderGate } from './provider-gate-verify.js';
 import { type RunningCoreServer, startCoreServer } from './server/index.js';
 
 interface RawHttpResult {
@@ -863,6 +864,8 @@ export async function runW0ReliabilityVerify(): Promise<void> {
     console.log(
       `[tiny-bunny] Running W0 Assignment Reliability verification in ${runRoot}`,
     );
+    await verifyProviderGate();
+    pass('Provider gate limits streams and honors Retry-After and aborts');
 
     // =========================================================================
     // CHECK GROUP 1: Upstream #669/#757 + Issue #56 End-to-End Report Reflow

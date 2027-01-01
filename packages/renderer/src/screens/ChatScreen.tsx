@@ -62,6 +62,7 @@ export interface ChatScreenProps {
   readonly btwCard: BtwCardState | null;
   readonly chatScroll: ChatStickToBottomHandle;
   readonly draft: string;
+  readonly draftSaveWarning?: string;
   readonly hasRealtime: boolean;
   readonly busy: boolean;
   readonly deliveryMode: 'steer' | 'enqueue';
@@ -154,6 +155,7 @@ export function ChatScreen({
   btwCard,
   chatScroll,
   draft,
+  draftSaveWarning,
   hasRealtime,
   busy,
   deliveryMode,
@@ -358,6 +360,14 @@ export function ChatScreen({
         )}
       </MotionPresence>
 
+      {draftSaveWarning && (
+        <p
+          role="status"
+          className="mx-auto w-full max-w-3xl px-4 text-xs text-warning"
+        >
+          {draftSaveWarning}
+        </p>
+      )}
       <Composer
         key={`composer-${conversationKey}`}
         conversationKey={conversationKey}
