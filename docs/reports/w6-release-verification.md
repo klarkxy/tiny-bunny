@@ -1,5 +1,7 @@
 # W6 · 发布前全链路终验报告
 
+> **历史快照注记**：本报告记录的是 `main @ 7265140`（2026-12-29）时期的 W6 终验快照，当时上游补丁集为 `7/7`（`0001-u1` ～ `0007-u7`，尚未合入 `0008-u8-host-tool-contribution.patch`）。此后仓库已陆续合入 UI Phase 0–2、M-S1a–M-S3（统一 Workers 与轻量 Swarm v2）以及设计评审修复波（WP-Z / WP-D / WP-A1–A3 / WP-B / WP-E / WP-G / WP-C / WP-UI-1–4）；例如下文第 5、6 节列出的「SSE 过期游标（`410`）桌面主事件流自动快照重同步」限制已在 WP-D 与 WP-UI-1 中完成实装。当前最新架构、API 与约束请以 [tiny-bunny-design.md](../design/tiny-bunny-design.md) 与 [swarm-v2-and-workers.md](../design/swarm-v2-and-workers.md) 为准。
+
 **结论：针对 2026-12-29 收敛后的双形态主链路验收范围，离线全量验证矩阵（12 个 Core 套件 + 5 个 MiniApp/Shell 套件 + 14 个 Electron 单测 + 静态与活体生产隔离门禁）与单端点真实模型 6 步验证已在统一基线 `main @ 7265140` 全部通过。** 真实模型验收期间暴露并即时修复了 1 项外部 wake-turn 忙碌状态同步缺陷（PR `#67`）；原 `#38` 清单中的协作对比基准测量、同一交付物经抽屉带入 MiniApp 的桌面一体化路径、桌面 SSE 过期游标自动快照重同步、云端 OAuth、跨平台 OS 沙箱后端及两周日常使用观察，均在第 6 节逐项明确标注为未测项或范围收敛项，不外推结论。
 
 ---

@@ -15,7 +15,7 @@
 
 ## 2. 五项假设：已经证明什么，还缺什么
 
-本表按 M5 的验收问题分组。[设计原文](../design/tiny-bunny-design.md) 的 H2 是底座编排、H3 是分级节省 token；两者的派发与成本证据在下表 H2 合并讨论，H3 单列每个 App 的上下文隔离。原设计的成本判据没有取消。
+> **历史阶段注记与 SSOT 对齐说明**：本报告是截至 M5（PR `#6` 合并后）的阶段实验快照，未涵盖后续合入的 UI Phase 0–2、M-S1a–M-S3 及设计评审修复波（WP-A1–WP-UI-4 / WP-G / WP-Z）。本表按 M5 的验收问题分组，将 [设计文档（SSOT）](../design/tiny-bunny-design.md) 中的 H2（底座编排）与 H3（按角色配置模型与按任务选择 MCP 节省 token）的派发/成本证据合并在下方 H2 讨论，并在下方 H3 单列每个 App 的上下文隔离。**凡本报告与 [tiny-bunny-design.md](../design/tiny-bunny-design.md) 的假设编号或定义存在差异之处，一律以 `docs/design/tiny-bunny-design.md`（SSOT）为准**；SSOT 中 H3 的 token 成本判据并未取消。
 
 | 验收问题 | 离线 / 本地真机证据 | 仍需验证 |
 | --- | --- | --- |
