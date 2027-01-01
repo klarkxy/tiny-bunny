@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
+import { timingSafeEqual } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -199,6 +200,11 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import { buildCoreChildEnv } from './env-guard.ts';
 import {
+  type ProcessTreeSignalDeps,
+  signalPosixProcessTree,
+  terminateProcessTree,
+} from './process-tree.ts';
+import {
   assertSafePathSegment,
   sanitizePublicExternalWorkerProbe,
 } from './swarm-workers-validation.ts';
@@ -343,7 +349,9 @@ function parseCoreHttpErrorBody(
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
 const DEFAULT_STARTUP_TIMEOUT_MS = 25_000;
-const SHUTDOWN_WAIT_MS = 3_500;
+const SHUTDOWN_SIGTERM_DELAY_MS = 1_200;
+const SHUTDOWN_WAIT_MS = 5_000;
+const SHUTDOWN_FINAL_WAIT_MS = 1_500;
 const RETRYABLE_TRANSPORT_ERROR_CODES = new Set([
   'ECONNREFUSED',
   'ECONNRESET',
@@ -632,48 +640,124 @@ function readDescriptorFile(ipcPath: string): CoreIpcDescriptor | undefined {
   }
 }
 
+function tokensMatch(left: string, right: string): boolean {
+  const leftBuf = Buffer.from(left, 'utf8');
+  const rightBuf = Buffer.from(right, 'utf8');
+  if (leftBuf.length !== rightBuf.length) return false;
+  return timingSafeEqual(leftBuf, rightBuf);
+}
+
+/**
+ * Removes `ipc.json` only if its recorded `pid` and `ownerToken` still match
+ * the terminated Core child.
+ */
+export function removeIpcDescriptorIfOwned(
+  ipcPath: string,
+  expectedPid: number,
+  expectedOwnerToken: string,
+): boolean {
+  if (
+    !Number.isInteger(expectedPid) ||
+    expectedPid <= 0 ||
+    !expectedOwnerToken
+  ) {
+    return false;
+  }
+  const current = readDescriptorFile(ipcPath);
+  if (!current) return false;
+  if (
+    current.pid !== expectedPid ||
+    !tokensMatch(current.ownerToken, expectedOwnerToken)
+  ) {
+    return false;
+  }
+  try {
+    rmSync(ipcPath, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function terminateChildAndWait(
+export interface TerminateChildOptions {
+  readonly ipcPath?: string;
+  readonly expectedPid?: number;
+  readonly expectedOwnerToken?: string;
+  readonly processTreeDeps?: ProcessTreeSignalDeps;
+}
+
+export async function terminateChildAndWait(
   child: ChildProcess,
   graceMs = 2_000,
   killMs = 2_000,
+  options?: TerminateChildOptions,
 ): Promise<boolean> {
   if (child.exitCode !== null || child.signalCode !== null) return true;
-  return new Promise<boolean>((resolve) => {
+
+  const platform = options?.processTreeDeps?.platform ?? process.platform;
+  let forcedTermination = false;
+
+  const exited = await new Promise<boolean>((resolve) => {
     let settled = false;
-    const finish = (exited: boolean) => {
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let finalTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (didExit: boolean) => {
       if (settled) return;
       settled = true;
-      clearTimeout(killTimer);
-      clearTimeout(finalTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (finalTimer) clearTimeout(finalTimer);
       child.removeListener('exit', onExit);
-      resolve(exited);
+      resolve(didExit);
     };
     const onExit = () => finish(true);
     child.once('exit', onExit);
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // Child may already be exiting.
+
+    if (platform === 'win32') {
+      // On Windows, `child.kill('SIGTERM')` maps to TerminateProcess on the single PID
+      // and would orphan descendants. Terminate the entire process tree directly.
+      forcedTermination = true;
+      void terminateProcessTree(child, options?.processTreeDeps);
+      finalTimer = setTimeout(() => {
+        finish(child.exitCode !== null || child.signalCode !== null);
+      }, killMs);
+      finalTimer.unref();
+      return;
     }
-    const killTimer = setTimeout(() => {
+
+    signalPosixProcessTree(child, 'SIGTERM', options?.processTreeDeps);
+    killTimer = setTimeout(() => {
       if (child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // Ignore final kill errors.
-        }
+        forcedTermination = true;
+        void terminateProcessTree(child, options?.processTreeDeps);
       }
     }, graceMs);
     killTimer.unref();
-    const finalTimer = setTimeout(() => {
+    finalTimer = setTimeout(() => {
       finish(child.exitCode !== null || child.signalCode !== null);
     }, graceMs + killMs);
     finalTimer.unref();
   });
+
+  if (
+    forcedTermination &&
+    exited &&
+    options?.ipcPath &&
+    options.expectedPid !== undefined &&
+    options.expectedOwnerToken
+  ) {
+    removeIpcDescriptorIfOwned(
+      options.ipcPath,
+      options.expectedPid,
+      options.expectedOwnerToken,
+    );
+  }
+
+  return exited;
 }
 
 type ProbeDescriptorOutcome = 'ok' | 'unreachable' | 'incompatible';
@@ -904,6 +988,7 @@ export class CoreManager {
       cwd: existsSync(this.cwd) ? this.cwd : process.cwd(),
       env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
       windowsHide: true,
     });
     this.child = child;
@@ -960,7 +1045,16 @@ export class CoreManager {
           return candidate;
         }
         if (probe === 'incompatible') {
-          const terminated = await terminateChildAndWait(child);
+          const terminated = await terminateChildAndWait(
+            child,
+            undefined,
+            undefined,
+            {
+              ipcPath: this.ipcPath,
+              expectedPid: candidate.pid,
+              expectedOwnerToken: candidate.ownerToken,
+            },
+          );
           const err = new Error(
             `Refusing to attach production Electron to verification/offline-test Core daemon (pid=${candidate.pid}, dataDir=${this.dataDir}).`,
           ) as Error & { coreChildStillRunning?: boolean };
@@ -972,7 +1066,21 @@ export class CoreManager {
     }
 
     const stderrTail = stderrChunks.join('').trim();
-    const terminated = await terminateChildAndWait(child);
+    const staleCandidate = readDescriptorFile(this.ipcPath);
+    const matchingCandidate =
+      staleCandidate && (!child.pid || staleCandidate.pid === child.pid)
+        ? staleCandidate
+        : undefined;
+    const terminated = await terminateChildAndWait(
+      child,
+      undefined,
+      undefined,
+      {
+        ipcPath: this.ipcPath,
+        expectedPid: matchingCandidate?.pid,
+        expectedOwnerToken: matchingCandidate?.ownerToken,
+      },
+    );
     const timeoutErr = new Error(
       `Timed out waiting for Tiny Bunny Core (${this.ipcPath})${stderrTail ? `: ${stderrTail}` : ''}`,
     ) as Error & { coreChildStillRunning?: boolean };
@@ -3619,7 +3727,13 @@ export class CoreManager {
    * Gracefully shuts down the Core sidecar when the user explicitly exits the app
    * from the system tray (never called when merely closing the Shell window).
    */
-  async stop(): Promise<void> {
+  async stop(options?: {
+    readonly platform?: NodeJS.Platform;
+    readonly shutdownWaitMs?: number;
+    readonly sigtermDelayMs?: number;
+    readonly finalWaitMs?: number;
+    readonly processTreeDeps?: ProcessTreeSignalDeps;
+  }): Promise<void> {
     this.stopping = true;
     for (const sub of [...this.activeSubscriptions]) {
       sub.close();
@@ -3639,6 +3753,7 @@ export class CoreManager {
       return;
     }
 
+    let shutdownRequestSucceeded = false;
     if (descriptor) {
       try {
         await this.rawJsonRequest(
@@ -3648,8 +3763,9 @@ export class CoreManager {
           {},
           2_000,
         );
+        shutdownRequestSucceeded = true;
       } catch {
-        // Core may already be stopping or unreachable; fall back to child signal below.
+        // Core may already be stopping or unreachable; fall back to process-tree termination below.
       }
     }
 
@@ -3657,14 +3773,32 @@ export class CoreManager {
       return;
     }
 
+    const platform =
+      options?.platform ??
+      options?.processTreeDeps?.platform ??
+      process.platform;
+    const processTreeDeps: ProcessTreeSignalDeps | undefined =
+      options?.processTreeDeps || options?.platform
+        ? { ...options?.processTreeDeps, platform }
+        : undefined;
+    const shutdownWaitMs = options?.shutdownWaitMs ?? SHUTDOWN_WAIT_MS;
+    const sigtermDelayMs = options?.sigtermDelayMs ?? SHUTDOWN_SIGTERM_DELAY_MS;
+    const finalWaitMs = options?.finalWaitMs ?? SHUTDOWN_FINAL_WAIT_MS;
+
+    let forcedTermination = false;
+
     const exited = await new Promise<boolean>((resolve) => {
       let settled = false;
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      let finalTimer: ReturnType<typeof setTimeout> | undefined;
+
       const finish = (didExit: boolean) => {
         if (settled) return;
         settled = true;
-        clearTimeout(graceTimer);
-        clearTimeout(killTimer);
-        clearTimeout(finalTimer);
+        if (graceTimer) clearTimeout(graceTimer);
+        if (killTimer) clearTimeout(killTimer);
+        if (finalTimer) clearTimeout(finalTimer);
         child.removeListener('exit', onExit);
         resolve(didExit);
       };
@@ -3672,31 +3806,50 @@ export class CoreManager {
 
       child.once('exit', onExit);
 
-      // Give graceful /v1/shutdown a brief window before signalling the child process.
-      const graceTimer = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
-          try {
-            child.kill('SIGTERM');
-          } catch {
-            // Ignore signal errors if already exited.
-          }
-        }
-      }, 1_200);
+      if (!shutdownRequestSucceeded) {
+        // /v1/shutdown failed or no descriptor was available; terminate the process tree immediately.
+        forcedTermination = true;
+        void terminateProcessTree(child, processTreeDeps);
+        finalTimer = setTimeout(() => {
+          finish(child.exitCode !== null || child.signalCode !== null);
+        }, finalWaitMs);
+        return;
+      }
 
-      const killTimer = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // Ignore final kill errors.
+      // On POSIX, send SIGTERM to the process group after a brief grace window if Core
+      // hasn't exited yet. On Windows, skip SIGTERM because Node.js maps it to
+      // TerminateProcess, which would hard-kill Core before workers.close() and ipc.json cleanup.
+      if (platform !== 'win32') {
+        graceTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            signalPosixProcessTree(child, 'SIGTERM', processTreeDeps);
           }
-        }
-      }, SHUTDOWN_WAIT_MS);
+        }, sigtermDelayMs);
+      }
 
-      const finalTimer = setTimeout(() => {
+      killTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          forcedTermination = true;
+          void terminateProcessTree(child, processTreeDeps);
+        }
+      }, shutdownWaitMs);
+
+      finalTimer = setTimeout(() => {
         finish(child.exitCode !== null || child.signalCode !== null);
-      }, SHUTDOWN_WAIT_MS + 1_500);
+      }, shutdownWaitMs + finalWaitMs);
     });
+
+    if (
+      forcedTermination &&
+      descriptor &&
+      (!child.pid || descriptor.pid === child.pid)
+    ) {
+      removeIpcDescriptorIfOwned(
+        this.ipcPath,
+        descriptor.pid,
+        descriptor.ownerToken,
+      );
+    }
 
     if (!exited) {
       throw new Error(

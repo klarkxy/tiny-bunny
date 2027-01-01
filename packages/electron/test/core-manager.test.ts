@@ -1,12 +1,30 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 
-import { CoreHttpError, CoreManager } from '../src/core-manager.ts';
+import {
+  CoreHttpError,
+  CoreManager,
+  removeIpcDescriptorIfOwned,
+  terminateChildAndWait,
+} from '../src/core-manager.ts';
+import {
+  resolveWindowsTaskkillPath,
+  signalPosixProcessTree,
+  terminateProcessTree,
+} from '../src/process-tree.ts';
 
 interface RecordedRequest {
   readonly method: string;
@@ -1258,4 +1276,623 @@ describe('CoreManager probing and reactive retry', () => {
     );
     unsub();
   });
+});
+
+class FakeChildProcess extends EventEmitter {
+  readonly pid: number;
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  readonly killCalls: Array<NodeJS.Signals | number | undefined> = [];
+
+  constructor(pid: number) {
+    super();
+    this.pid = pid;
+  }
+
+  kill(signal?: NodeJS.Signals | number): boolean {
+    this.killCalls.push(signal);
+    return true;
+  }
+
+  simulateExit(
+    code: number | null = 0,
+    signal: NodeJS.Signals | null = null,
+  ): void {
+    this.exitCode = code;
+    this.signalCode = signal;
+    this.emit('exit', code, signal);
+  }
+}
+
+function attachOwnedSidecarForTest(
+  cm: CoreManager,
+  child: ChildProcess,
+  descriptor?: {
+    readonly schemaVersion: 1;
+    readonly pid: number;
+    readonly origin: string;
+    readonly port: number;
+    readonly ownerToken: string;
+  },
+): void {
+  const internal = cm as unknown as {
+    child: ChildProcess | undefined;
+    descriptor: typeof descriptor;
+    ownedSidecar: boolean;
+  };
+  internal.child = child;
+  internal.descriptor = descriptor;
+  internal.ownedSidecar = true;
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === 'EPERM';
+  }
+}
+
+describe('CoreManager Windows shutdown budget and process-tree fallback kill', () => {
+  const cleanupDirs: string[] = [];
+  const cleanupServers: MockCoreServer[] = [];
+  const cleanupPids: number[] = [];
+
+  function makeDataDir(): string {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tiny-bunny-cm-stop-test-'));
+    cleanupDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    while (cleanupPids.length > 0) {
+      const pid = cleanupPids.pop();
+      if (pid && isPidAlive(pid)) {
+        try {
+          process.kill(-pid, 'SIGKILL');
+        } catch {
+          try {
+            process.kill(pid, 'SIGKILL');
+          } catch {
+            // already exited
+          }
+        }
+      }
+    }
+    while (cleanupServers.length > 0) {
+      const server = cleanupServers.pop();
+      if (server) await server.close();
+    }
+    while (cleanupDirs.length > 0) {
+      const dir = cleanupDirs.pop();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('on win32, CoreManager.stop() skips the 1,200ms SIGTERM timer after POST /v1/shutdown succeeds and lets a 1,800ms shutdown exit cleanly', async () => {
+    const dataDir = makeDataDir();
+    const fakeChild = new FakeChildProcess(42_420);
+    const taskkillCalls: Array<{
+      file: string;
+      args: readonly string[];
+      windowsHide: boolean;
+    }> = [];
+
+    const srv = await startMockCoreServer({
+      ownerToken: 'tok-win-grace',
+      onRequest: (req, res, url) => {
+        if (req.method === 'POST' && url.pathname === '/v1/shutdown') {
+          res.writeHead(202, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          // Simulate Core awaiting runtimeEventPump (1,500ms) + workers.close() (300ms) = 1,800ms.
+          setTimeout(() => {
+            rmSync(path.join(dataDir, 'ipc.json'), { force: true });
+            fakeChild.simulateExit(0, null);
+          }, 1_800);
+          return true;
+        }
+        return false;
+      },
+    });
+    cleanupServers.push(srv);
+
+    const descriptor = {
+      schemaVersion: 1 as const,
+      pid: fakeChild.pid,
+      origin: `http://127.0.0.1:${srv.port}`,
+      port: srv.port,
+      ownerToken: 'tok-win-grace',
+    };
+    writeFileSync(
+      path.join(dataDir, 'ipc.json'),
+      JSON.stringify(descriptor),
+      'utf8',
+    );
+
+    const cm = new CoreManager({ dataDir });
+    attachOwnedSidecarForTest(
+      cm,
+      fakeChild as unknown as ChildProcess,
+      descriptor,
+    );
+
+    await cm.stop({
+      platform: 'win32',
+      processTreeDeps: {
+        platform: 'win32',
+        env: { SystemRoot: 'D:\\Windows' },
+        execFileAsync: async (file, args, options) => {
+          taskkillCalls.push({
+            file,
+            args,
+            windowsHide: options.windowsHide,
+          });
+        },
+      },
+    });
+
+    assert.equal(
+      srv.requests.filter(
+        (r) => r.method === 'POST' && r.path === '/v1/shutdown',
+      ).length,
+      1,
+      'stop() must send POST /v1/shutdown',
+    );
+    assert.deepEqual(
+      fakeChild.killCalls,
+      [],
+      'win32 stop() must NOT send SIGTERM at 1,200ms after POST /v1/shutdown succeeds',
+    );
+    assert.deepEqual(
+      taskkillCalls,
+      [],
+      'clean 1,800ms exit must not trigger forced taskkill escalation',
+    );
+    assert.equal(existsSync(path.join(dataDir, 'ipc.json')), false);
+  });
+
+  it('on win32, CoreManager.stop() escalates to taskkill.exe /PID <pid> /T /F with windowsHide and removes matching ipc.json', async () => {
+    const dataDir = makeDataDir();
+    const fakeChild = new FakeChildProcess(51_510);
+    const taskkillCalls: Array<{
+      file: string;
+      args: readonly string[];
+      windowsHide: boolean;
+    }> = [];
+
+    const srv = await startMockCoreServer({
+      ownerToken: 'tok-win-hung',
+      onRequest: (req, res, url) => {
+        if (req.method === 'POST' && url.pathname === '/v1/shutdown') {
+          res.writeHead(202, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          // Core hangs and ignores shutdown.
+          return true;
+        }
+        return false;
+      },
+    });
+    cleanupServers.push(srv);
+
+    const descriptor = {
+      schemaVersion: 1 as const,
+      pid: fakeChild.pid,
+      origin: `http://127.0.0.1:${srv.port}`,
+      port: srv.port,
+      ownerToken: 'tok-win-hung',
+    };
+    writeFileSync(
+      path.join(dataDir, 'ipc.json'),
+      JSON.stringify(descriptor),
+      'utf8',
+    );
+
+    const cm = new CoreManager({ dataDir });
+    attachOwnedSidecarForTest(
+      cm,
+      fakeChild as unknown as ChildProcess,
+      descriptor,
+    );
+
+    await cm.stop({
+      platform: 'win32',
+      shutdownWaitMs: 120,
+      finalWaitMs: 500,
+      processTreeDeps: {
+        platform: 'win32',
+        env: { systemroot: 'E:\\WinOS' },
+        execFileAsync: async (file, args, options) => {
+          taskkillCalls.push({
+            file,
+            args,
+            windowsHide: options.windowsHide,
+          });
+          fakeChild.simulateExit(1, null);
+        },
+      },
+    });
+
+    assert.equal(taskkillCalls.length, 1);
+    assert.equal(taskkillCalls[0]?.file, 'E:\\WinOS\\System32\\taskkill.exe');
+    assert.deepEqual(taskkillCalls[0]?.args, [
+      '/PID',
+      String(fakeChild.pid),
+      '/T',
+      '/F',
+    ]);
+    assert.equal(taskkillCalls[0]?.windowsHide, true);
+    assert.deepEqual(fakeChild.killCalls, []);
+    assert.equal(
+      existsSync(path.join(dataDir, 'ipc.json')),
+      false,
+      'forced kill must remove stale ipc.json matching terminated child pid and ownerToken',
+    );
+  });
+
+  it('on win32, CoreManager.stop() preserves ipc.json on forced kill when pid or ownerToken no longer matches', async () => {
+    const dataDir = makeDataDir();
+    const fakeChild = new FakeChildProcess(52_520);
+
+    const srv = await startMockCoreServer({
+      ownerToken: 'tok-old-owner',
+      onRequest: (req, res, url) => {
+        if (req.method === 'POST' && url.pathname === '/v1/shutdown') {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'failed' }));
+          return true;
+        }
+        return false;
+      },
+    });
+    cleanupServers.push(srv);
+
+    const descriptor = {
+      schemaVersion: 1 as const,
+      pid: fakeChild.pid,
+      origin: `http://127.0.0.1:${srv.port}`,
+      port: srv.port,
+      ownerToken: 'tok-old-owner',
+    };
+    // Write a newer Core instance's ipc.json with a different ownerToken.
+    const newerDescriptor = {
+      schemaVersion: 1 as const,
+      pid: fakeChild.pid,
+      origin: `http://127.0.0.1:${srv.port}`,
+      port: srv.port,
+      ownerToken: 'tok-new-owner',
+    };
+    writeFileSync(
+      path.join(dataDir, 'ipc.json'),
+      JSON.stringify(newerDescriptor),
+      'utf8',
+    );
+
+    const cm = new CoreManager({ dataDir });
+    attachOwnedSidecarForTest(
+      cm,
+      fakeChild as unknown as ChildProcess,
+      descriptor,
+    );
+
+    await cm.stop({
+      platform: 'win32',
+      finalWaitMs: 500,
+      processTreeDeps: {
+        platform: 'win32',
+        execFileAsync: async () => {
+          fakeChild.simulateExit(1, null);
+        },
+      },
+    });
+
+    assert.equal(
+      existsSync(path.join(dataDir, 'ipc.json')),
+      true,
+      'ipc.json belonging to a different ownerToken must not be deleted',
+    );
+    assert.equal(
+      JSON.parse(readFileSync(path.join(dataDir, 'ipc.json'), 'utf8'))
+        .ownerToken,
+      'tok-new-owner',
+    );
+  });
+
+  it('terminateProcessTree falls back to child.kill(SIGKILL) when taskkill.exe fails on win32 and resolves SystemRoot safely', async () => {
+    assert.equal(
+      resolveWindowsTaskkillPath({ SystemRoot: 'C:\\Windows' }),
+      'C:\\Windows\\System32\\taskkill.exe',
+    );
+    assert.equal(
+      resolveWindowsTaskkillPath({ SystemRoot: 'relative\\path' }),
+      'C:\\Windows\\System32\\taskkill.exe',
+    );
+
+    const fakeChild = new FakeChildProcess(61_610);
+    await terminateProcessTree(fakeChild, {
+      platform: 'win32',
+      env: { SystemRoot: 'C:\\Windows' },
+      execFileAsync: async () => {
+        throw new Error('taskkill failed');
+      },
+    });
+
+    assert.deepEqual(fakeChild.killCalls, ['SIGKILL']);
+  });
+
+  it('POSIX process-tree helpers signal -pid first and fall back to direct child.kill when process group fails', async () => {
+    const fakeChild1 = new FakeChildProcess(71_710);
+    const signaledPids: Array<{ pid: number; signal: unknown }> = [];
+
+    signalPosixProcessTree(fakeChild1, 'SIGTERM', {
+      platform: 'linux',
+      killProcess: (pid, signal) => {
+        signaledPids.push({ pid, signal });
+        return true;
+      },
+    });
+    await terminateProcessTree(fakeChild1, {
+      platform: 'linux',
+      killProcess: (pid, signal) => {
+        signaledPids.push({ pid, signal });
+        return true;
+      },
+    });
+
+    assert.deepEqual(signaledPids, [
+      { pid: -71_710, signal: 'SIGTERM' },
+      { pid: -71_710, signal: 'SIGKILL' },
+    ]);
+    assert.deepEqual(fakeChild1.killCalls, []);
+
+    const fakeChild2 = new FakeChildProcess(72_720);
+    await terminateProcessTree(fakeChild2, {
+      platform: 'linux',
+      killProcess: () => {
+        throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+      },
+    });
+    assert.deepEqual(fakeChild2.killCalls, ['SIGKILL']);
+  });
+
+  it('terminateChildAndWait uses taskkill /PID /T /F on win32 without bare SIGTERM and cleans up owned ipc.json', async () => {
+    const dataDir = makeDataDir();
+    const ipcPath = path.join(dataDir, 'ipc.json');
+    const fakeChild = new FakeChildProcess(81_810);
+    writeFileSync(
+      ipcPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: fakeChild.pid,
+        origin: 'http://127.0.0.1:43210',
+        port: 43210,
+        ownerToken: 'tok-abort-win',
+      }),
+      'utf8',
+    );
+
+    const taskkillCalls: Array<{
+      file: string;
+      args: readonly string[];
+      windowsHide: boolean;
+    }> = [];
+
+    const exited = await terminateChildAndWait(
+      fakeChild as unknown as ChildProcess,
+      500,
+      500,
+      {
+        ipcPath,
+        expectedPid: fakeChild.pid,
+        expectedOwnerToken: 'tok-abort-win',
+        processTreeDeps: {
+          platform: 'win32',
+          env: { SystemRoot: 'C:\\Windows' },
+          execFileAsync: async (file, args, options) => {
+            taskkillCalls.push({
+              file,
+              args,
+              windowsHide: options.windowsHide,
+            });
+            fakeChild.simulateExit(1, null);
+          },
+        },
+      },
+    );
+
+    assert.equal(exited, true);
+    assert.deepEqual(
+      fakeChild.killCalls,
+      [],
+      'win32 startup abort must not call bare child.kill(SIGTERM)',
+    );
+    assert.equal(taskkillCalls.length, 1);
+    assert.equal(taskkillCalls[0]?.file, 'C:\\Windows\\System32\\taskkill.exe');
+    assert.deepEqual(taskkillCalls[0]?.args, [
+      '/PID',
+      String(fakeChild.pid),
+      '/T',
+      '/F',
+    ]);
+    assert.equal(taskkillCalls[0]?.windowsHide, true);
+    assert.equal(existsSync(ipcPath), false);
+  });
+
+  it('CoreManager.stop() never terminates an externally managed Core daemon (ownedSidecar = false)', async () => {
+    const dataDir = makeDataDir();
+    const srv = await startMockCoreServer({ ownerToken: 'tok-external' });
+    cleanupServers.push(srv);
+    writeIpcDescriptor(dataDir, srv.port, 'tok-external');
+
+    const cm = new CoreManager({ dataDir });
+    await cm.ensureRunning();
+    await cm.stop();
+
+    assert.equal(
+      srv.requests.filter((r) => r.path === '/v1/shutdown').length,
+      0,
+      'external Core daemon must not receive /v1/shutdown on stop()',
+    );
+    assert.equal(existsSync(path.join(dataDir, 'ipc.json')), true);
+  });
+
+  it('removeIpcDescriptorIfOwned only unlinks when both pid and ownerToken match', () => {
+    const dataDir = makeDataDir();
+    const ipcPath = path.join(dataDir, 'ipc.json');
+    writeFileSync(
+      ipcPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: 12_345,
+        origin: 'http://127.0.0.1:41234',
+        port: 41234,
+        ownerToken: 'tok-exact',
+      }),
+      'utf8',
+    );
+
+    assert.equal(
+      removeIpcDescriptorIfOwned(ipcPath, 99_999, 'tok-exact'),
+      false,
+    );
+    assert.equal(
+      removeIpcDescriptorIfOwned(ipcPath, 12_345, 'tok-wrong'),
+      false,
+    );
+    assert.equal(existsSync(ipcPath), true);
+    assert.equal(
+      removeIpcDescriptorIfOwned(ipcPath, 12_345, 'tok-exact'),
+      true,
+    );
+    assert.equal(existsSync(ipcPath), false);
+  });
+
+  if (process.platform !== 'win32') {
+    it('on POSIX, forced CoreManager.stop() terminates both detached Core child and spawned grandchild processes', async () => {
+      const dataDir = makeDataDir();
+      const grandchildPidFile = path.join(dataDir, 'grandchild.pid');
+      const childScript = `
+        const { spawn } = require('node:child_process');
+        const { writeFileSync } = require('node:fs');
+        process.on('SIGTERM', () => {});
+        const grand = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 10000);'], {
+          stdio: 'ignore',
+        });
+        writeFileSync(${JSON.stringify(grandchildPidFile)}, String(grand.pid), 'utf8');
+        setInterval(() => {}, 10000);
+      `;
+
+      const child = spawn(process.execPath, ['-e', childScript], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      assert.ok(child.pid, 'spawned child must have a pid');
+      cleanupPids.push(child.pid);
+
+      await waitFor(() => existsSync(grandchildPidFile));
+      const grandchildPid = Number.parseInt(
+        readFileSync(grandchildPidFile, 'utf8').trim(),
+        10,
+      );
+      assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
+      cleanupPids.push(grandchildPid);
+      assert.equal(isPidAlive(grandchildPid), true);
+
+      const srv = await startMockCoreServer({
+        ownerToken: 'tok-posix-tree',
+        onRequest: (req, res, url) => {
+          if (req.method === 'POST' && url.pathname === '/v1/shutdown') {
+            res.writeHead(202, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true }));
+            return true;
+          }
+          return false;
+        },
+      });
+      cleanupServers.push(srv);
+
+      const descriptor = {
+        schemaVersion: 1 as const,
+        pid: child.pid,
+        origin: `http://127.0.0.1:${srv.port}`,
+        port: srv.port,
+        ownerToken: 'tok-posix-tree',
+      };
+      writeFileSync(
+        path.join(dataDir, 'ipc.json'),
+        JSON.stringify(descriptor),
+        'utf8',
+      );
+
+      const cm = new CoreManager({ dataDir });
+      attachOwnedSidecarForTest(cm, child, descriptor);
+
+      await cm.stop({
+        sigtermDelayMs: 50,
+        shutdownWaitMs: 120,
+        finalWaitMs: 1_500,
+      });
+
+      await waitFor(() => !isPidAlive(grandchildPid), 3_000);
+      assert.equal(isPidAlive(child.pid), false);
+      assert.equal(isPidAlive(grandchildPid), false);
+      assert.equal(existsSync(path.join(dataDir, 'ipc.json')), false);
+    });
+
+    it('on POSIX, terminateChildAndWait terminates both detached child and grandchild processes and removes owned ipc.json', async () => {
+      const dataDir = makeDataDir();
+      const ipcPath = path.join(dataDir, 'ipc.json');
+      const grandchildPidFile = path.join(dataDir, 'abort-grandchild.pid');
+      const childScript = `
+        const { spawn } = require('node:child_process');
+        const { writeFileSync } = require('node:fs');
+        process.on('SIGTERM', () => {});
+        const grand = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 10000);'], {
+          stdio: 'ignore',
+        });
+        writeFileSync(${JSON.stringify(grandchildPidFile)}, String(grand.pid), 'utf8');
+        setInterval(() => {}, 10000);
+      `;
+
+      const child = spawn(process.execPath, ['-e', childScript], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      assert.ok(child.pid, 'spawned child must have a pid');
+      cleanupPids.push(child.pid);
+
+      await waitFor(() => existsSync(grandchildPidFile));
+      const grandchildPid = Number.parseInt(
+        readFileSync(grandchildPidFile, 'utf8').trim(),
+        10,
+      );
+      assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
+      cleanupPids.push(grandchildPid);
+      assert.equal(isPidAlive(grandchildPid), true);
+
+      writeFileSync(
+        ipcPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          pid: child.pid,
+          origin: 'http://127.0.0.1:43211',
+          port: 43211,
+          ownerToken: 'tok-abort-posix',
+        }),
+        'utf8',
+      );
+
+      const exited = await terminateChildAndWait(child, 80, 1_500, {
+        ipcPath,
+        expectedPid: child.pid,
+        expectedOwnerToken: 'tok-abort-posix',
+      });
+
+      assert.equal(exited, true);
+      await waitFor(() => !isPidAlive(grandchildPid), 3_000);
+      assert.equal(isPidAlive(child.pid), false);
+      assert.equal(isPidAlive(grandchildPid), false);
+      assert.equal(existsSync(ipcPath), false);
+    });
+  }
 });
