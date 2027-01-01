@@ -51,6 +51,7 @@ export interface ResolvedSkillHostAddress {
 
 export type RemoteSkillDnsLookup = (
   hostname: string,
+  signal?: AbortSignal | null,
 ) => Promise<readonly ResolvedSkillHostAddress[]>;
 
 export interface ValidatedRemoteSkillUrl {
@@ -61,6 +62,7 @@ export interface ValidatedRemoteSkillUrl {
 
 export interface ValidateRemoteSkillUrlOptions {
   readonly dnsLookup?: RemoteSkillDnsLookup;
+  readonly signal?: AbortSignal | null;
 }
 
 export interface SafeRemoteSkillHopRequest {
@@ -404,6 +406,59 @@ export function isPrivateOrDisallowedHost(hostname: string): boolean {
   return false;
 }
 
+function createAbortError(signal: AbortSignal): unknown {
+  return (
+    signal.reason ??
+    new DOMException('The operation was aborted.', 'AbortError')
+  );
+}
+
+function throwIfAborted(signal?: AbortSignal | null): void {
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
+}
+
+async function raceWithAbortSignal<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal | null,
+): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  throwIfAborted(signal);
+
+  let onAbort: (() => void) | undefined;
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      let settled = false;
+      onAbort = () => {
+        if (settled) return;
+        settled = true;
+        reject(createAbortError(signal));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        },
+        (error: unknown) => {
+          if (settled) return;
+          settled = true;
+          reject(error);
+        },
+      );
+    });
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+
 class DnsLookupTimeoutError extends Error {
   readonly code = 'ETIMEOUT';
   constructor() {
@@ -413,42 +468,76 @@ class DnsLookupTimeoutError extends Error {
 
 export async function defaultRemoteSkillDnsLookup(
   hostname: string,
-  timeoutMs = REMOTE_SKILL_DNS_TIMEOUT_MS,
+  timeoutMsOrSignal: number | AbortSignal | null = REMOTE_SKILL_DNS_TIMEOUT_MS,
+  signal?: AbortSignal | null,
 ): Promise<readonly ResolvedSkillHostAddress[]> {
-  return new Promise<readonly ResolvedSkillHostAddress[]>((resolve, reject) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      reject(new DnsLookupTimeoutError());
-    }, timeoutMs);
-    timer.unref?.();
+  const timeoutMs =
+    typeof timeoutMsOrSignal === 'number'
+      ? timeoutMsOrSignal
+      : REMOTE_SKILL_DNS_TIMEOUT_MS;
+  const effectiveSignal =
+    typeof timeoutMsOrSignal === 'number' ? signal : timeoutMsOrSignal;
 
-    dnsLookupCallback(
-      hostname,
-      { all: true, verbatim: true },
-      (err, addresses) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (err) {
-          reject(err);
-          return;
+  throwIfAborted(effectiveSignal);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+
+  try {
+    return await new Promise<readonly ResolvedSkillHostAddress[]>(
+      (resolve, reject) => {
+        let settled = false;
+        const finish = (fn: () => void): void => {
+          if (settled) return;
+          settled = true;
+          fn();
+        };
+
+        timer = setTimeout(() => {
+          finish(() => reject(new DnsLookupTimeoutError()));
+        }, timeoutMs);
+        timer.unref?.();
+
+        if (effectiveSignal) {
+          onAbort = () => {
+            finish(() => reject(createAbortError(effectiveSignal)));
+          };
+          effectiveSignal.addEventListener('abort', onAbort, { once: true });
         }
-        const list: ResolvedSkillHostAddress[] = [];
-        for (const entry of addresses ?? []) {
-          if (
-            entry &&
-            typeof entry.address === 'string' &&
-            (entry.family === 4 || entry.family === 6)
-          ) {
-            list.push({ address: entry.address, family: entry.family });
-          }
-        }
-        resolve(list);
+
+        dnsLookupCallback(
+          hostname,
+          { all: true, verbatim: true },
+          (err, addresses) => {
+            finish(() => {
+              if (err) {
+                reject(err);
+                return;
+              }
+              const list: ResolvedSkillHostAddress[] = [];
+              for (const entry of addresses ?? []) {
+                if (
+                  entry &&
+                  typeof entry.address === 'string' &&
+                  (entry.family === 4 || entry.family === 6)
+                ) {
+                  list.push({ address: entry.address, family: entry.family });
+                }
+              }
+              resolve(list);
+            });
+          },
+        );
       },
     );
-  });
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    if (effectiveSignal && onAbort) {
+      effectiveSignal.removeEventListener('abort', onAbort);
+    }
+  }
 }
 
 function classifyDnsError(error: unknown): HttpError {
@@ -523,6 +612,9 @@ export async function validateRemoteSkillUrl(
   rawUrl: string,
   options: ValidateRemoteSkillUrlOptions = {},
 ): Promise<ValidatedRemoteSkillUrl> {
+  const signal = options.signal ?? undefined;
+  throwIfAborted(signal);
+
   const trimmed = rawUrl.trim();
   if (!trimmed || hasControlChar(trimmed) || /\s/u.test(trimmed)) {
     throw new HttpError(
@@ -581,13 +673,24 @@ export async function validateRemoteSkillUrl(
       if (ipVersion === 4 || ipVersion === 6) {
         resolvedAddresses.push({ address: unbracketed, family: ipVersion });
       } else {
+        throwIfAborted(signal);
         const lookupFn = options.dnsLookup ?? defaultRemoteSkillDnsLookup;
         let addresses: readonly ResolvedSkillHostAddress[];
         try {
-          addresses = await lookupFn(parsed.hostname);
+          addresses = await raceWithAbortSignal(
+            lookupFn(parsed.hostname, signal),
+            signal,
+          );
         } catch (error) {
+          if (signal?.aborted) {
+            throw createAbortError(signal);
+          }
+          if (error instanceof DOMException && error.name === 'AbortError') {
+            throw error;
+          }
           throw classifyDnsError(error);
         }
+        throwIfAborted(signal);
         if (!addresses || addresses.length === 0) {
           throw new HttpError(
             400,
@@ -720,10 +823,7 @@ function defaultNodeHttpsTransport(
 ): Promise<SafeRemoteSkillHopResponse> {
   return new Promise<SafeRemoteSkillHopResponse>((resolve, reject) => {
     if (req.signal?.aborted) {
-      reject(
-        req.signal.reason ??
-          new DOMException('The operation was aborted.', 'AbortError'),
-      );
+      reject(createAbortError(req.signal));
       return;
     }
 
@@ -829,6 +929,8 @@ export function createSafeRemoteSkillFetch(
     const signal =
       init?.signal ?? (input instanceof Request ? input.signal : undefined);
 
+    throwIfAborted(signal);
+
     let currentHeaders = { ...baseHeaders };
 
     for (
@@ -836,8 +938,13 @@ export function createSafeRemoteSkillFetch(
       redirectCount <= REMOTE_SKILL_MAX_REDIRECTS;
       redirectCount += 1
     ) {
+      throwIfAborted(signal);
       const dnsLookup = options.getDnsLookup?.();
-      const validated = await validateRemoteSkillUrl(currentUrl, { dnsLookup });
+      const validated = await validateRemoteSkillUrl(currentUrl, {
+        dnsLookup,
+        signal,
+      });
+      throwIfAborted(signal);
       const parsedUrl = new URL(validated.url);
 
       const hopResponse = await transport({

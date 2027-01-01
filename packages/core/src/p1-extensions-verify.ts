@@ -35,6 +35,7 @@ import { assertSafeIsolatedDataDir } from './data-dir.js';
 import {
   createPinnedSkillLookup,
   createSafeRemoteSkillFetch,
+  defaultRemoteSkillDnsLookup,
   isPrivateOrDisallowedHost,
   mapWrappedRemoteSkillUrlError,
   REMOTE_SKILL_URL_MESSAGES,
@@ -1891,6 +1892,213 @@ async function runP1ExtensionsVerify(
         { host: 'fcode.example.org', pinnedIp: '93.184.216.34' },
         { host: 'cdn.example.org', pinnedIp: '93.184.216.34' },
       ]);
+
+      // Unit checks on AbortSignal propagation through createSafeRemoteSkillFetch,
+      // validateRemoteSkillUrl, and defaultRemoteSkillDnsLookup
+      {
+        const preAbortedController = new AbortController();
+        const preAbortReason = new Error('pre-aborted fetch');
+        preAbortedController.abort(preAbortReason);
+
+        let dnsCalls = 0;
+        let transportCalls = 0;
+        const abortAwareFetch = createSafeRemoteSkillFetch({
+          getDnsLookup: () => async () => {
+            dnsCalls += 1;
+            return [{ address: '93.184.216.34', family: 4 }];
+          },
+          transport: async () => {
+            transportCalls += 1;
+            return {
+              status: 200,
+              statusText: 'OK',
+              headers: new Headers(),
+              body: null,
+              cancelBody: () => undefined,
+            };
+          },
+        });
+
+        await assert.rejects(
+          () =>
+            abortAwareFetch('https://fcode.example.org/pre-aborted', {
+              signal: preAbortedController.signal,
+            }),
+          (err: unknown) => err === preAbortReason,
+        );
+        await assert.rejects(
+          () =>
+            abortAwareFetch(
+              new Request('https://fcode.example.org/pre-aborted-req', {
+                signal: preAbortedController.signal,
+              }),
+            ),
+          (err: unknown) => err === preAbortReason,
+        );
+        assert.equal(
+          dnsCalls,
+          0,
+          'Pre-aborted fetch must not invoke DNS lookup',
+        );
+        assert.equal(
+          transportCalls,
+          0,
+          'Pre-aborted fetch must not invoke outbound transport',
+        );
+
+        // Pre-aborted defaultRemoteSkillDnsLookup must reject immediately without querying DNS
+        await assert.rejects(
+          () =>
+            defaultRemoteSkillDnsLookup(
+              'fcode.example.org',
+              5_000,
+              preAbortedController.signal,
+            ),
+          (err: unknown) => err === preAbortReason,
+        );
+
+        // Pre-aborted validateRemoteSkillUrl must reject with abort reason, not HttpError
+        await assert.rejects(
+          () =>
+            validateRemoteSkillUrl('https://fcode.example.org/skill.zip', {
+              dnsLookup: async () => {
+                dnsCalls += 1;
+                return [{ address: '93.184.216.34', family: 4 }];
+              },
+              signal: preAbortedController.signal,
+            }),
+          (err: unknown) => err === preAbortReason,
+        );
+        assert.equal(dnsCalls, 0);
+
+        // Aborting signal while initial DNS lookup is pending must reject immediately
+        const initialAbortController = new AbortController();
+        const initialAbortReason = new Error('aborted during initial DNS');
+        let initialLookupReceivedSignal: AbortSignal | null | undefined;
+        let initialTransportCalls = 0;
+        const initialPendingFetch = createSafeRemoteSkillFetch({
+          getDnsLookup: () => async (_hostname, sig) => {
+            initialLookupReceivedSignal = sig;
+            // Intentionally hang longer than 5s and ignore sig to verify immediate abort racing
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, 10_000);
+              t.unref?.();
+            });
+            return [{ address: '93.184.216.34', family: 4 }];
+          },
+          transport: async () => {
+            initialTransportCalls += 1;
+            return {
+              status: 200,
+              statusText: 'OK',
+              headers: new Headers(),
+              body: null,
+              cancelBody: () => undefined,
+            };
+          },
+        });
+        const initialStartMs = Date.now();
+        const initialPromise = initialPendingFetch(
+          'https://fcode.example.org/pending-initial-dns',
+          { signal: initialAbortController.signal },
+        );
+        setTimeout(() => initialAbortController.abort(initialAbortReason), 20);
+        await assert.rejects(
+          () => initialPromise,
+          (err: unknown) => err === initialAbortReason,
+        );
+        assert.ok(
+          Date.now() - initialStartMs < 1_000,
+          'Aborting during initial DNS lookup must reject immediately without waiting for 5s timeout',
+        );
+        assert.equal(
+          initialLookupReceivedSignal,
+          initialAbortController.signal,
+          'DNS lookup callback must receive the caller AbortSignal',
+        );
+        assert.equal(initialTransportCalls, 0);
+
+        // Aborting signal while redirect hop DNS lookup is pending must reject immediately
+        const redirectAbortController = new AbortController();
+        const redirectAbortReason = new Error('aborted during redirect DNS');
+        const redirectTransportHosts: string[] = [];
+        const redirectPendingFetch = createSafeRemoteSkillFetch({
+          getDnsLookup: () => async (hostname) => {
+            if (hostname === 'cdn.example.org') {
+              setTimeout(
+                () => redirectAbortController.abort(redirectAbortReason),
+                20,
+              );
+              await new Promise<void>((resolve) => {
+                const t = setTimeout(resolve, 10_000);
+                t.unref?.();
+              });
+            }
+            return [{ address: '93.184.216.34', family: 4 }];
+          },
+          transport: async (req) => {
+            redirectTransportHosts.push(req.url.hostname);
+            return {
+              status: 302,
+              statusText: 'Found',
+              headers: new Headers({
+                location: 'https://cdn.example.org/skill.zip',
+              }),
+              body: null,
+              cancelBody: () => undefined,
+            };
+          },
+        });
+        const redirectStartMs = Date.now();
+        await assert.rejects(
+          () =>
+            redirectPendingFetch(
+              'https://fcode.example.org/redirect-pending-dns',
+              { signal: redirectAbortController.signal },
+            ),
+          (err: unknown) => err === redirectAbortReason,
+        );
+        assert.ok(
+          Date.now() - redirectStartMs < 1_000,
+          'Aborting during redirect DNS lookup must reject immediately without waiting for 5s timeout',
+        );
+        assert.deepEqual(redirectTransportHosts, ['fcode.example.org']);
+
+        // Aborting signal after receiving a 302 response must prevent the redirect hop DNS lookup
+        const betweenHopsController = new AbortController();
+        const betweenHopsReason = new Error('aborted between hops');
+        const betweenHopsLookups: string[] = [];
+        const betweenHopsFetch = createSafeRemoteSkillFetch({
+          getDnsLookup: () => async (hostname) => {
+            betweenHopsLookups.push(hostname);
+            return [{ address: '93.184.216.34', family: 4 }];
+          },
+          transport: async () => {
+            betweenHopsController.abort(betweenHopsReason);
+            return {
+              status: 302,
+              statusText: 'Found',
+              headers: new Headers({
+                location: 'https://cdn.example.org/skill.zip',
+              }),
+              body: null,
+              cancelBody: () => undefined,
+            };
+          },
+        });
+        await assert.rejects(
+          () =>
+            betweenHopsFetch('https://fcode.example.org/redirect-abort-hop', {
+              signal: betweenHopsController.signal,
+            }),
+          (err: unknown) => err === betweenHopsReason,
+        );
+        assert.deepEqual(
+          betweenHopsLookups,
+          ['fcode.example.org'],
+          'Redirect target DNS lookup must not run if signal aborted before the next hop',
+        );
+      }
 
       // Unit checks on createPinnedSkillLookup: explicit family mismatch must return ENOTFOUND
       await new Promise<void>((resolve, reject) => {
