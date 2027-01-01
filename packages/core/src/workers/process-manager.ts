@@ -476,6 +476,75 @@ export function buildWhitelistedChildEnv(
 }
 
 const DEFAULT_WIN32_EXEC_EXTS = ['.exe', '.com', '.cmd', '.bat', '.ps1'];
+const WIN32_ABSOLUTE_PATH_RE = /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/u;
+const WIN32_DRIVE_ROOT_RE = /^[A-Za-z]:[\\/]/u;
+
+/**
+ * Returns `true` strictly when `entry` is an absolute directory/file path for `platform`.
+ * Rejects relative entries (`.`, `""`, `./bin`, `relative\\dir`), Windows drive-relative paths
+ * (`\\foo`, `C:foo`), and control characters so PATH resolution NEVER searches worker `cwd`.
+ *
+ * When simulating `platform === 'win32'` on a POSIX host (`hostPlatform !== 'win32'`),
+ * POSIX-rooted absolute paths (`/tmp/...`) are permitted so cross-platform test fixtures work
+ * on Linux/macOS CI, while actual Windows hosts (`hostPlatform === 'win32'`) strictly require
+ * drive-rooted (`X:\\...`) or UNC (`\\\\server\\share`) paths and reject leading `/` or `\\`.
+ */
+export function isAbsolutePathEntryForPlatform(
+  entry: string,
+  platform: NodeJS.Platform = process.platform,
+  hostPlatform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!entry || /[\0\r\n]/u.test(entry)) return false;
+  if (platform === 'win32') {
+    if (WIN32_ABSOLUTE_PATH_RE.test(entry)) {
+      return true;
+    }
+    return hostPlatform !== 'win32' && path.posix.isAbsolute(entry);
+  }
+  return path.posix.isAbsolute(entry);
+}
+
+/**
+ * Resolves Windows `%SystemRoot%` anchored to a real drive-rooted path, falling back to `C:\\Windows`.
+ */
+export function resolveWindowsSystemRoot(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const raw =
+    getEnvCaseInsensitive(env, 'SystemRoot', 'win32')?.trim() || 'C:\\Windows';
+  return WIN32_DRIVE_ROOT_RE.test(raw) && !/[\0\r\n]/u.test(raw)
+    ? path.win32.normalize(raw)
+    : 'C:\\Windows';
+}
+
+/**
+ * Resolves `taskkill.exe` via absolute `%SystemRoot%\\System32\\taskkill.exe` (never via PATH/cwd).
+ */
+export function resolveWindowsTaskkillPath(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  return path.win32.join(
+    resolveWindowsSystemRoot(env),
+    'System32',
+    'taskkill.exe',
+  );
+}
+
+/**
+ * Resolves `powershell.exe` via absolute `%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`
+ * (never via PATH/cwd).
+ */
+export function resolveWindowsPowerShellPath(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  return path.win32.join(
+    resolveWindowsSystemRoot(env),
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  );
+}
 
 function resolveExecutableOnPath(
   command: string,
@@ -542,11 +611,12 @@ function resolveExecutableOnPath(
   const delimiter = platform === 'win32' ? ';' : ':';
   for (const dir of pathVar.split(delimiter)) {
     const cleanDir = dir.trim().replace(/^"|"$/gu, '');
-    if (!cleanDir) continue;
-    const resolvedDir = path.isAbsolute(cleanDir)
-      ? cleanDir
-      : path.resolve(baseCwd, cleanDir);
-    const found = tryBase(path.join(resolvedDir, trimmed));
+    // WP-A3: Strictly ignore empty/relative PATH entries (including `.`, `./foo`, `relative\\dir`)
+    // so bare commands are NEVER resolved relative to an untrusted worker workspace/cwd!
+    if (!cleanDir || !isAbsolutePathEntryForPlatform(cleanDir, platform)) {
+      continue;
+    }
+    const found = tryBase(path.join(cleanDir, trimmed));
     if (found) return found;
   }
   return undefined;
@@ -1190,7 +1260,7 @@ export async function defaultQueryProcessStartTimeMs(
     try {
       const psScript = `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { $p.StartTime.ToUniversalTime().ToString('o') }`;
       const { stdout } = await execFileAsync(
-        'powershell.exe',
+        resolveWindowsPowerShellPath(),
         ['-NoProfile', '-NonInteractive', '-Command', psScript],
         {
           windowsHide: true,
@@ -1232,10 +1302,14 @@ export async function defaultKillProcessTree(pid: number): Promise<void> {
   if (process.platform === 'win32') {
     let lastError: unknown;
     try {
-      await execFileAsync('taskkill', ['/PID', String(pid), '/T', '/F'], {
-        windowsHide: true,
-        timeout: 10_000,
-      });
+      await execFileAsync(
+        resolveWindowsTaskkillPath(),
+        ['/PID', String(pid), '/T', '/F'],
+        {
+          windowsHide: true,
+          timeout: 10_000,
+        },
+      );
       return;
     } catch (error) {
       lastError = error;
@@ -1843,6 +1917,23 @@ export class WindowsSafeProcessManager {
       process.platform,
       options.cwd,
     );
+
+    // WP-A3: Fail closed when a bare command name was NOT resolved via any absolute PATH entry,
+    // preventing Windows CreateProcessW from falling back to searching the worker's cwd.
+    const trimmedCmd = options.command.trim();
+    const cmdHasSeparator =
+      trimmedCmd.includes('/') || trimmedCmd.includes('\\');
+    if (
+      !cmdHasSeparator &&
+      !isAbsolutePathEntryForPlatform(
+        resolvedCommand.executable,
+        process.platform,
+      )
+    ) {
+      throw new Error(
+        `Failed to spawn process "${options.command}" for run "${options.runId}": executable was not found in absolute PATH directories.`,
+      );
+    }
 
     const finalEnv: Record<string, string> = { ...mergedEnv };
     for (const [k, v] of Object.entries(resolvedCommand.envPatch)) {

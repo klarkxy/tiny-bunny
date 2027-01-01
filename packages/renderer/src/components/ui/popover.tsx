@@ -73,7 +73,7 @@ export const PopoverContent = forwardRef<
         collisionPadding={collisionPadding}
         collisionBoundary={toCollisionBoundary(resolvedContainer)}
         className={cn(
-          'pointer-events-auto z-50 w-64 max-w-[calc(100vw-24px)] rounded-[14px] border border-border bg-popover p-3.5 text-popover-foreground shadow-[0_10px_34px_#3013221c] outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-1 data-[side=top]:slide-in-from-bottom-1',
+          'pointer-events-auto z-50 w-64 max-w-[calc(100vw-24px)] rounded-md border border-border bg-popover p-3.5 text-popover-foreground shadow-lg outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-1 data-[side=top]:slide-in-from-bottom-1',
           className,
         )}
         {...props}

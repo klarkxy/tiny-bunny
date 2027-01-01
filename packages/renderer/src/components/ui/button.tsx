@@ -4,34 +4,39 @@ import { type ComponentPropsWithoutRef, forwardRef } from 'react';
 import { cn } from '@/lib/utils';
 
 export const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[9px] text-[13px] font-medium transition-[background-color,color,border-color,opacity,box-shadow] outline-none select-none disabled:pointer-events-none disabled:opacity-45 [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-3.5 [&_svg]:shrink-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring focus-visible:outline-offset-2",
+  "inline-flex cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-sm border font-medium transition-[background-color,color,border-color,opacity,filter] outline-none select-none disabled:pointer-events-none disabled:opacity-45 [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4 [&_svg]:shrink-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring focus-visible:outline-offset-2",
   {
     variants: {
       variant: {
+        primary:
+          'border-primary bg-primary text-primary-foreground hover:brightness-105',
         default:
-          'bg-primary text-primary-foreground shadow-xs hover:bg-primary/90 hover:text-primary-foreground',
+          'border-primary bg-primary text-primary-foreground hover:brightness-105',
         secondary:
-          'border border-border bg-secondary text-secondary-foreground hover:bg-accent hover:text-accent-foreground',
+          'border-line-strong bg-card text-foreground hover:bg-secondary hover:text-foreground',
         outline:
-          'border border-border bg-card text-foreground hover:bg-secondary hover:text-foreground',
+          'border-line-strong bg-card text-foreground hover:bg-secondary hover:text-foreground',
         ghost:
-          'bg-transparent text-muted-foreground hover:bg-secondary hover:text-foreground',
-        soft: 'bg-accent text-accent-foreground hover:bg-primary hover:text-primary-foreground',
+          'border-transparent bg-transparent text-muted-foreground hover:bg-secondary hover:text-foreground',
+        soft: 'border-transparent bg-accent text-accent-foreground hover:bg-primary hover:text-primary-foreground',
         destructive:
-          'bg-destructive text-destructive-foreground hover:bg-destructive/90 hover:text-destructive-foreground',
-        link: 'bg-transparent px-0 text-primary underline-offset-4 hover:bg-transparent hover:text-primary hover:underline',
+          'border-destructive/40 bg-card text-destructive hover:bg-destructive/10 hover:text-destructive',
+        'destructive-solid':
+          'border-destructive bg-destructive text-destructive-foreground hover:brightness-105',
+        link: 'border-transparent bg-transparent px-0 text-primary underline-offset-4 hover:bg-transparent hover:text-primary hover:underline',
       },
       size: {
-        default: 'h-8 min-h-8 px-3 py-1.5',
-        sm: 'h-7 min-h-7 rounded-[8px] px-2.5 text-xs',
-        xs: 'h-[24px] min-h-[24px] min-w-[24px] rounded-[7px] px-2 text-xs',
+        default: 'h-8 min-h-8 px-3 text-sm',
+        sm: 'h-7 min-h-7 px-2.5 text-xs [&_svg:not([class*="size-"])]:size-3.5',
+        xs: 'h-7 min-h-[24px] min-w-[24px] px-2 text-xs [&_svg:not([class*="size-"])]:size-3.5',
         icon: 'size-8 min-h-8 p-0',
-        'icon-sm': 'size-7 min-h-7 rounded-[8px] p-0',
-        'icon-xs': 'size-[24px] min-h-[24px] min-w-[24px] rounded-[6px] p-0',
+        'icon-sm': 'size-7 min-h-7 p-0 [&_svg:not([class*="size-"])]:size-3.5',
+        'icon-xs':
+          'size-[24px] min-h-[24px] min-w-[24px] p-0 [&_svg:not([class*="size-"])]:size-3.5',
       },
     },
     defaultVariants: {
-      variant: 'outline',
+      variant: 'secondary',
       size: 'default',
     },
   },

@@ -50,27 +50,24 @@ function contrastRatio(a: string, b: string): number {
 }
 
 describe('Control contrast tokens and accessible Switch / Button / ScrollArea primitives', () => {
-  it('defines --control-border and --control-track in @theme inline, light fallbacks, and light-dark() with >= 3:1 WCAG 2.2 SC 1.4.11 contrast', () => {
+  it('defines --control-border and --control-track in @theme inline, light :root, and dark/system theme blocks with >= 3:1 WCAG 2.2 SC 1.4.11 contrast', () => {
     expect(STYLE_CSS).toContain(
       '--color-control-border: var(--control-border);',
     );
     expect(STYLE_CSS).toContain('--color-control-track: var(--control-track);');
+    expect(STYLE_CSS).toContain('--control-border: #85737f;');
+    expect(STYLE_CSS).toContain('--control-track: #85737f;');
     expect(
-      STYLE_CSS.match(/--control-border:\s*#85737f;/g)?.length ?? 0,
+      STYLE_CSS.match(/--control-border:\s*#8e7b89;/g)?.length ?? 0,
     ).toBeGreaterThanOrEqual(2);
     expect(
-      STYLE_CSS.match(/--control-track:\s*#85737f;/g)?.length ?? 0,
+      STYLE_CSS.match(/--control-track:\s*#8e7b89;/g)?.length ?? 0,
     ).toBeGreaterThanOrEqual(2);
-    expect(STYLE_CSS).toContain(
-      '--control-border: light-dark(#85737f, #8e7b89);',
-    );
-    expect(STYLE_CSS).toContain(
-      '--control-track: light-dark(#85737f, #8e7b89);',
-    );
 
     // Preserves 14px root font and decorative --line tokens
-    expect(STYLE_CSS).toContain('14px / 1.65');
-    expect(STYLE_CSS).toContain('--line: light-dark(#e6dce0, #3e333c);');
+    expect(STYLE_CSS).toContain('14px / 1.6');
+    expect(STYLE_CSS).toContain('--line: #e6dce0;');
+    expect(STYLE_CSS).toContain('--line: #3a2f38;');
 
     // Verify WCAG 2.2 SC 1.4.11 (>= 3:1) contrast in light mode
     expect(contrastRatio('#85737f', '#ffffff')).toBeGreaterThanOrEqual(3);
@@ -84,8 +81,8 @@ describe('Control contrast tokens and accessible Switch / Button / ScrollArea pr
     expect(contrastRatio('#8e7b89', '#1f1a20')).toBeGreaterThanOrEqual(3);
     expect(contrastRatio('#8e7b89', '#161317')).toBeGreaterThanOrEqual(3);
     expect(contrastRatio('#8e7b89', '#282129')).toBeGreaterThanOrEqual(3);
-    // Thumb (#1f1a20) vs checked (--rose #e58aaa) and unchecked (#8e7b89)
-    expect(contrastRatio('#1f1a20', '#e58aaa')).toBeGreaterThanOrEqual(3);
+    // Thumb (#1f1a20) vs checked (--rose #f08fb3) and unchecked (#8e7b89)
+    expect(contrastRatio('#1f1a20', '#f08fb3')).toBeGreaterThanOrEqual(3);
     expect(contrastRatio('#1f1a20', '#8e7b89')).toBeGreaterThanOrEqual(3);
   });
 

@@ -99,7 +99,7 @@ export function SelectTrigger({
       data-slot="select-trigger"
       data-size={size}
       className={cn(
-        "flex w-fit items-center justify-between gap-2 whitespace-nowrap rounded-[8px] border border-input bg-background px-2.5 text-[13px] text-foreground transition-colors outline-none hover:bg-secondary/60 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 data-[placeholder]:text-muted-foreground data-[size=default]:h-8 data-[size=default]:min-h-8 data-[size=sm]:h-7 data-[size=sm]:min-h-7 data-[size=sm]:text-xs [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2",
+        "flex w-fit cursor-pointer items-center justify-between gap-2 whitespace-nowrap rounded-sm border border-line-strong bg-card px-2.5 text-sm text-foreground transition-colors outline-none hover:bg-secondary/60 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 data-[placeholder]:text-muted-foreground data-[size=default]:h-8 data-[size=default]:min-h-8 data-[size=sm]:h-7 data-[size=sm]:min-h-7 data-[size=sm]:text-xs [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2",
         className,
       )}
       {...props}
@@ -171,7 +171,7 @@ export function SelectContent({
         collisionPadding={collisionPadding}
         collisionBoundary={toCollisionBoundary(resolvedContainer)}
         className={cn(
-          'pointer-events-auto relative z-50 max-h-64 min-w-[8rem] overflow-x-hidden overflow-y-auto rounded-[11px] border border-border bg-popover text-popover-foreground shadow-lg data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-1 data-[side=top]:slide-in-from-bottom-1',
+          'pointer-events-auto relative z-50 max-h-64 min-w-32 overflow-x-hidden overflow-y-auto rounded-md border border-border bg-popover text-popover-foreground shadow-lg data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-1 data-[side=top]:slide-in-from-bottom-1',
           position === 'popper' &&
             'data-[side=bottom]:translate-y-1 data-[side=top]:-translate-y-1',
           className,
@@ -201,10 +201,7 @@ export function SelectLabel({
   return (
     <SelectPrimitive.Label
       data-slot="select-label"
-      className={cn(
-        'px-2 py-1 text-[11px] font-medium text-muted-foreground',
-        className,
-      )}
+      className={cn('px-2 py-1 text-xs font-medium text-faint', className)}
       {...props}
     />
   );
@@ -219,7 +216,7 @@ export function SelectItem({
     <SelectPrimitive.Item
       data-slot="select-item"
       className={cn(
-        'relative flex w-full cursor-pointer select-none items-center gap-2 rounded-[7px] py-1.5 pr-7 pl-2 text-[13px] text-foreground outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-45 data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground',
+        'relative flex w-full cursor-pointer select-none items-center gap-2 rounded-sm py-1.5 pr-7 pl-2 text-sm text-foreground outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-45 data-[highlighted]:bg-secondary data-[highlighted]:text-foreground',
         className,
       )}
       {...props}

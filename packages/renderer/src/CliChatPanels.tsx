@@ -3,6 +3,7 @@ import type {
   ConversationId,
 } from '@tiny-bunny/shared-contract';
 import { BarChart3, X } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import { UsageStatsSection } from '@/features/settings/UsageStatsSection';
 
 export type CliChatDrawerTab = 'usage';
@@ -22,19 +23,23 @@ export function CliChatDrawer({
   onNotify,
 }: CliChatDrawerProps) {
   return (
-    <aside className="cli-chat-drawer" aria-label="用量统计">
-      <header>
-        <BarChart3 size={16} />
-        <strong>用量统计</strong>
-        <button
-          type="button"
+    <aside className="tb-side cli-chat-drawer" aria-label="用量统计">
+      <header className="tb-side-head">
+        <BarChart3
+          className="size-4 text-muted-foreground"
+          aria-hidden="true"
+        />
+        <h3 className="m-0 text-lg font-semibold text-foreground">用量统计</h3>
+        <Button
+          variant="ghost"
+          size="icon"
           className="ml-auto"
           title="收起面板"
           aria-label="收起用量统计"
           onClick={onClose}
         >
-          <X />
-        </button>
+          <X className="size-4" aria-hidden="true" />
+        </Button>
       </header>
       <div className="pages settings">
         <UsageStatsSection

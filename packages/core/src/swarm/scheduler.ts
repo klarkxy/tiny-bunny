@@ -169,20 +169,37 @@ export function collectWorktreeDiffStatSafe(
   if (!worktreePath) return undefined;
   try {
     const env = buildCleanGitEnv();
-    const diffStat = execFileSync('git', ['diff', '--stat', 'HEAD'], {
-      cwd: worktreePath,
-      env,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    }).trim();
-    const status = execFileSync('git', ['status', '--porcelain'], {
-      cwd: worktreePath,
-      env,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    }).trim();
+    // WP-A3: Disable untrusted repo fsmonitor/textconv/ext-diff hooks on worktree git calls.
+    const diffStat = execFileSync(
+      'git',
+      [
+        '-c',
+        'core.fsmonitor=false',
+        'diff',
+        '--no-textconv',
+        '--no-ext-diff',
+        '--stat',
+        'HEAD',
+      ],
+      {
+        cwd: worktreePath,
+        env,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      },
+    ).trim();
+    const status = execFileSync(
+      'git',
+      ['-c', 'core.fsmonitor=false', 'status', '--porcelain'],
+      {
+        cwd: worktreePath,
+        env,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      },
+    ).trim();
     if (!diffStat && !status) return undefined;
     if (diffStat) {
       const lastLine = diffStat.split(/\r?\n/u).pop()?.trim();

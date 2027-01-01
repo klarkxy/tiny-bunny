@@ -8,6 +8,7 @@ import type {
   LibraryItem,
   MiniApp,
 } from '@tiny-bunny/shared-contract';
+import { Search } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FilterChipGroup,
@@ -527,6 +528,7 @@ export const HistorySearchView = memo(function HistorySearchView({
     <aside
       ref={asideRef}
       tabIndex={-1}
+      className="tb-side"
       aria-label="找以前的对话"
       data-testid="drawer-history-view"
     >
@@ -537,15 +539,18 @@ export const HistorySearchView = memo(function HistorySearchView({
         onClose={onClose}
         closeLabel="关闭抽屉"
       />
-      <div className="pages history-page">
-        <input
-          ref={searchInputRef}
-          type="search"
-          aria-label="搜索原话和最终答复"
-          placeholder="搜索原话、汇报和最终答复"
-          value={query}
-          onChange={(e) => handleSearchChange(e.target.value)}
-        />
+      <div className="pages flex flex-col gap-3">
+        <label className="tb-search">
+          <Search className="size-4 shrink-0" aria-hidden="true" />
+          <input
+            ref={searchInputRef}
+            type="search"
+            aria-label="搜索原话和最终答复"
+            placeholder="搜索原话、汇报和最终答复"
+            value={query}
+            onChange={(e) => handleSearchChange(e.target.value)}
+          />
+        </label>
 
         {onQueryHistory && (
           <div className="history-filter-groups">
@@ -563,8 +568,7 @@ export const HistorySearchView = memo(function HistorySearchView({
 
         <LiveStatusRegion
           politeness="assertive"
-          className="account-hint"
-          style={{ marginTop: 4 }}
+          className="account-hint mt-1"
           message={historyError}
         />
         <LiveStatusRegion
@@ -640,7 +644,7 @@ export const HistorySearchView = memo(function HistorySearchView({
           ))
         ) : null}
 
-        <p className="account-hint" style={{ marginTop: 12 }}>
+        <p className="account-hint mt-3 text-faint">
           纯净历史仅保留你的原话与最终答复；从纯净历史中隐藏某条记录不会删除本地运行时数据。
         </p>
       </div>

@@ -5,7 +5,16 @@ import type {
   Task,
 } from '@tiny-bunny/shared-contract';
 import { ChevronRight, FileText } from 'lucide-react';
+import { useState } from 'react';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible';
 import type { ArtifactOpenAction } from '@/features/drawer/history-types';
+import { cn } from '@/lib/utils';
 
 export interface ResolvedTaskArtifactEntry {
   readonly ref: Task['artifacts'][number];
@@ -34,6 +43,8 @@ export function TaskArtifactsCard({
   onOpenArtifact,
   onTellBunny,
 }: TaskArtifactsCardProps) {
+  const [evidencesOpen, setEvidencesOpen] = useState(false);
+
   return (
     <div className="account-card">
       <div className="account-card-head">
@@ -56,32 +67,41 @@ export function TaskArtifactsCard({
                   return (
                     <div key={ref.id} className="provider-item">
                       <div className="provider-item-head">
-                        <FileText size={14} />
-                        <strong className="truncate">{title}</strong>
+                        <FileText
+                          className="size-3.5 shrink-0 text-muted-foreground"
+                          aria-hidden="true"
+                        />
+                        <strong className="truncate text-sm text-foreground">
+                          {title}
+                        </strong>
                         {fileStatus === 'missing' && (
-                          <span className="provider-badge ml-auto">
+                          <Badge variant="destructive" className="ml-auto">
                             文件已失效
-                          </span>
+                          </Badge>
                         )}
                         {fileStatus === 'unavailable' && (
-                          <span className="provider-badge ml-auto">
+                          <Badge variant="warning" className="ml-auto">
                             不可访问
-                          </span>
+                          </Badge>
                         )}
                       </div>
                       {unavailable ? (
-                        <small>
+                        <span className="text-xs text-muted-foreground">
                           {libItem?.unavailableReason ||
                             '文件已移动、删除或超出授权范围。'}
-                        </small>
+                        </span>
                       ) : (
-                        libItem?.summary && <small>{libItem.summary}</small>
+                        libItem?.summary && (
+                          <span className="text-xs text-muted-foreground">
+                            {libItem.summary}
+                          </span>
+                        )
                       )}
                       <div className="account-actions">
                         {openAction.kind === 'miniapp' && (
-                          <button
-                            type="button"
-                            className="mini-btn primary-soft"
+                          <Button
+                            variant="secondary"
+                            size="sm"
                             aria-label={`用 ${openAction.app.name} 打开「${title}」继续改`}
                             onClick={() =>
                               onOpenArtifact
@@ -89,36 +109,47 @@ export function TaskArtifactsCard({
                                 : enter(openAction.app)
                             }
                           >
-                            用 {openAction.app.name} 打开继续改{' '}
-                            <ChevronRight size={13} />
-                          </button>
+                            <span>用 {openAction.app.name} 打开继续改</span>
+                            <ChevronRight
+                              className="size-3.5"
+                              aria-hidden="true"
+                            />
+                          </Button>
                         )}
                         {openAction.kind === 'link' && onOpenArtifact && (
-                          <button
-                            type="button"
-                            className="mini-btn primary-soft"
+                          <Button
+                            variant="secondary"
+                            size="sm"
                             aria-label={`打开链接「${title}」`}
                             onClick={() => void onOpenArtifact(ref.id, 'link')}
                           >
-                            打开链接 <ChevronRight size={13} />
-                          </button>
+                            <span>打开链接</span>
+                            <ChevronRight
+                              className="size-3.5"
+                              aria-hidden="true"
+                            />
+                          </Button>
                         )}
                         {openAction.kind === 'system' && onOpenArtifact && (
-                          <button
-                            type="button"
-                            className="mini-btn primary-soft"
+                          <Button
+                            variant="secondary"
+                            size="sm"
                             aria-label={`打开文件「${title}」`}
                             onClick={() =>
                               void onOpenArtifact(ref.id, 'system')
                             }
                           >
-                            打开文件 <ChevronRight size={13} />
-                          </button>
+                            <span>打开文件</span>
+                            <ChevronRight
+                              className="size-3.5"
+                              aria-hidden="true"
+                            />
+                          </Button>
                         )}
                         {onTellBunny && (
-                          <button
-                            type="button"
-                            className="mini-btn"
+                          <Button
+                            variant="ghost"
+                            size="sm"
                             aria-label={`将「${title}」交给 Bunny`}
                             onClick={() =>
                               onTellBunny(
@@ -127,7 +158,7 @@ export function TaskArtifactsCard({
                             }
                           >
                             交给 Bunny
-                          </button>
+                          </Button>
                         )}
                       </div>
                     </div>
@@ -137,31 +168,57 @@ export function TaskArtifactsCard({
             </div>
           )}
           {evidenceEntries.length > 0 && (
-            <details style={{ marginTop: 8 }}>
-              <summary className="account-hint" style={{ cursor: 'pointer' }}>
-                验证证据（{evidenceEntries.length}）
-              </summary>
-              <div className="provider-list" style={{ marginTop: 6 }}>
-                {evidenceEntries.map(({ ref, libItem, fileStatus }) => (
-                  <div key={ref.id} className="provider-item">
-                    <div className="provider-item-head">
-                      <FileText size={14} />
-                      <strong className="truncate">
-                        {libItem?.title ?? ref.title}
-                      </strong>
-                      <span className="provider-badge ml-auto">
-                        {fileStatus === 'missing'
-                          ? '已失效'
-                          : fileStatus === 'unavailable'
-                            ? '不可访问'
-                            : '证据'}
-                      </span>
+            <Collapsible
+              open={evidencesOpen}
+              onOpenChange={setEvidencesOpen}
+              className="mt-2"
+            >
+              <CollapsibleTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="w-full justify-start px-1 text-faint"
+                >
+                  <ChevronRight
+                    className={cn(
+                      'size-3.5 transition-transform',
+                      evidencesOpen && 'rotate-90',
+                    )}
+                    aria-hidden="true"
+                  />
+                  <span>验证证据（{evidenceEntries.length}）</span>
+                </Button>
+              </CollapsibleTrigger>
+              <CollapsibleContent className="mt-1.5">
+                <div className="provider-list">
+                  {evidenceEntries.map(({ ref, libItem, fileStatus }) => (
+                    <div key={ref.id} className="provider-item">
+                      <div className="provider-item-head">
+                        <FileText
+                          className="size-3.5 shrink-0 text-muted-foreground"
+                          aria-hidden="true"
+                        />
+                        <strong className="truncate text-sm text-foreground">
+                          {libItem?.title ?? ref.title}
+                        </strong>
+                        <Badge variant="secondary" className="ml-auto">
+                          {fileStatus === 'missing'
+                            ? '已失效'
+                            : fileStatus === 'unavailable'
+                              ? '不可访问'
+                              : '证据'}
+                        </Badge>
+                      </div>
+                      {libItem?.summary && (
+                        <span className="text-xs text-muted-foreground">
+                          {libItem.summary}
+                        </span>
+                      )}
                     </div>
-                    {libItem?.summary && <small>{libItem.summary}</small>}
-                  </div>
-                ))}
-              </div>
-            </details>
+                  ))}
+                </div>
+              </CollapsibleContent>
+            </Collapsible>
           )}
         </>
       )}

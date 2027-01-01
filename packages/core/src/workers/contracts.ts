@@ -539,3 +539,83 @@ export function isMutatingToolRequest(
 
   return false;
 }
+
+/**
+ * Canonical reasoning-effort levels accepted across Worker profiles, WorkerRouter, Swarm API/tools,
+ * and external adapters (WP-A3).
+ */
+export const VALID_WORKER_REASONING_EFFORTS = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+] as const;
+
+export type WorkerReasoningEffort =
+  (typeof VALID_WORKER_REASONING_EFFORTS)[number];
+
+const VALID_WORKER_REASONING_EFFORT_SET: ReadonlySet<string> = new Set(
+  VALID_WORKER_REASONING_EFFORTS,
+);
+
+/**
+ * Per-backend supported reasoning-effort subsets for the 5 retained external adapters.
+ */
+export const EXTERNAL_BACKEND_SUPPORTED_EFFORTS: Readonly<
+  Record<ExternalBackendId, readonly WorkerReasoningEffort[]>
+> = {
+  'acp:agy': ['minimal', 'low', 'medium', 'high', 'xhigh'],
+  'acp:gemini': ['minimal', 'low', 'medium', 'high'],
+  'acp:opencode': ['minimal', 'low', 'medium', 'high', 'xhigh'],
+  'native:claude-sdk': ['low', 'medium', 'high'],
+  'native:codex-app-server': ['minimal', 'low', 'medium', 'high', 'xhigh'],
+};
+
+const EXTERNAL_BACKEND_SUPPORTED_EFFORT_SETS: Readonly<
+  Record<ExternalBackendId, ReadonlySet<WorkerReasoningEffort>>
+> = {
+  'acp:agy': new Set(EXTERNAL_BACKEND_SUPPORTED_EFFORTS['acp:agy']),
+  'acp:gemini': new Set(EXTERNAL_BACKEND_SUPPORTED_EFFORTS['acp:gemini']),
+  'acp:opencode': new Set(EXTERNAL_BACKEND_SUPPORTED_EFFORTS['acp:opencode']),
+  'native:claude-sdk': new Set(
+    EXTERNAL_BACKEND_SUPPORTED_EFFORTS['native:claude-sdk'],
+  ),
+  'native:codex-app-server': new Set(
+    EXTERNAL_BACKEND_SUPPORTED_EFFORTS['native:codex-app-server'],
+  ),
+};
+
+/**
+ * Strict safe identifier patterns preventing CLI option injection (leading `-`) and
+ * whitespace/control/metacharacter smuggling across model & provider IDs.
+ */
+export const SAFE_PROVIDER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+export const SAFE_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,159}$/u;
+
+export function isValidProviderId(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && SAFE_PROVIDER_ID_RE.test(trimmed);
+}
+
+export function isValidModelId(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && SAFE_MODEL_ID_RE.test(trimmed);
+}
+
+export function normalizeReasoningEffort(
+  raw: string,
+): WorkerReasoningEffort | undefined {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed.startsWith('-')) return undefined;
+  return VALID_WORKER_REASONING_EFFORT_SET.has(trimmed)
+    ? (trimmed as WorkerReasoningEffort)
+    : undefined;
+}
+
+export function isEffortSupportedByExternalBackend(
+  backendId: ExternalBackendId,
+  effort: WorkerReasoningEffort,
+): boolean {
+  return EXTERNAL_BACKEND_SUPPORTED_EFFORT_SETS[backendId].has(effort);
+}

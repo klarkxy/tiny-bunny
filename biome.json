@@ -30,6 +30,27 @@
       "preset": "recommended"
     }
   },
+  "overrides": [
+    {
+      "includes": ["packages/renderer/src/features/**/*.tsx"],
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noRestrictedElements": {
+              "level": "error",
+              "options": {
+                "elements": {
+                  "button": "Use shadcn <Button> from @/components/ui/button instead of raw <button> in features/.",
+                  "select": "Use shadcn <Select> from @/components/ui/select instead of raw <select> in features/.",
+                  "details": "Use shadcn <Collapsible> from @/components/ui/collapsible instead of raw <details> in features/."
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "javascript": {
     "formatter": {
       "quoteStyle": "single",

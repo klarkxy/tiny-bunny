@@ -37,7 +37,22 @@ import {
   useState,
 } from 'react';
 import { ConfirmAlertDialog } from './components/ConfirmAlertDialog';
+import { Badge } from './components/ui/badge';
+import { Button } from './components/ui/button';
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectTrigger,
+  SelectValue,
+} from './components/ui/select';
 import { MotionSwitchPill } from './lib/motion';
+
+const PRESET_PLACEHOLDER_SENTINEL = '__preset_placeholder__';
+const EFFORT_DEFAULT_SENTINEL = '__effort_default__';
+const ADVISOR_NONE_SENTINEL = '__advisor_none__';
 
 const PROTOCOL_LABELS: Record<CliProviderProtocol, string> = {
   'openai-completions': 'OpenAI 兼容（对话）',
@@ -1276,17 +1291,18 @@ export function CliAccountPanel({
 
   return (
     <div className="account-center">
-      <div className="setting-action" style={{ marginTop: 0 }}>
-        <h3>账号与模型来源</h3>
-        <button
-          type="button"
-          className="mini-btn ml-auto"
+      <div className="tb-section-label">
+        <span>账号与模型来源</span>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="ml-auto"
           disabled={loading}
           onClick={() => void refreshAll({ preserveModelDraft: true })}
         >
-          <RefreshCw size={13} />
-          {loading ? '刷新中…' : '刷新'}
-        </button>
+          <RefreshCw className="size-3.5" aria-hidden="true" />
+          <span>{loading ? '刷新中…' : '刷新'}</span>
+        </Button>
       </div>
 
       {banner && (
@@ -1296,248 +1312,291 @@ export function CliAccountPanel({
           data-tone={banner.ok ? 'ok' : 'error'}
         >
           <span>{banner.text}</span>
-          <button
-            type="button"
-            className="icon-xs"
+          <Button
+            variant="ghost"
+            size="icon-xs"
             aria-label="关闭提示"
             onClick={() => setBanner(null)}
           >
-            <X size={12} />
-          </button>
+            <X className="size-3.5" aria-hidden="true" />
+          </Button>
         </div>
       )}
 
-      {/* 1. MiniMax 账号与凭据卡 */}
-      <div className="account-card">
-        <div className="account-card-head">
-          <strong>MiniMax 账号</strong>
-          {status && (
-            <fieldset
-              className="delivery-switch ml-auto"
-              aria-label="MiniMax 模型来源"
-            >
-              <button
-                type="button"
-                aria-pressed={status.minimax.source === 'token_plan'}
+      {/* 1 & 2. 模型来源分组（MiniMax 账号 + 自备密钥 + Codex 账号） */}
+      <div className="tb-rows">
+        <div className="tb-setting flex-col items-stretch gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-medium text-foreground">
+                MiniMax 账号
+              </div>
+              <div className="text-xs text-muted-foreground">
+                登录状态：
+                <b className="font-medium" data-tone={mmOAuth?.tone ?? 'muted'}>
+                  {mmOAuth?.text ?? '读取中…'}
+                </b>
+              </div>
+            </div>
+            {status && (
+              <fieldset className="tb-seg" aria-label="MiniMax 模型来源">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="tb-seg-btn"
+                  aria-pressed={status.minimax.source === 'token_plan'}
+                  disabled={accountBusy}
+                  onClick={() => void handleSwitchMiniMaxSource('token_plan')}
+                >
+                  {status.minimax.source === 'token_plan' && (
+                    <MotionSwitchPill
+                      layoutId={`${minimaxSourcePillId}-pill`}
+                    />
+                  )}
+                  <span className="motion-switch-label">套餐登录</span>
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="tb-seg-btn"
+                  aria-pressed={status.minimax.source === 'minimax_api_key'}
+                  disabled={accountBusy}
+                  onClick={() =>
+                    void handleSwitchMiniMaxSource('minimax_api_key')
+                  }
+                >
+                  {status.minimax.source === 'minimax_api_key' && (
+                    <MotionSwitchPill
+                      layoutId={`${minimaxSourcePillId}-pill`}
+                    />
+                  )}
+                  <span className="motion-switch-label">自备密钥</span>
+                </Button>
+              </fieldset>
+            )}
+          </div>
+
+          {status?.minimax.oauth.state === 'signed-in' ? (
+            <div className="account-actions">
+              <Button
+                variant="ghost"
+                size="sm"
                 disabled={accountBusy}
-                onClick={() => void handleSwitchMiniMaxSource('token_plan')}
+                onClick={() => void handleLogout('minimax')}
               >
-                {status.minimax.source === 'token_plan' && (
-                  <MotionSwitchPill layoutId={`${minimaxSourcePillId}-pill`} />
-                )}
-                <span className="motion-switch-label">套餐登录</span>
-              </button>
-              <button
-                type="button"
-                aria-pressed={status.minimax.source === 'minimax_api_key'}
+                <LogOut className="size-3.5" aria-hidden="true" />
+                <span>退出登录</span>
+              </Button>
+            </div>
+          ) : status?.minimax.oauth.state === 'authorizing' ? (
+            <div className="account-actions">
+              <Button
+                variant="secondary"
+                size="sm"
                 disabled={accountBusy}
                 onClick={() =>
-                  void handleSwitchMiniMaxSource('minimax_api_key')
+                  void handleCancelOAuth(
+                    'minimax',
+                    status.minimax.oauth.state === 'authorizing'
+                      ? status.minimax.oauth.attemptId
+                      : '',
+                  )
                 }
               >
-                {status.minimax.source === 'minimax_api_key' && (
-                  <MotionSwitchPill layoutId={`${minimaxSourcePillId}-pill`} />
-                )}
-                <span className="motion-switch-label">自备密钥</span>
-              </button>
-            </fieldset>
-          )}
-        </div>
-
-        <div className="account-row">
-          <small>
-            登录状态：
-            <b data-tone={mmOAuth?.tone ?? 'muted'}>
-              {mmOAuth?.text ?? '读取中…'}
-            </b>
-          </small>
-        </div>
-
-        {status?.minimax.oauth.state === 'signed-in' ? (
-          <div className="account-actions">
-            <button
-              type="button"
-              className="mini-btn"
-              disabled={accountBusy}
-              onClick={() => void handleLogout('minimax')}
-            >
-              <LogOut size={13} /> 退出登录
-            </button>
-          </div>
-        ) : status?.minimax.oauth.state === 'authorizing' ? (
-          <div className="account-actions">
-            <button
-              type="button"
-              className="mini-btn"
-              disabled={accountBusy}
-              onClick={() =>
-                void handleCancelOAuth(
-                  'minimax',
-                  status.minimax.oauth.state === 'authorizing'
-                    ? status.minimax.oauth.attemptId
-                    : '',
-                )
-              }
-            >
-              取消本次授权
-            </button>
-          </div>
-        ) : (
-          <div className="account-inline-controls">
-            <select
-              aria-label="MiniMax 区域"
-              value={mmRegion}
-              disabled={accountBusy}
-              onChange={(e) => setMmRegion(e.target.value as 'cn' | 'global')}
-            >
-              <option value="cn">国内版</option>
-              <option value="global">国际版</option>
-            </select>
-            <select
-              aria-label="MiniMax 登录方式"
-              value={mmInteraction}
-              disabled={accountBusy}
-              onChange={(e) =>
-                setMmInteraction(e.target.value as 'browser' | 'manual')
-              }
-            >
-              <option value="browser">浏览器登录</option>
-              <option value="manual">手动网页授权</option>
-            </select>
-            <button
-              type="button"
-              className="mini-btn primary-soft"
-              disabled={accountBusy}
-              onClick={() => void handleStartOAuth('minimax')}
-            >
-              <LogIn size={13} /> 登录
-            </button>
-          </div>
-        )}
-
-        <div className="account-divider" />
-
-        <div className="account-row">
-          <small>
-            自备密钥：
-            <b>
-              {status?.minimax.apiKeySource === 'saved'
-                ? '已保存本地密钥'
-                : status?.minimax.apiKeySource === 'environment'
-                  ? '环境变量生效中'
-                  : '未配置'}
-            </b>
-          </small>
-        </div>
-        {status?.minimax.apiKeySource === 'environment' && (
-          <p className="account-hint">
-            当前检测到系统环境变量密钥生效，删除本地密钥不会清除环境变量。
-          </p>
-        )}
-        <label className="account-check">
-          <input
-            type="checkbox"
-            checked={mmSaveAndUse}
-            disabled={accountBusy}
-            onChange={(e) => setMmSaveAndUse(e.target.checked)}
-          />
-          <span>录入后同时切换为自备密钥来源</span>
-        </label>
-        <div className="account-actions">
-          <button
-            type="button"
-            className="mini-btn primary-soft"
-            disabled={accountBusy}
-            onClick={() => void handleEditMiniMaxKey()}
-          >
-            <KeyRound size={13} />
-            {status?.minimax.apiKeySource === 'saved'
-              ? '更新密钥'
-              : '安全录入密钥'}
-          </button>
-          {status?.minimax.apiKeySource === 'saved' && (
-            <button
-              type="button"
-              className="mini-btn"
-              disabled={accountBusy}
-              onClick={() => void handleRemoveMiniMaxKey()}
-            >
-              <Trash2 size={13} /> 删除密钥
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* 2. Codex 独立授权状态卡 */}
-      <div className="account-card">
-        <div className="account-card-head">
-          <strong>Codex 账号授权</strong>
-          <small className="ml-auto" data-tone={codexOAuth?.tone ?? 'muted'}>
-            {codexOAuth?.text ?? '读取中…'}
-          </small>
-        </div>
-        <p className="account-hint">
-          独立账号授权，与自定义 OpenAI Responses 密钥互不影响。
-        </p>
-        <div className="account-actions">
-          {status?.codex.state === 'signed-in' ? (
-            <button
-              type="button"
-              className="mini-btn"
-              disabled={accountBusy}
-              onClick={() => void handleLogout('codex')}
-            >
-              <LogOut size={13} /> 断开连接
-            </button>
-          ) : status?.codex.state === 'authorizing' ? (
-            <button
-              type="button"
-              className="mini-btn"
-              disabled={accountBusy}
-              onClick={() =>
-                void handleCancelOAuth(
-                  'codex',
-                  status.codex.state === 'authorizing'
-                    ? status.codex.attemptId
-                    : '',
-                )
-              }
-            >
-              取消授权
-            </button>
+                取消本次授权
+              </Button>
+            </div>
           ) : (
-            <button
-              type="button"
-              className="mini-btn primary-soft"
-              disabled={accountBusy}
-              onClick={() => void handleStartOAuth('codex')}
-            >
-              <LogIn size={13} /> 连接 Codex
-            </button>
+            <div className="account-inline-controls">
+              <Select
+                value={mmRegion}
+                disabled={accountBusy}
+                onValueChange={(v) => setMmRegion(v as 'cn' | 'global')}
+              >
+                <SelectTrigger
+                  size="sm"
+                  aria-label="MiniMax 区域"
+                  className="w-28"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="cn">国内版</SelectItem>
+                  <SelectItem value="global">国际版</SelectItem>
+                </SelectContent>
+              </Select>
+              <Select
+                value={mmInteraction}
+                disabled={accountBusy}
+                onValueChange={(v) =>
+                  setMmInteraction(v as 'browser' | 'manual')
+                }
+              >
+                <SelectTrigger
+                  size="sm"
+                  aria-label="MiniMax 登录方式"
+                  className="w-36"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="browser">浏览器登录</SelectItem>
+                  <SelectItem value="manual">手动网页授权</SelectItem>
+                </SelectContent>
+              </Select>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={accountBusy}
+                onClick={() => void handleStartOAuth('minimax')}
+              >
+                <LogIn className="size-3.5" aria-hidden="true" />
+                <span>登录</span>
+              </Button>
+            </div>
           )}
+        </div>
+
+        <div className="tb-setting flex-col items-stretch gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-medium text-foreground">
+                MiniMax 自备密钥
+              </div>
+              <div className="text-xs text-muted-foreground">
+                {status?.minimax.apiKeySource === 'saved'
+                  ? '已保存本地密钥'
+                  : status?.minimax.apiKeySource === 'environment'
+                    ? '环境变量生效中'
+                    : '未配置'}
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={accountBusy}
+                onClick={() => void handleEditMiniMaxKey()}
+              >
+                <KeyRound className="size-3.5" aria-hidden="true" />
+                <span>
+                  {status?.minimax.apiKeySource === 'saved'
+                    ? '更新密钥'
+                    : '安全录入密钥'}
+                </span>
+              </Button>
+              {status?.minimax.apiKeySource === 'saved' && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                  disabled={accountBusy}
+                  onClick={() => void handleRemoveMiniMaxKey()}
+                >
+                  <Trash2 className="size-3.5" aria-hidden="true" />
+                  <span>删除密钥</span>
+                </Button>
+              )}
+            </div>
+          </div>
+          {status?.minimax.apiKeySource === 'environment' && (
+            <p className="account-hint">
+              当前检测到系统环境变量密钥生效，删除本地密钥不会清除环境变量。
+            </p>
+          )}
+          <label className="account-check">
+            <input
+              type="checkbox"
+              checked={mmSaveAndUse}
+              disabled={accountBusy}
+              onChange={(e) => setMmSaveAndUse(e.target.checked)}
+            />
+            <span>录入后同时切换为自备密钥来源</span>
+          </label>
+        </div>
+
+        <div className="tb-setting">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-medium text-foreground">
+                Codex 账号授权
+              </span>
+              <span
+                className="text-xs text-muted-foreground"
+                data-tone={codexOAuth?.tone ?? 'muted'}
+              >
+                {codexOAuth?.text ?? '读取中…'}
+              </span>
+            </div>
+            <div className="mt-0.5 text-xs text-muted-foreground">
+              独立账号授权，与自定义 OpenAI Responses 密钥互不影响。
+            </div>
+          </div>
+          <div className="shrink-0">
+            {status?.codex.state === 'signed-in' ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={accountBusy}
+                onClick={() => void handleLogout('codex')}
+              >
+                <LogOut className="size-3.5" aria-hidden="true" />
+                <span>断开连接</span>
+              </Button>
+            ) : status?.codex.state === 'authorizing' ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={accountBusy}
+                onClick={() =>
+                  void handleCancelOAuth(
+                    'codex',
+                    status.codex.state === 'authorizing'
+                      ? status.codex.attemptId
+                      : '',
+                  )
+                }
+              >
+                取消授权
+              </Button>
+            ) : (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={accountBusy}
+                onClick={() => void handleStartOAuth('codex')}
+              >
+                <LogIn className="size-3.5" aria-hidden="true" />
+                <span>连接 Codex</span>
+              </Button>
+            )}
+          </div>
         </div>
       </div>
 
       {/* 3. 四协议自定义模型来源管理 */}
-      <div className="account-card">
-        <div className="account-card-head">
-          <strong>自定义模型来源</strong>
-          <button
-            type="button"
-            className="mini-btn primary-soft ml-auto"
-            disabled={editorBusy}
-            onClick={openNewProviderEditor}
-          >
-            <Plus size={13} /> 添加来源
-          </button>
-        </div>
+      <div className="tb-section-label">
+        <span>自定义模型来源</span>
+        <Button
+          variant="secondary"
+          size="sm"
+          className="ml-auto"
+          disabled={editorBusy}
+          onClick={openNewProviderEditor}
+        >
+          <Plus className="size-3.5" aria-hidden="true" />
+          <span>添加来源</span>
+        </Button>
+      </div>
+
+      <div className="tb-card">
         <p className="account-hint">
           支持 OpenAI 对话、OpenAI Responses、Anthropic、Google Gemini
           四种协议；无 MiniMax 密钥时也可独立使用。
         </p>
 
         {providers.length === 0 ? (
-          <p className="account-hint">
+          <p className="account-hint text-faint">
             还没有自定义模型来源，点击「添加来源」即可配置。
           </p>
         ) : (
@@ -1548,55 +1607,67 @@ export function CliAccountPanel({
               return (
                 <div key={provider.id} className="provider-item">
                   <div className="provider-item-head">
-                    <strong className="truncate">{provider.name}</strong>
-                    <small className="provider-badge">
+                    <strong className="truncate text-sm text-foreground">
+                      {provider.name}
+                    </strong>
+                    <Badge variant="secondary">
                       {PROTOCOL_LABELS[provider.protocol]}
-                    </small>
-                    <small className="ml-auto">
+                    </Badge>
+                    <span className="ml-auto text-xs text-faint">
                       {provider.enabled ? '启用中' : '已停用'}
-                    </small>
+                    </span>
                   </div>
-                  <small className="truncate" title={provider.baseUrl}>
+                  <span
+                    className="truncate text-xs text-muted-foreground"
+                    title={provider.baseUrl}
+                  >
                     {provider.baseUrl} ·{' '}
                     {provider.keyConfigured ? '已配密钥' : '未配密钥'} ·{' '}
                     {provider.models.length} 个模型
-                  </small>
+                  </span>
                   {fb && (
-                    <small
-                      style={{ color: fb.ok ? 'var(--green)' : 'var(--rose)' }}
+                    <span
+                      className={
+                        fb.ok
+                          ? 'text-xs text-success'
+                          : 'text-xs text-destructive'
+                      }
                     >
                       {fb.text}
-                    </small>
+                    </span>
                   )}
                   <div className="account-actions">
-                    <button
-                      type="button"
-                      className="mini-btn"
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       disabled={editorBusy}
                       onClick={() => void handleToggleProviderEnabled(provider)}
                     >
                       {provider.enabled ? '停用' : '启用'}
-                    </button>
-                    <button
-                      type="button"
-                      className="mini-btn"
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       disabled={Boolean(testingProviderKey)}
                       onClick={() => void handleTestProvider(provider)}
                     >
-                      <ShieldCheck size={13} />
-                      {testingProviderKey === fbKey ? '测试中…' : '测通'}
-                    </button>
-                    <button
-                      type="button"
-                      className="mini-btn"
+                      <ShieldCheck className="size-3.5" aria-hidden="true" />
+                      <span>
+                        {testingProviderKey === fbKey ? '测试中…' : '测通'}
+                      </span>
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
                       disabled={editorBusy}
                       onClick={() => openEditProviderEditor(provider)}
                     >
                       编辑
-                    </button>
-                    <button
-                      type="button"
-                      className="mini-btn"
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                       disabled={editorBusy}
                       onClick={() =>
                         setConfirmDeleteTarget({
@@ -1607,7 +1678,7 @@ export function CliAccountPanel({
                       }
                     >
                       删除
-                    </button>
+                    </Button>
                   </div>
                 </div>
               );
@@ -1623,17 +1694,18 @@ export function CliAccountPanel({
                   ? '新增模型来源'
                   : `编辑「${editor.name}」`}
               </strong>
-              <button
-                type="button"
-                className="icon-xs ml-auto"
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                className="ml-auto"
                 aria-label="关闭编辑表单"
                 onClick={() => {
                   setEditor(null);
                   clearCandidateState();
                 }}
               >
-                <X size={13} />
-              </button>
+                <X className="size-3.5" aria-hidden="true" />
+              </Button>
             </div>
 
             {editor.staleConflict && (
@@ -1642,9 +1714,9 @@ export function CliAccountPanel({
                   该来源已在别处更新，当前表单版本已过期，请加载最新配置后再修改保存。
                 </span>
                 {editor.providerId && (
-                  <button
-                    type="button"
-                    className="mini-btn primary-soft"
+                  <Button
+                    variant="secondary"
+                    size="sm"
                     onClick={() => {
                       const latest = providers.find(
                         (p) => p.id === editor.providerId,
@@ -1658,36 +1730,51 @@ export function CliAccountPanel({
                     }}
                   >
                     加载最新配置
-                  </button>
+                  </Button>
                 )}
               </div>
             )}
 
             {editor.mode === 'new' && presets.length > 0 && (
-              <label>
-                快速预设
-                <select
-                  defaultValue=""
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs font-medium text-muted-foreground">
+                  快速预设
+                </span>
+                <Select
+                  value={PRESET_PLACEHOLDER_SENTINEL}
                   disabled={editorBusy || editor.staleConflict}
-                  onChange={(e) => {
-                    if (e.target.value) applyPreset(e.target.value);
+                  onValueChange={(next) => {
+                    if (next !== PRESET_PLACEHOLDER_SENTINEL) {
+                      applyPreset(next);
+                    }
                   }}
                 >
-                  <option value="">选择预设模板…</option>
-                  {presets.map((preset) => (
-                    <option key={preset.id} value={preset.id}>
-                      {preset.name}（{PROTOCOL_LABELS[preset.protocol]}）
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  <SelectTrigger
+                    size="sm"
+                    aria-label="快速预设"
+                    className="w-56"
+                  >
+                    <SelectValue placeholder="选择预设模板…" />
+                  </SelectTrigger>
+                  <SelectContent align="end">
+                    <SelectItem value={PRESET_PLACEHOLDER_SENTINEL} disabled>
+                      选择预设模板…
+                    </SelectItem>
+                    {presets.map((preset) => (
+                      <SelectItem key={preset.id} value={preset.id}>
+                        {preset.name}（{PROTOCOL_LABELS[preset.protocol]}）
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
             )}
 
-            <label>
-              来源名称
+            <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+              <span>来源名称</span>
               <input
                 type="text"
-                className="composer-input"
+                className="tb-input h-8 text-xs"
                 placeholder="例如 公司中转 / Claude 代理"
                 value={editor.name}
                 disabled={editorBusy || editor.staleConflict}
@@ -1699,13 +1786,15 @@ export function CliAccountPanel({
               />
             </label>
 
-            <label>
-              接口协议
-              <select
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-xs font-medium text-muted-foreground">
+                接口协议
+              </span>
+              <Select
                 value={editor.protocol}
                 disabled={editorBusy || editor.staleConflict}
-                onChange={(e) => {
-                  const protocol = e.target.value as CliProviderProtocol;
+                onValueChange={(next) => {
+                  const protocol = next as CliProviderProtocol;
                   clearCandidateState();
                   setEditor((prev) =>
                     prev
@@ -1714,19 +1803,24 @@ export function CliAccountPanel({
                   );
                 }}
               >
-                {ALL_PROTOCOLS.map((p) => (
-                  <option key={p} value={p}>
-                    {PROTOCOL_LABELS[p]}
-                  </option>
-                ))}
-              </select>
-            </label>
+                <SelectTrigger size="sm" aria-label="接口协议" className="w-56">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="end">
+                  {ALL_PROTOCOLS.map((p) => (
+                    <SelectItem key={p} value={p}>
+                      {PROTOCOL_LABELS[p]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
 
-            <label>
-              接口地址
+            <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+              <span>接口地址</span>
               <input
                 type="text"
-                className="composer-input"
+                className="tb-input h-8 text-xs"
                 placeholder="https://api.example.com/v1"
                 value={editor.baseUrl}
                 disabled={editorBusy || editor.staleConflict}
@@ -1743,40 +1837,43 @@ export function CliAccountPanel({
             </label>
 
             <div className="account-actions">
-              <button
-                type="button"
-                className="mini-btn"
+              <Button
+                variant="secondary"
+                size="sm"
                 disabled={editorBusy || editor.staleConflict}
                 onClick={() => void handleEditorCredential()}
               >
-                <KeyRound size={13} />
-                {editor.credentialEditId
-                  ? '已录入新密钥（重新录入）'
-                  : editor.keyConfigured
-                    ? '安全更换密钥（留空保留原密钥）'
-                    : '安全录入密钥'}
-              </button>
-              <button
-                type="button"
-                className="mini-btn"
+                <KeyRound className="size-3.5" aria-hidden="true" />
+                <span>
+                  {editor.credentialEditId
+                    ? '已录入新密钥（重新录入）'
+                    : editor.keyConfigured
+                      ? '安全更换密钥（留空保留原密钥）'
+                      : '安全录入密钥'}
+                </span>
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
                 disabled={
                   editorBusy || editor.staleConflict || !editor.baseUrl.trim()
                 }
                 onClick={() => void handleDiscoverModels()}
               >
                 拉取可用模型
-              </button>
+              </Button>
             </div>
 
             {candidate && candidate.models.length > 0 && (
               <div className="candidate-box">
                 <div className="account-card-head">
-                  <small>
+                  <span className="text-xs text-muted-foreground">
                     勾选要启用的候选模型（已选 {selectedCandidateIds.length}）
-                  </small>
-                  <button
-                    type="button"
-                    className="link ml-auto"
+                  </span>
+                  <Button
+                    variant="link"
+                    size="sm"
+                    className="ml-auto h-auto min-h-6"
                     onClick={() =>
                       setSelectedCandidateIds(
                         selectedCandidateIds.length === candidate.models.length
@@ -1788,7 +1885,7 @@ export function CliAccountPanel({
                     {selectedCandidateIds.length === candidate.models.length
                       ? '清空'
                       : '全选'}
-                  </button>
+                  </Button>
                 </div>
                 <div className="candidate-list">
                   {candidate.models.map((item) => {
@@ -1814,9 +1911,9 @@ export function CliAccountPanel({
                   })}
                 </div>
                 <div className="account-actions">
-                  <button
-                    type="button"
-                    className="mini-btn primary-soft"
+                  <Button
+                    variant="primary"
+                    size="sm"
                     disabled={
                       editorBusy ||
                       editor.staleConflict ||
@@ -1824,8 +1921,9 @@ export function CliAccountPanel({
                     }
                     onClick={() => void handleSaveCandidate()}
                   >
-                    <Check size={13} /> 保存所选模型
-                  </button>
+                    <Check className="size-3.5" aria-hidden="true" />
+                    <span>保存所选模型</span>
+                  </Button>
                 </div>
               </div>
             )}
@@ -1836,9 +1934,9 @@ export function CliAccountPanel({
                   接口已连通，但未返回候选列表。请在下方填写模型名称后，点击「用已验证凭据保存」直接复用刚才录入的密钥。
                 </p>
                 <div className="account-actions">
-                  <button
-                    type="button"
-                    className="mini-btn primary-soft"
+                  <Button
+                    variant="primary"
+                    size="sm"
                     disabled={
                       editorBusy ||
                       editor.staleConflict ||
@@ -1848,17 +1946,18 @@ export function CliAccountPanel({
                       void handleSaveCandidate(manualEditorModelIds)
                     }
                   >
-                    <Check size={13} /> 用已验证凭据保存
-                  </button>
+                    <Check className="size-3.5" aria-hidden="true" />
+                    <span>用已验证凭据保存</span>
+                  </Button>
                 </div>
               </div>
             )}
 
-            <label>
-              手动模型列表
+            <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+              <span>手动模型列表</span>
               <input
                 type="text"
-                className="composer-input"
+                className="tb-input h-8 text-xs"
                 placeholder="逗号分隔，例如 gpt-4.1, o4-mini"
                 value={editor.modelsText}
                 disabled={editorBusy || editor.staleConflict}
@@ -1885,9 +1984,9 @@ export function CliAccountPanel({
             </label>
 
             <div className="account-actions justify-end">
-              <button
-                type="button"
-                className="mini-btn"
+              <Button
+                variant="ghost"
+                size="sm"
                 disabled={editorBusy}
                 onClick={() => {
                   setEditor(null);
@@ -1895,62 +1994,66 @@ export function CliAccountPanel({
                 }}
               >
                 取消
-              </button>
-              <button
-                type="button"
-                className="mini-btn primary-soft"
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
                 disabled={editorBusy || editor.staleConflict}
                 onClick={() => void handleSaveProvider()}
               >
                 {editorBusy ? '保存中…' : '保存来源'}
-              </button>
+              </Button>
             </div>
           </div>
         )}
       </div>
 
       {/* 4. 模型细项与独立顾问 */}
-      <div className="account-card">
-        <div className="account-card-head">
-          <strong>当前模型与思考细项</strong>
-          {activeConversationId && (
-            <fieldset className="delivery-switch ml-auto" aria-label="选模范围">
-              <button
-                type="button"
-                aria-pressed={modelScope === 'global'}
-                onClick={() => handleSwitchModelScope('global')}
-              >
-                {modelScope === 'global' && (
-                  <MotionSwitchPill layoutId={`${modelScopePillId}-pill`} />
-                )}
-                <span className="motion-switch-label">全局默认</span>
-              </button>
-              <button
-                type="button"
-                aria-pressed={modelScope === 'conversation'}
-                onClick={() => handleSwitchModelScope('conversation')}
-              >
-                {modelScope === 'conversation' && (
-                  <MotionSwitchPill layoutId={`${modelScopePillId}-pill`} />
-                )}
-                <span className="motion-switch-label">仅本页</span>
-              </button>
-            </fieldset>
-          )}
-        </div>
+      <div className="tb-section-label">
+        <span>当前模型与思考细项</span>
+        {activeConversationId && (
+          <fieldset className="tb-seg ml-auto" aria-label="选模范围">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="tb-seg-btn"
+              aria-pressed={modelScope === 'global'}
+              onClick={() => handleSwitchModelScope('global')}
+            >
+              {modelScope === 'global' && (
+                <MotionSwitchPill layoutId={`${modelScopePillId}-pill`} />
+              )}
+              <span className="motion-switch-label">全局默认</span>
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="tb-seg-btn"
+              aria-pressed={modelScope === 'conversation'}
+              onClick={() => handleSwitchModelScope('conversation')}
+            >
+              {modelScope === 'conversation' && (
+                <MotionSwitchPill layoutId={`${modelScopePillId}-pill`} />
+              )}
+              <span className="motion-switch-label">仅本页</span>
+            </Button>
+          </fieldset>
+        )}
+      </div>
 
+      <div className="tb-card">
         {modelsLoadError ? (
           <div className="account-banner" role="alert" data-tone="error">
             <span>{modelsLoadError}</span>
-            <button
-              type="button"
-              className="mini-btn"
+            <Button
+              variant="secondary"
+              size="sm"
               onClick={() =>
                 void loadModelsForScope(modelScope, { preserveDraft: false })
               }
             >
               重试
-            </button>
+            </Button>
           </div>
         ) : loadedScopeKey !== currentScopeKey ? (
           <p className="account-hint">正在读取当前范围的模型设置…</p>
@@ -1960,44 +2063,52 @@ export function CliAccountPanel({
           </p>
         ) : (
           <>
-            <label>
-              选择模型
-              <select
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-sm font-medium text-foreground">
+                选择模型
+              </span>
+              <Select
                 value={selectedModelKey}
                 disabled={applyingModel || loadedScopeKey !== currentScopeKey}
-                onChange={(e) => handleSelectModelKey(e.target.value)}
+                onValueChange={handleSelectModelKey}
               >
-                {groupedModels.map(([providerId, list]) => (
-                  <optgroup key={providerId} label={providerId}>
-                    {list.map((m) => {
-                      const tags: string[] = [];
-                      if (m.selected) tags.push('当前');
-                      if (m.favorite) tags.push('★');
-                      if (m.inputKinds?.includes('image')) tags.push('图');
-                      if (m.inputKinds?.includes('video')) tags.push('视');
-                      const ctx = formatContextLimit(m.contextLimit);
-                      if (ctx) tags.push(ctx);
-                      const suffix =
-                        tags.length > 0 ? ` · ${tags.join(' ')}` : '';
-                      return (
-                        <option
-                          key={encodeModelKey(m.providerId, m.modelId)}
-                          value={encodeModelKey(m.providerId, m.modelId)}
-                        >
-                          {m.displayName || m.modelId}
-                          {suffix}
-                        </option>
-                      );
-                    })}
-                  </optgroup>
-                ))}
-              </select>
-            </label>
+                <SelectTrigger aria-label="选择模型" className="w-56">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="end">
+                  {groupedModels.map(([providerId, list]) => (
+                    <SelectGroup key={providerId}>
+                      <SelectLabel>{providerId}</SelectLabel>
+                      {list.map((m) => {
+                        const tags: string[] = [];
+                        if (m.selected) tags.push('当前');
+                        if (m.favorite) tags.push('★');
+                        if (m.inputKinds?.includes('image')) tags.push('图');
+                        if (m.inputKinds?.includes('video')) tags.push('视');
+                        const ctx = formatContextLimit(m.contextLimit);
+                        if (ctx) tags.push(ctx);
+                        const suffix =
+                          tags.length > 0 ? ` · ${tags.join(' ')}` : '';
+                        const encoded = encodeModelKey(m.providerId, m.modelId);
+                        return (
+                          <SelectItem key={encoded} value={encoded}>
+                            {m.displayName || m.modelId}
+                            {suffix}
+                          </SelectItem>
+                        );
+                      })}
+                    </SelectGroup>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
 
             {selectedModel && (
-              <div className="account-row">
-                <small>
-                  {selectedModel.favorite && <Star size={12} />}
+              <div className="account-row text-xs text-muted-foreground">
+                {selectedModel.favorite && (
+                  <Star className="size-3.5 text-warning" aria-hidden="true" />
+                )}
+                <span>
                   支持能力：
                   {selectedModel.inputKinds?.length
                     ? selectedModel.inputKinds
@@ -2013,66 +2124,93 @@ export function CliAccountPanel({
                   {selectedModel.contextLimit
                     ? ` · 上限 ${formatContextLimit(selectedModel.contextLimit)}`
                     : ''}
-                </small>
+                </span>
               </div>
             )}
 
             {selectedModel?.variants && selectedModel.variants.length > 0 && (
-              <label>
-                思考档位
-                <select
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-sm text-foreground">思考档位</span>
+                <Select
                   value={variantChoice}
                   disabled={applyingModel}
-                  onChange={(e) => {
-                    setVariantChoice(e.target.value);
+                  onValueChange={(next) => {
+                    setVariantChoice(next);
                     modelDraftDirtyRef.current = true;
                   }}
                 >
-                  <option value="default">跟随默认</option>
-                  <option value="off">显式关闭思考</option>
-                  {selectedModel.variants
-                    .filter((v) => v.trim().length > 0)
-                    .map((v) => (
-                      <option key={v} value={v}>
-                        {v}
-                      </option>
-                    ))}
-                </select>
-              </label>
+                  <SelectTrigger
+                    size="sm"
+                    aria-label="思考档位"
+                    className="w-48"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent align="end">
+                    <SelectItem value="default">跟随默认</SelectItem>
+                    <SelectItem value="off">显式关闭思考</SelectItem>
+                    {selectedModel.variants
+                      .filter((v) => v.trim().length > 0)
+                      .map((v) => (
+                        <SelectItem key={v} value={v}>
+                          {v}
+                        </SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
+              </div>
             )}
 
             {selectedModel?.thinking &&
               selectedModel.thinking.efforts.length > 0 && (
-                <label>
-                  思考强度
-                  <select
-                    value={effortChoice}
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-sm text-foreground">思考强度</span>
+                  <Select
+                    value={effortChoice || EFFORT_DEFAULT_SENTINEL}
                     disabled={applyingModel}
-                    onChange={(e) => {
-                      setEffortChoice(e.target.value);
+                    onValueChange={(next) => {
+                      setEffortChoice(
+                        next === EFFORT_DEFAULT_SENTINEL ? '' : next,
+                      );
                       modelDraftDirtyRef.current = true;
                     }}
                   >
-                    <option value="">默认</option>
-                    {selectedModel.thinking.efforts.map((effort) => (
-                      <option key={effort} value={effort}>
-                        {effort}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                    <SelectTrigger
+                      size="sm"
+                      aria-label="思考强度"
+                      className="w-48"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent align="end">
+                      <SelectItem value={EFFORT_DEFAULT_SENTINEL}>
+                        默认
+                      </SelectItem>
+                      {selectedModel.thinking.efforts.map((effort) => (
+                        <SelectItem key={effort} value={effort}>
+                          {effort}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
               )}
 
             {typeof selectedModel?.contextLimit === 'number' && (
-              <label>
-                上下文上限
+              <div className="flex items-center justify-between gap-3">
+                <label
+                  htmlFor="cli-account-context-limit"
+                  className="text-sm text-foreground"
+                >
+                  上下文上限
+                </label>
                 <input
+                  id="cli-account-context-limit"
                   type="number"
                   min={MIN_CONTEXT_LIMIT}
                   max={selectedModel.contextLimit}
                   step={CONTEXT_LIMIT_STEP}
-                  className="composer-input"
-                  style={{ maxWidth: 132, marginLeft: 'auto' }}
+                  className="tb-input h-8 w-36 text-xs"
                   placeholder={`留空默认（≤ ${selectedModel.contextLimit}）`}
                   value={contextLimitDraft}
                   disabled={applyingModel}
@@ -2081,13 +2219,13 @@ export function CliAccountPanel({
                     modelDraftDirtyRef.current = true;
                   }}
                 />
-              </label>
+              </div>
             )}
 
             <div className="account-actions justify-end">
-              <button
-                type="button"
-                className="mini-btn primary-soft"
+              <Button
+                variant="secondary"
+                size="sm"
                 disabled={
                   applyingModel ||
                   !selectedModel ||
@@ -2097,7 +2235,7 @@ export function CliAccountPanel({
                 onClick={() => void handleApplyModel()}
               >
                 {applyingModel ? '应用中…' : '应用模型设置'}
-              </button>
+              </Button>
             </div>
           </>
         )}
@@ -2108,7 +2246,8 @@ export function CliAccountPanel({
 
             <div className="account-card-head">
               <strong>
-                <Sparkles size={14} /> 独立顾问模型
+                <Sparkles className="size-3.5" aria-hidden="true" />{' '}
+                独立顾问模型
               </strong>
               <input
                 type="checkbox"
@@ -2123,30 +2262,44 @@ export function CliAccountPanel({
               独立于主对话模型，负责在复杂任务时提供辅助建议。
             </p>
             {models.length > 0 && (
-              <label>
-                顾问模型
-                <select
-                  value={currentAdvisorKey}
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-sm text-foreground">顾问模型</span>
+                <Select
+                  value={currentAdvisorKey || ADVISOR_NONE_SENTINEL}
                   disabled={advisorBusy || !advisor.enabled}
-                  onChange={(e) =>
-                    void handleSelectAdvisorModel(e.target.value)
+                  onValueChange={(next) =>
+                    void handleSelectAdvisorModel(
+                      next === ADVISOR_NONE_SENTINEL ? '' : next,
+                    )
                   }
                 >
-                  <option value="">选择顾问模型…</option>
-                  {groupedModels.map(([providerId, list]) => (
-                    <optgroup key={providerId} label={providerId}>
-                      {list.map((m) => {
-                        const key = encodeModelKey(m.providerId, m.modelId);
-                        return (
-                          <option key={key} value={key}>
-                            {m.displayName || m.modelId}
-                          </option>
-                        );
-                      })}
-                    </optgroup>
-                  ))}
-                </select>
-              </label>
+                  <SelectTrigger
+                    size="sm"
+                    aria-label="顾问模型"
+                    className="w-56"
+                  >
+                    <SelectValue placeholder="选择顾问模型…" />
+                  </SelectTrigger>
+                  <SelectContent align="end">
+                    <SelectItem value={ADVISOR_NONE_SENTINEL}>
+                      选择顾问模型…
+                    </SelectItem>
+                    {groupedModels.map(([providerId, list]) => (
+                      <SelectGroup key={providerId}>
+                        <SelectLabel>{providerId}</SelectLabel>
+                        {list.map((m) => {
+                          const key = encodeModelKey(m.providerId, m.modelId);
+                          return (
+                            <SelectItem key={key} value={key}>
+                              {m.displayName || m.modelId}
+                            </SelectItem>
+                          );
+                        })}
+                      </SelectGroup>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
             )}
           </>
         )}

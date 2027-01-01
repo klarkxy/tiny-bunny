@@ -15,6 +15,7 @@ import type {
   FolderGrant,
 } from '@tiny-bunny/shared-contract';
 import {
+  ChevronRight,
   FolderPlus,
   Plus,
   RefreshCw,
@@ -27,7 +28,22 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmAlertDialog } from './components/ConfirmAlertDialog';
+import { Badge } from './components/ui/badge';
+import { Button } from './components/ui/button';
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from './components/ui/collapsible';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from './components/ui/select';
 import { useLatestRequest } from './hooks/useLatestRequest';
+import { cn } from './lib/utils';
 
 const VIOLATION_OP_LABELS: Record<CliSandboxViolation['operation'], string> = {
   delete_denied: '拦截删除',
@@ -785,20 +801,31 @@ export function CliSecurityPanel({
   const modeReady = !modeLoadError && Boolean(modeState);
   const isAdvancedModeSelected =
     modeState?.configured === 'acceptEdits' || modeState?.configured === 'off';
+  const [advancedModesOpen, setAdvancedModesOpen] = useState(
+    isAdvancedModeSelected,
+  );
+  const [violationsOpen, setViolationsOpen] = useState(false);
+
+  useEffect(() => {
+    if (isAdvancedModeSelected) {
+      setAdvancedModesOpen(true);
+    }
+  }, [isAdvancedModeSelected]);
 
   return (
     <div className="account-center">
-      <div className="setting-action" style={{ marginTop: 0 }}>
-        <h3>权限、规则与沙箱</h3>
-        <button
-          type="button"
-          className="mini-btn ml-auto"
+      <div className="tb-section-label">
+        <span>权限、规则与沙箱</span>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="ml-auto"
           disabled={loading}
           onClick={() => void refreshAll({ preserveSandboxDraft: true })}
         >
-          <RefreshCw size={13} />
-          {loading ? '刷新中…' : '刷新'}
-        </button>
+          <RefreshCw className="size-3.5" aria-hidden="true" />
+          <span>{loading ? '刷新中…' : '刷新'}</span>
+        </Button>
       </div>
 
       {banner && (
@@ -808,24 +835,24 @@ export function CliSecurityPanel({
           data-tone={banner.ok ? 'ok' : 'error'}
         >
           <span>{banner.text}</span>
-          <button
-            type="button"
-            className="icon-xs"
+          <Button
+            variant="ghost"
+            size="icon-xs"
             aria-label="关闭提示"
             onClick={() => setBanner(null)}
           >
-            <X size={12} />
-          </button>
+            <X className="size-3.5" aria-hidden="true" />
+          </Button>
         </div>
       )}
 
       {/* 1. 权限模式 */}
-      <div className="account-card">
+      <div className="tb-card">
         <div className="account-card-head">
           <strong>
-            <Shield size={14} /> 权限模式
+            <Shield className="size-3.5" aria-hidden="true" /> 权限模式
           </strong>
-          <small className="ml-auto">全局生效</small>
+          <span className="ml-auto text-xs text-faint">全局生效</span>
         </div>
 
         <p className="account-hint">
@@ -835,13 +862,13 @@ export function CliSecurityPanel({
         {modeLoadError ? (
           <div className="account-banner" role="alert" data-tone="error">
             <span>{modeLoadError}</span>
-            <button
-              type="button"
-              className="mini-btn"
+            <Button
+              variant="secondary"
+              size="sm"
               onClick={() => void loadPermissionMode()}
             >
               重试
-            </button>
+            </Button>
           </div>
         ) : !modeReady || !modeState ? (
           <p className="account-hint">正在读取权限模式…</p>
@@ -861,68 +888,96 @@ export function CliSecurityPanel({
               {COMMON_MODES.map((item) => {
                 const active = modeState.configured === item.id;
                 return (
-                  <button
+                  <Button
                     key={item.id}
-                    type="button"
-                    className="security-mode-item"
+                    variant="secondary"
+                    className="security-mode-item h-auto min-h-12 w-full flex-col items-start justify-center gap-0.5 px-3 py-2 text-left whitespace-normal aria-[pressed=true]:border-foreground aria-[pressed=true]:bg-card"
                     aria-pressed={active}
                     disabled={savingMode}
                     onClick={() => void handleSelectMode(item.id)}
                   >
-                    <strong>{item.label}</strong>
-                    <small>{item.desc}</small>
-                  </button>
+                    <strong className="text-sm text-foreground">
+                      {item.label}
+                    </strong>
+                    <span className="text-xs font-normal text-muted-foreground">
+                      {item.desc}
+                    </span>
+                  </Button>
                 );
               })}
             </div>
 
-            <details
-              className="security-advanced"
-              open={isAdvancedModeSelected}
+            <Collapsible
+              open={advancedModesOpen}
+              onOpenChange={setAdvancedModesOpen}
+              className="mt-1"
             >
-              <summary>高级模式（自动接受编辑 / 关闭自动拦截）</summary>
-              <div className="security-mode-grid">
-                {ADVANCED_MODES.map((item) => {
-                  const active = modeState.configured === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      className="security-mode-item"
-                      aria-pressed={active}
-                      disabled={savingMode}
-                      onClick={() => void handleSelectMode(item.id)}
-                    >
-                      <strong>{item.label}</strong>
-                      <small>{item.desc}</small>
-                    </button>
-                  );
-                })}
-              </div>
-            </details>
+              <CollapsibleTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="w-full justify-start px-1 text-faint"
+                >
+                  <ChevronRight
+                    className={cn(
+                      'size-3.5 transition-transform',
+                      advancedModesOpen && 'rotate-90',
+                    )}
+                    aria-hidden="true"
+                  />
+                  <span>高级模式（自动接受编辑 / 关闭自动拦截）</span>
+                </Button>
+              </CollapsibleTrigger>
+              <CollapsibleContent className="mt-1.5">
+                <div className="security-mode-grid">
+                  {ADVANCED_MODES.map((item) => {
+                    const active = modeState.configured === item.id;
+                    return (
+                      <Button
+                        key={item.id}
+                        variant="secondary"
+                        className="security-mode-item h-auto min-h-12 w-full flex-col items-start justify-center gap-0.5 px-3 py-2 text-left whitespace-normal aria-[pressed=true]:border-foreground aria-[pressed=true]:bg-card"
+                        aria-pressed={active}
+                        disabled={savingMode}
+                        onClick={() => void handleSelectMode(item.id)}
+                      >
+                        <strong className="text-sm text-foreground">
+                          {item.label}
+                        </strong>
+                        <span className="text-xs font-normal text-muted-foreground">
+                          {item.desc}
+                        </span>
+                      </Button>
+                    );
+                  })}
+                </div>
+              </CollapsibleContent>
+            </Collapsible>
           </>
         )}
       </div>
 
       {/* 2. 持久权限规则 */}
-      <div className="account-card">
+      <div className="tb-card">
         <div className="account-card-head">
           <strong>持久化权限规则</strong>
-          <button
-            type="button"
-            className="mini-btn primary-soft ml-auto"
+          <Button
+            variant="secondary"
+            size="sm"
+            className="ml-auto"
             disabled={ruleBusy}
             onClick={openCreateRuleEditor}
           >
-            <Plus size={13} /> 新增规则
-          </button>
+            <Plus className="size-3.5" aria-hidden="true" />
+            <span>新增规则</span>
+          </Button>
         </div>
         <p className="account-hint">
           审批卡片点击「始终允许」会自动记在这里；受管规则为只读，无法修改或删除。
         </p>
 
         {rulesData.rules.length === 0 ? (
-          <p className="account-hint">还没有持久化规则。</p>
+          <p className="account-hint text-faint">还没有持久化规则。</p>
         ) : (
           <div className="provider-list">
             {rulesData.rules.map((rule) => {
@@ -937,35 +992,39 @@ export function CliSecurityPanel({
                     <span className="rule-effect" data-effect={rule.effect}>
                       {EFFECT_LABELS[rule.effect]}
                     </span>
-                    <strong className="truncate">{rule.target.toolName}</strong>
-                    <small className="ml-auto">
+                    <strong className="truncate text-sm text-foreground">
+                      {rule.target.toolName}
+                    </strong>
+                    <span className="ml-auto text-xs text-faint">
                       {SOURCE_LABELS[rule.source]}
-                    </small>
+                    </span>
                   </div>
-                  <small className="truncate">
+                  <span className="truncate text-xs text-muted-foreground">
                     {folderLabel
                       ? `限定文件夹：@${folderLabel}`
                       : '适用范围：全部位置'}
                     {!rule.editable ? ' · 只读' : ''}
-                  </small>
+                  </span>
                   {rule.editable && (
                     <div className="account-actions">
-                      <button
-                        type="button"
-                        className="mini-btn"
+                      <Button
+                        variant="secondary"
+                        size="sm"
                         disabled={ruleBusy}
                         onClick={() => openEditRuleEditor(rule)}
                       >
                         编辑
-                      </button>
-                      <button
-                        type="button"
-                        className="mini-btn"
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                         disabled={ruleBusy}
                         onClick={() => setConfirmDeleteRuleId(rule.id)}
                       >
-                        <Trash2 size={12} /> 删除
-                      </button>
+                        <Trash2 className="size-3.5" aria-hidden="true" />
+                        <span>删除</span>
+                      </Button>
                     </div>
                   )}
                 </div>
@@ -980,23 +1039,24 @@ export function CliSecurityPanel({
               <strong>
                 {ruleEditor.mode === 'create' ? '新增权限规则' : '编辑权限规则'}
               </strong>
-              <button
-                type="button"
-                className="icon-xs ml-auto"
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                className="ml-auto"
                 aria-label="关闭规则表单"
                 onClick={() => setRuleEditor(null)}
               >
-                <X size={13} />
-              </button>
+                <X className="size-3.5" aria-hidden="true" />
+              </Button>
             </div>
 
             {ruleEditor.staleConflict && (
               <div className="account-banner" role="alert" data-tone="error">
                 <span>规则列表已在别处变更，请加载最新规则后再编辑。</span>
                 {ruleEditor.ruleId && (
-                  <button
-                    type="button"
-                    className="mini-btn primary-soft"
+                  <Button
+                    variant="secondary"
+                    size="sm"
                     onClick={() => {
                       const latest = rulesData.rules.find(
                         (r) => r.id === ruleEditor.ruleId,
@@ -1006,38 +1066,45 @@ export function CliSecurityPanel({
                     }}
                   >
                     加载最新规则
-                  </button>
+                  </Button>
                 )}
               </div>
             )}
 
-            <label>
-              规则动作
-              <select
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-xs font-medium text-muted-foreground">
+                规则动作
+              </span>
+              <Select
                 value={ruleEditor.effect}
                 disabled={ruleBusy || ruleEditor.staleConflict}
-                onChange={(e) =>
+                onValueChange={(next) =>
                   setRuleEditor((prev) =>
                     prev
                       ? {
                           ...prev,
-                          effect: e.target.value as CliPermissionRuleEffect,
+                          effect: next as CliPermissionRuleEffect,
                         }
                       : prev,
                   )
                 }
               >
-                <option value="allow">允许（直接放行）</option>
-                <option value="ask">询问（每次弹窗确认）</option>
-                <option value="deny">拒绝（禁止执行）</option>
-              </select>
-            </label>
+                <SelectTrigger size="sm" aria-label="规则动作" className="w-48">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="end">
+                  <SelectItem value="allow">允许（直接放行）</SelectItem>
+                  <SelectItem value="ask">询问（每次弹窗确认）</SelectItem>
+                  <SelectItem value="deny">拒绝（禁止执行）</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
 
-            <label>
-              工具名称
+            <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+              <span>工具名称</span>
               <input
                 type="text"
-                className="composer-input"
+                className="tb-input h-8 text-xs"
                 placeholder="例如 bash、write_file、edit_file"
                 value={ruleEditor.toolName}
                 disabled={ruleBusy || ruleEditor.staleConflict}
@@ -1049,17 +1116,19 @@ export function CliSecurityPanel({
               />
             </label>
 
-            <label>
-              限定范围
-              <select
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-xs font-medium text-muted-foreground">
+                限定范围
+              </span>
+              <Select
                 value={ruleEditor.targetKind}
                 disabled={ruleBusy || ruleEditor.staleConflict}
-                onChange={(e) =>
+                onValueChange={(next) =>
                   setRuleEditor((prev) =>
                     prev
                       ? {
                           ...prev,
-                          targetKind: e.target.value as 'tool' | 'folder',
+                          targetKind: next as 'tool' | 'folder',
                           folderId:
                             prev.folderId ||
                             authorizedFolders[0]?.folder.id ||
@@ -1069,31 +1138,54 @@ export function CliSecurityPanel({
                   )
                 }
               >
-                <option value="tool">全部位置</option>
-                <option value="folder">指定已授权文件夹</option>
-              </select>
-            </label>
+                <SelectTrigger size="sm" aria-label="限定范围" className="w-48">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="end">
+                  <SelectItem value="tool">全部位置</SelectItem>
+                  <SelectItem value="folder">指定已授权文件夹</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
 
             {ruleEditor.targetKind === 'folder' &&
               (authorizedFolders.length > 0 ? (
-                <label>
-                  已授权文件夹
-                  <select
-                    value={ruleEditor.folderId}
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    已授权文件夹
+                  </span>
+                  <Select
+                    value={
+                      ruleEditor.folderId ||
+                      authorizedFolders[0]?.folder.id ||
+                      ''
+                    }
                     disabled={ruleBusy || ruleEditor.staleConflict}
-                    onChange={(e) =>
+                    onValueChange={(next) =>
                       setRuleEditor((prev) =>
-                        prev ? { ...prev, folderId: e.target.value } : prev,
+                        prev ? { ...prev, folderId: next } : prev,
                       )
                     }
                   >
-                    {authorizedFolders.map((grant) => (
-                      <option key={grant.folder.id} value={grant.folder.id}>
-                        @{grant.folder.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                    <SelectTrigger
+                      size="sm"
+                      aria-label="已授权文件夹"
+                      className="w-48"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent align="end">
+                      {authorizedFolders.map((grant) => (
+                        <SelectItem
+                          key={grant.folder.id}
+                          value={grant.folder.id}
+                        >
+                          @{grant.folder.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
               ) : (
                 <p className="account-hint">
                   还没有已授权的文件夹，请先在下方授权文件夹后再按目录创建规则。
@@ -1101,17 +1193,17 @@ export function CliSecurityPanel({
               ))}
 
             <div className="account-actions justify-end">
-              <button
-                type="button"
-                className="mini-btn"
+              <Button
+                variant="ghost"
+                size="sm"
                 disabled={ruleBusy}
                 onClick={() => setRuleEditor(null)}
               >
                 取消
-              </button>
-              <button
-                type="button"
-                className="mini-btn primary-soft"
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
                 disabled={
                   ruleBusy ||
                   ruleEditor.staleConflict ||
@@ -1121,7 +1213,7 @@ export function CliSecurityPanel({
                 onClick={() => void handleSaveRule()}
               >
                 {ruleBusy ? '保存中…' : '保存规则'}
-              </button>
+              </Button>
             </div>
           </div>
         )}
@@ -1129,18 +1221,20 @@ export function CliSecurityPanel({
 
       {/* 3. 已授权文件夹（仅在未独立分组展示时显示） */}
       {showFolders && (
-        <div className="account-card">
+        <div className="tb-card">
           <div className="account-card-head">
             <strong>已授权文件夹</strong>
             {onChooseAndGrantFolder && (
-              <button
-                type="button"
-                className="mini-btn primary-soft ml-auto"
+              <Button
+                variant="secondary"
+                size="sm"
+                className="ml-auto"
                 disabled={folderBusy}
                 onClick={() => void handleAddFolder()}
               >
-                <FolderPlus size={13} /> 授权文件夹
-              </button>
+                <FolderPlus className="size-3.5" aria-hidden="true" />
+                <span>授权文件夹</span>
+              </Button>
             )}
           </div>
           {authorizedFolders.length === 0 ? (
@@ -1156,52 +1250,53 @@ export function CliSecurityPanel({
                 return (
                   <div className="provider-item" key={grant.folder.id}>
                     <div className="provider-item-head">
-                      <strong className="truncate">
+                      <strong className="truncate text-sm text-foreground">
                         @{grant.folder.name} · {shortTag}
                       </strong>
-                      <span className="provider-badge">
+                      <Badge variant="secondary">
                         {grant.access === 'read-write' ? '读写' : '只读'}
-                      </span>
-                      <small className="ml-auto">
+                      </Badge>
+                      <span className="ml-auto text-xs text-faint">
                         {grant.grantedAt.slice(0, 10)}
-                      </small>
+                      </span>
                     </div>
                     <div className="account-actions">
                       {onUpdateFolderAccess &&
                         (grant.access === 'read' ? (
-                          <button
-                            type="button"
-                            className="mini-btn"
+                          <Button
+                            variant="secondary"
+                            size="sm"
                             disabled={folderBusy}
                             onClick={() =>
                               setConfirmUpgradeFolderId(grant.folder.id)
                             }
                           >
                             升级为读写
-                          </button>
+                          </Button>
                         ) : (
-                          <button
-                            type="button"
-                            className="mini-btn"
+                          <Button
+                            variant="secondary"
+                            size="sm"
                             disabled={folderBusy}
                             onClick={() =>
                               void handleChangeFolderAccess(grant, 'read')
                             }
                           >
                             改为只读
-                          </button>
+                          </Button>
                         ))}
                       {onRevokeFolder && (
-                        <button
-                          type="button"
-                          className="mini-btn ml-auto"
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="ml-auto text-destructive hover:bg-destructive/10 hover:text-destructive"
                           disabled={folderBusy}
                           onClick={() =>
                             void handleRemoveFolder(grant.folder.id)
                           }
                         >
                           撤销
-                        </button>
+                        </Button>
                       )}
                     </div>
                   </div>
@@ -1213,33 +1308,37 @@ export function CliSecurityPanel({
       )}
 
       {/* 4. 跨平台诚实系统级沙箱 */}
-      <div className="account-card">
+      <div className="tb-card">
         <div className="account-card-head">
           <strong>系统级沙箱</strong>
           {sandboxStatus && (
-            <small
+            <span
               className="ml-auto sandbox-pill"
               data-state={sandboxStatus.state}
             >
               {sandboxStatus.state === 'enforced' ? (
                 <>
-                  <ShieldCheck size={12} /> 已生效（{sandboxStatus.backend}）
+                  <ShieldCheck className="size-3" aria-hidden="true" />
+                  <span>已生效（{sandboxStatus.backend}）</span>
                 </>
               ) : sandboxStatus.state === 'disabled' ? (
                 <>
-                  <ShieldOff size={12} /> 未开启
+                  <ShieldOff className="size-3" aria-hidden="true" />
+                  <span>未开启</span>
                 </>
               ) : (
                 <>
-                  <ShieldAlert size={12} />{' '}
-                  {sandboxStatus.state === 'unsupported'
-                    ? '当前系统不支持'
-                    : sandboxStatus.state === 'unavailable'
-                      ? '当前不可用'
-                      : '准备中'}
+                  <ShieldAlert className="size-3" aria-hidden="true" />
+                  <span>
+                    {sandboxStatus.state === 'unsupported'
+                      ? '当前系统不支持'
+                      : sandboxStatus.state === 'unavailable'
+                        ? '当前不可用'
+                        : '准备中'}
+                  </span>
                 </>
               )}
-            </small>
+            </span>
           )}
         </div>
         <p className="account-hint">
@@ -1283,31 +1382,42 @@ export function CliSecurityPanel({
               </span>
             </label>
 
-            <label>
-              文件访问范围
-              <select
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-sm text-foreground">文件访问范围</span>
+              <Select
                 value={sandboxDraft.fsMode}
                 disabled={savingSandbox}
-                onChange={(e) => {
+                onValueChange={(next) => {
                   sandboxDirtyRef.current = true;
-                  const fsMode = e.target.value as CliSandboxFilesystemMode;
+                  const fsMode = next as CliSandboxFilesystemMode;
                   setSandboxDraft((prev) =>
                     prev ? { ...prev, fsMode } : prev,
                   );
                 }}
               >
-                {FS_MODE_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+                <SelectTrigger
+                  size="sm"
+                  aria-label="文件访问范围"
+                  className="w-52"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="end">
+                  {FS_MODE_OPTIONS.map((opt) => (
+                    <SelectItem key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
 
             {authorizedFolders.length > 0 && (
               <>
                 <div className="sandbox-folder-group">
-                  <small>禁止读取的已授权文件夹</small>
+                  <span className="text-xs text-faint">
+                    禁止读取的已授权文件夹
+                  </span>
                   <div className="sandbox-folder-checks">
                     {authorizedFolders.map((grant) => (
                       <label
@@ -1333,7 +1443,9 @@ export function CliSecurityPanel({
                   </div>
                 </div>
                 <div className="sandbox-folder-group">
-                  <small>禁止写入的已授权文件夹</small>
+                  <span className="text-xs text-faint">
+                    禁止写入的已授权文件夹
+                  </span>
                   <div className="sandbox-folder-checks">
                     {authorizedFolders.map((grant) => (
                       <label
@@ -1361,29 +1473,34 @@ export function CliSecurityPanel({
               </>
             )}
 
-            <label>
-              网络策略
-              <select
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-sm text-foreground">网络策略</span>
+              <Select
                 value={sandboxDraft.networkMode}
                 disabled={savingSandbox}
-                onChange={(e) => {
+                onValueChange={(next) => {
                   sandboxDirtyRef.current = true;
-                  const networkMode = e.target.value as CliSandboxNetworkMode;
+                  const networkMode = next as CliSandboxNetworkMode;
                   setSandboxDraft((prev) =>
                     prev ? { ...prev, networkMode } : prev,
                   );
                 }}
               >
-                <option value="deny">拒绝外网访问</option>
-                <option value="allow_all">允许外网访问</option>
-              </select>
-            </label>
+                <SelectTrigger size="sm" aria-label="网络策略" className="w-52">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="end">
+                  <SelectItem value="deny">拒绝外网访问</SelectItem>
+                  <SelectItem value="allow_all">允许外网访问</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
 
-            <label>
-              禁止访问域名
+            <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+              <span>禁止访问域名</span>
               <input
                 type="text"
-                className="composer-input"
+                className="tb-input h-8 text-xs"
                 placeholder="逗号分隔，例如 example.com, localhost:8080, *.internal.local:8443"
                 value={sandboxDraft.deniedDomainsText}
                 disabled={savingSandbox}
@@ -1397,90 +1514,124 @@ export function CliSecurityPanel({
               />
             </label>
 
-            <label>
-              本机服务访问
-              <select
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-sm text-foreground">本机服务访问</span>
+              <Select
                 value={sandboxDraft.localAccess}
                 disabled={savingSandbox}
-                onChange={(e) => {
+                onValueChange={(next) => {
                   sandboxDirtyRef.current = true;
-                  const localAccess = e.target.value as 'open' | 'restricted';
+                  const localAccess = next as 'open' | 'restricted';
                   setSandboxDraft((prev) =>
                     prev ? { ...prev, localAccess } : prev,
                   );
                 }}
               >
-                <option value="restricted">受限（仅限必要本机服务）</option>
-                <option value="open">允许访问本机其他服务</option>
-              </select>
-            </label>
+                <SelectTrigger
+                  size="sm"
+                  aria-label="本机服务访问"
+                  className="w-52"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="end">
+                  <SelectItem value="restricted">
+                    受限（仅限必要本机服务）
+                  </SelectItem>
+                  <SelectItem value="open">允许访问本机其他服务</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
 
             <div className="account-actions justify-end">
-              <button
-                type="button"
-                className="mini-btn primary-soft"
+              <Button
+                variant="secondary"
+                size="sm"
                 disabled={savingSandbox}
                 onClick={() => void handleSaveSandbox()}
               >
                 {savingSandbox ? '保存中…' : '保存沙箱配置'}
-              </button>
+              </Button>
             </div>
           </>
         )}
 
         {cliBridges && (
-          <details
-            className="security-advanced"
-            onToggle={(e) => {
-              if (
-                e.currentTarget.open &&
-                !violationsLoaded &&
-                !violationsLoading
-              ) {
+          <Collapsible
+            open={violationsOpen}
+            onOpenChange={(open) => {
+              setViolationsOpen(open);
+              if (open && !violationsLoaded && !violationsLoading) {
                 void loadViolations();
               }
             }}
+            className="mt-1"
           >
-            <summary>
-              最近拦截记录{violationsLoaded ? `（${violations.length}）` : ''}
-            </summary>
-            <div className="candidate-box" style={{ marginTop: 6 }}>
-              <div className="account-card-head">
-                <small>仅展示脱敏类别与时间，不含本机路径</small>
-                <button
-                  type="button"
-                  className="mini-btn ml-auto"
-                  disabled={violationsLoading}
-                  onClick={() => void loadViolations()}
-                >
-                  <RefreshCw size={12} />{' '}
-                  {violationsLoading ? '刷新中…' : '刷新'}
-                </button>
-              </div>
-              {violationsError ? (
-                <small>{violationsError}</small>
-              ) : violations.length === 0 ? (
-                <small>暂无沙箱拦截记录。</small>
-              ) : (
-                <div className="provider-list">
-                  {violations.map((v) => (
-                    <div key={v.sequence} className="account-row">
-                      <span className="provider-badge">
-                        {VIOLATION_OP_LABELS[v.operation]}
-                      </span>
-                      <small>
-                        {VIOLATION_TARGET_LABELS[v.target]} ·{' '}
-                        {VIOLATION_SOURCE_LABELS[v.source]} ·{' '}
-                        {new Date(v.timestampMs).toLocaleTimeString('zh-CN', {
-                          hour12: false,
-                        })}
-                      </small>
-                    </div>
-                  ))}
+            <CollapsibleTrigger asChild>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="w-full justify-start px-1 text-faint"
+              >
+                <ChevronRight
+                  className={cn(
+                    'size-3.5 transition-transform',
+                    violationsOpen && 'rotate-90',
+                  )}
+                  aria-hidden="true"
+                />
+                <span>
+                  最近拦截记录
+                  {violationsLoaded ? `（${violations.length}）` : ''}
+                </span>
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="mt-1.5">
+              <div className="candidate-box">
+                <div className="account-card-head">
+                  <span className="text-xs text-muted-foreground">
+                    仅展示脱敏类别与时间，不含本机路径
+                  </span>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="ml-auto"
+                    disabled={violationsLoading}
+                    onClick={() => void loadViolations()}
+                  >
+                    <RefreshCw className="size-3.5" aria-hidden="true" />
+                    <span>{violationsLoading ? '刷新中…' : '刷新'}</span>
+                  </Button>
                 </div>
-              )}
-            </div>
-          </details>
+                {violationsError ? (
+                  <span className="text-xs text-destructive">
+                    {violationsError}
+                  </span>
+                ) : violations.length === 0 ? (
+                  <span className="text-xs text-muted-foreground">
+                    暂无沙箱拦截记录。
+                  </span>
+                ) : (
+                  <div className="provider-list">
+                    {violations.map((v) => (
+                      <div key={v.sequence} className="account-row">
+                        <Badge variant="secondary">
+                          {VIOLATION_OP_LABELS[v.operation]}
+                        </Badge>
+                        <span className="text-xs text-muted-foreground">
+                          {VIOLATION_TARGET_LABELS[v.target]} ·{' '}
+                          {VIOLATION_SOURCE_LABELS[v.source]} ·{' '}
+                          {new Date(v.timestampMs).toLocaleTimeString('zh-CN', {
+                            hour12: false,
+                          })}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </CollapsibleContent>
+          </Collapsible>
         )}
       </div>
 
