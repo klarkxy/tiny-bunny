@@ -106,18 +106,18 @@ export function RetainedWorktreesSection({
     <section
       data-section="retained-worktrees"
       data-testid="retained-worktrees-section"
-      className="flex flex-col gap-2 rounded-[12px] border border-border bg-background p-3"
+      className="flex flex-col gap-2 rounded-md border border-border bg-background p-3"
     >
       <div className="flex items-center gap-2">
         <GitBranch
-          className="size-4 shrink-0 text-primary"
+          className="size-4 shrink-0 text-muted-foreground"
           aria-hidden="true"
         />
-        <h4 className="m-0 text-[13px] font-semibold">
+        <h4 className="m-0 text-sm font-semibold text-foreground">
           保留的独立工作树 ({worktrees.length})
         </h4>
         <Button
-          size="xs"
+          size="sm"
           variant="ghost"
           className="ml-auto"
           disabled={loading || !bridge.listRetainedWorktrees}
@@ -125,14 +125,14 @@ export function RetainedWorktreesSection({
           onClick={() => void loadWorktrees()}
         >
           <RefreshCw
-            className={cn('size-3', loading && 'motion-safe:animate-spin')}
+            className={cn('size-3.5', loading && 'motion-safe:animate-spin')}
             aria-hidden="true"
           />
           <span>{loading ? '刷新中…' : '刷新'}</span>
         </Button>
       </div>
 
-      <p className="m-0 text-[11.5px] text-muted-foreground">
+      <p className="m-0 text-xs text-muted-foreground">
         蜂群成员终止或删除后，包含未提交改动或未合并提交的 Worktree
         会被安全保留在这里，避免意外丢失代码。
       </p>
@@ -163,7 +163,7 @@ export function RetainedWorktreesSection({
               <div
                 key={record.id}
                 data-retained-worktree-id={record.id}
-                className="flex flex-col gap-1.5 rounded-[9px] border border-border bg-card px-2.5 py-2 text-xs"
+                className="flex flex-col gap-1.5 rounded-sm border border-border bg-card px-3 py-2 text-xs"
               >
                 <div className="flex flex-wrap items-center gap-1.5">
                   <strong className="text-foreground">
@@ -192,11 +192,12 @@ export function RetainedWorktreesSection({
                   )}
                   {bridge.cleanupRetainedWorktree && (
                     <Button
-                      size="xs"
-                      variant={needsForce ? 'outline' : 'ghost'}
+                      size="sm"
+                      variant={needsForce ? 'destructive' : 'ghost'}
                       className={cn(
                         'ml-auto',
-                        needsForce && 'text-destructive hover:text-destructive',
+                        !needsForce &&
+                          'text-destructive hover:bg-destructive/10 hover:text-destructive',
                       )}
                       disabled={disabled}
                       data-testid={`cleanup-worktree-${record.id}`}
@@ -209,7 +210,7 @@ export function RetainedWorktreesSection({
                         }
                       }}
                     >
-                      <Trash2 className="size-3" aria-hidden="true" />
+                      <Trash2 className="size-3.5" aria-hidden="true" />
                       <span>
                         {isBusy
                           ? '清理中…'
@@ -223,7 +224,7 @@ export function RetainedWorktreesSection({
                   )}
                 </div>
 
-                <div className="flex flex-col gap-0.5 font-mono text-[11px] text-muted-foreground break-all">
+                <div className="flex flex-col gap-0.5 font-mono text-xs text-muted-foreground break-all">
                   {record.branch && (
                     <span className="text-foreground">
                       分支：{record.branch}
@@ -235,7 +236,7 @@ export function RetainedWorktreesSection({
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-faint">
                   <span>保留原因：{record.reason}</span>
                   <span>
                     保留时间：{record.retainedAt.slice(0, 16).replace('T', ' ')}
@@ -243,9 +244,9 @@ export function RetainedWorktreesSection({
                 </div>
 
                 {record.hasActiveOwner && (
-                  <div className="flex items-center gap-1.5 text-[11px] text-destructive">
+                  <div className="flex items-center gap-1.5 text-xs text-destructive">
                     <AlertTriangle
-                      className="size-3 shrink-0"
+                      className="size-3.5 shrink-0"
                       aria-hidden="true"
                     />
                     <span>仍有活跃进程占用此工作树，请等待退出后再清理。</span>
@@ -281,7 +282,7 @@ export function RetainedWorktreesSection({
                 {confirmForceTarget.inspectionFailed ? '（状态检查失败）' : ''}
                 。强制清理后这些本地改动将永久删除且不可恢复。
               </span>
-              <code className="rounded-[8px] border border-border bg-secondary/70 px-2 py-1 font-mono text-[11px] break-all text-foreground">
+              <code className="rounded-sm border border-border bg-secondary/70 px-2 py-1 font-mono text-xs break-all text-foreground">
                 {confirmForceTarget.worktreePath}
               </code>
             </span>

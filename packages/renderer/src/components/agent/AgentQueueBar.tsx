@@ -228,24 +228,25 @@ export function AgentQueueBar({
         >
           <Collapsible open={queueOpen} onOpenChange={setQueueOpen}>
             <CollapsibleTrigger asChild>
-              <button
+              <Button
                 ref={queueToggleRef}
-                type="button"
-                className="queue-strip-toggle"
+                variant="ghost"
+                size="sm"
+                className="queue-strip-toggle h-8 w-full justify-start rounded-none border-0 px-3 text-xs text-foreground"
                 aria-expanded={queueOpen}
               >
-                <ListOrdered size={14} aria-hidden="true" />
+                <ListOrdered className="size-3.5" aria-hidden="true" />
                 <strong>
                   排队中（
                   <AnimatedNumber value={queue.length} />）
                 </strong>
                 {busy && (
-                  <Badge variant="default" className="px-1.5 py-0 text-[10px]">
+                  <Badge variant="default" className="px-1.5 py-0 text-xs">
                     {deliveryMode === 'steer' ? '插话模式' : '按序发送'}
                   </Badge>
                 )}
                 {!queueOpen && headQueued && (
-                  <span className="queue-preview truncate">
+                  <span className="min-w-0 flex-1 truncate text-left font-normal text-muted-foreground">
                     {headQueued.text ||
                       (headQueued.attachments.length > 0
                         ? `${headQueued.attachments.length} 个附件`
@@ -254,12 +255,12 @@ export function AgentQueueBar({
                 )}
                 <span className="ml-auto flex items-center text-muted-foreground">
                   {queueOpen ? (
-                    <ChevronDown size={14} aria-hidden="true" />
+                    <ChevronDown className="size-3.5" aria-hidden="true" />
                   ) : (
-                    <ChevronUp size={14} aria-hidden="true" />
+                    <ChevronUp className="size-3.5" aria-hidden="true" />
                   )}
                 </span>
-              </button>
+              </Button>
             </CollapsibleTrigger>
 
             <CollapsibleContent forceMount>
@@ -296,7 +297,7 @@ export function AgentQueueBar({
                                 <textarea
                                   ref={queueEditInputRef}
                                   rows={2}
-                                  className="composer-input resize-none leading-snug"
+                                  className="tb-textarea flex-1 resize-none text-xs leading-snug"
                                   aria-label="编辑排队消息"
                                   value={editingQueueText}
                                   disabled={anyQueueBusy}
@@ -365,9 +366,9 @@ export function AgentQueueBar({
                                 >
                                   {onReorderQueued && (
                                     <>
-                                      <button
-                                        type="button"
-                                        className="icon-xs"
+                                      <Button
+                                        variant="ghost"
+                                        size="icon-xs"
                                         title="上移"
                                         aria-label="上移排队消息"
                                         disabled={anyQueueBusy || idx === 0}
@@ -375,11 +376,14 @@ export function AgentQueueBar({
                                           void moveQueueItem(idx, -1)
                                         }
                                       >
-                                        <ArrowUp size={13} aria-hidden="true" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="icon-xs"
+                                        <ArrowUp
+                                          className="size-3.5"
+                                          aria-hidden="true"
+                                        />
+                                      </Button>
+                                      <Button
+                                        variant="ghost"
+                                        size="icon-xs"
                                         title="下移"
                                         aria-label="下移排队消息"
                                         disabled={
@@ -391,14 +395,14 @@ export function AgentQueueBar({
                                         }
                                       >
                                         <ArrowDown
-                                          size={13}
+                                          className="size-3.5"
                                           aria-hidden="true"
                                         />
-                                      </button>
+                                      </Button>
                                     </>
                                   )}
                                   {onEditQueued && (
-                                    <button
+                                    <Button
                                       ref={(el) => {
                                         if (el)
                                           editButtonRefs.current.set(
@@ -410,8 +414,8 @@ export function AgentQueueBar({
                                             item.id,
                                           );
                                       }}
-                                      type="button"
-                                      className="icon-xs"
+                                      variant="ghost"
+                                      size="icon-xs"
                                       title="编辑"
                                       aria-label="编辑排队消息"
                                       disabled={anyQueueBusy}
@@ -420,11 +424,14 @@ export function AgentQueueBar({
                                         setEditingQueueText(item.text);
                                       }}
                                     >
-                                      <Pencil size={13} aria-hidden="true" />
-                                    </button>
+                                      <Pencil
+                                        className="size-3.5"
+                                        aria-hidden="true"
+                                      />
+                                    </Button>
                                   )}
                                   {onDeleteQueued && (
-                                    <button
+                                    <Button
                                       ref={(el) => {
                                         if (el)
                                           deleteButtonRefs.current.set(
@@ -436,8 +443,9 @@ export function AgentQueueBar({
                                             item.id,
                                           );
                                       }}
-                                      type="button"
-                                      className="icon-xs"
+                                      variant="ghost"
+                                      size="icon-xs"
+                                      className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                                       title="删除"
                                       aria-label="删除排队消息"
                                       disabled={anyQueueBusy}
@@ -445,8 +453,11 @@ export function AgentQueueBar({
                                         void removeQueueItem(item.id)
                                       }
                                     >
-                                      <Trash2 size={13} aria-hidden="true" />
-                                    </button>
+                                      <Trash2
+                                        className="size-3.5"
+                                        aria-hidden="true"
+                                      />
+                                    </Button>
                                   )}
                                 </span>
                               </>

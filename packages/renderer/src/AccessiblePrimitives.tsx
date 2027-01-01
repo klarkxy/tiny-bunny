@@ -87,7 +87,9 @@ export function AccessibleTabs<T extends string>({
             aria-selected={isSelected}
             aria-controls={resolvedPanelId}
             tabIndex={isSelected ? 0 : -1}
-            className={tabClassName}
+            className={
+              tabClassName ? `tb-tab-btn ${tabClassName}` : 'tb-tab-btn'
+            }
             onClick={() => onChange(item.value)}
             onKeyDown={(event) => handleKeyDown(event, index)}
           >
@@ -135,7 +137,7 @@ export function FilterChipGroup({
         <button
           key={item.id}
           type="button"
-          className={`mini-btn filter-chip${item.pressed ? ' primary-soft' : ''}`}
+          className="tb-chip"
           aria-pressed={item.pressed}
           aria-label={item.ariaLabel}
           disabled={item.disabled}
@@ -143,7 +145,7 @@ export function FilterChipGroup({
           onClick={item.onClick}
         >
           {item.pressed && (
-            <Check size={12} aria-hidden="true" className="filter-chip-check" />
+            <Check size={12} aria-hidden="true" className="shrink-0" />
           )}
           {item.label}
         </button>

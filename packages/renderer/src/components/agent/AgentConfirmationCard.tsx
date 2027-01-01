@@ -87,7 +87,7 @@ export function AgentConfirmationCard({
       transition={resolveTransition(MOTION_CARD_TRANSITION)}
     >
       <div className="flex flex-wrap items-center gap-1.5">
-        <small className="font-medium text-primary">
+        <small className="inline-flex items-center gap-1.5 text-xs font-medium text-primary">
           {card.kind === 'question' ? (
             <HelpCircle className="size-3.5" aria-hidden="true" />
           ) : risk === 'elevated' ? (
@@ -116,11 +116,11 @@ export function AgentConfirmationCard({
       </div>
 
       <div className="flex flex-col gap-1">
-        <h3 className="m-0 text-[15px] font-semibold text-foreground">
+        <h3 className="m-0 text-base font-semibold text-foreground">
           {card.action}
         </h3>
         {card.reason && (
-          <p className="text-xs leading-relaxed text-muted-foreground">
+          <p className="m-0 text-xs leading-relaxed text-muted-foreground">
             {card.reason}
           </p>
         )}
@@ -131,7 +131,7 @@ export function AgentConfirmationCard({
           as="div"
           data-slot="agent-confirmation-target"
           label="操作目标详情"
-          className="max-h-28 overflow-y-auto rounded-[10px] border border-border bg-secondary/70 px-2.5 py-1.5 font-mono text-[11.5px] leading-relaxed break-all whitespace-pre-wrap text-foreground"
+          className="max-h-28 overflow-y-auto rounded-sm border border-border bg-secondary/70 px-2.5 py-1.5 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap text-foreground"
         >
           {card.target}
         </ScrollableRegion>
@@ -142,7 +142,7 @@ export function AgentConfirmationCard({
           as="ul"
           data-slot="agent-confirmation-items"
           label="涉及项目列表"
-          className="m-0 flex max-h-36 flex-col gap-1 overflow-y-auto rounded-[10px] border border-border bg-background/70 px-2.5 py-2 text-xs text-foreground"
+          className="m-0 flex max-h-36 flex-col gap-1 overflow-y-auto rounded-sm border border-border bg-background/70 px-2.5 py-2 text-xs text-foreground"
         >
           {(() => {
             const seen = new Map<string, number>();
@@ -152,7 +152,7 @@ export function AgentConfirmationCard({
               return (
                 <li
                   key={count === 1 ? item : `${item}#${count}`}
-                  className="items-start font-mono text-[11.5px] leading-relaxed break-all whitespace-pre-wrap"
+                  className="items-start font-mono text-xs leading-relaxed break-all whitespace-pre-wrap"
                 >
                   {item}
                 </li>
@@ -163,9 +163,9 @@ export function AgentConfirmationCard({
       )}
 
       {card.kind === 'permission' ? (
-        <div className="actions mt-1">
+        <div className="mt-2 flex items-center justify-end gap-2">
           <Button
-            variant="outline"
+            variant="secondary"
             size="sm"
             disabled={submitting}
             onClick={() =>
@@ -195,9 +195,8 @@ export function AgentConfirmationCard({
             </Button>
           )}
           <Button
-            variant="default"
+            variant="primary"
             size="sm"
-            className="primary"
             disabled={submitting}
             onClick={() =>
               resolve('已仅允许这次', {
@@ -212,6 +211,7 @@ export function AgentConfirmationCard({
         </div>
       ) : (
         <form
+          className="flex flex-col gap-2"
           onChange={() => {
             setError('');
             setInvalidQuestionId(null);
@@ -291,33 +291,43 @@ export function AgentConfirmationCard({
                   if (el) fieldsetRefs.current.set(q.id, el);
                   else fieldsetRefs.current.delete(q.id);
                 }}
+                className="m-0 border-0 p-0 text-sm"
                 tabIndex={isInvalid ? -1 : undefined}
                 aria-invalid={isInvalid ? 'true' : undefined}
                 aria-describedby={isInvalid ? errorId : undefined}
               >
-                <legend id={legendId}>
+                <legend
+                  id={legendId}
+                  className="mb-1.5 text-xs font-medium text-muted-foreground"
+                >
                   {q.prompt}
                   {q.required ? '' : '（选填）'}
                 </legend>
                 {q.kind === 'text' ? (
                   <input
+                    className="tb-input"
                     name={q.id}
                     placeholder={q.placeholder}
                     required={q.required}
                     aria-labelledby={legendId}
                   />
                 ) : (
-                  q.options.map((o) => (
-                    <label key={o.id}>
-                      <input
-                        type={q.kind === 'single' ? 'radio' : 'checkbox'}
-                        name={q.id}
-                        value={o.label}
-                        required={q.kind === 'single' && q.required}
-                      />
-                      {o.label}
-                    </label>
-                  ))
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                    {q.options.map((o) => (
+                      <label
+                        key={o.id}
+                        className="inline-flex cursor-pointer items-center gap-1.5 text-sm text-foreground"
+                      >
+                        <input
+                          type={q.kind === 'single' ? 'radio' : 'checkbox'}
+                          name={q.id}
+                          value={o.label}
+                          required={q.kind === 'single' && q.required}
+                        />
+                        <span>{o.label}</span>
+                      </label>
+                    ))}
+                  </div>
                 )}
               </fieldset>
             );
@@ -326,16 +336,15 @@ export function AgentConfirmationCard({
             <p
               id={errorId}
               role="alert"
-              className="mt-1.5 text-xs text-destructive"
+              className="m-0 text-xs text-destructive"
             >
               {error}
             </p>
           )}
-          <div className="actions">
+          <div className="mt-1 flex items-center justify-end gap-2">
             <Button
-              variant="default"
+              variant="primary"
               size="sm"
-              className="primary"
               type="submit"
               disabled={submitting}
             >

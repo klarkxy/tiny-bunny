@@ -163,14 +163,19 @@ function runGitSafe(
   maxBuffer = 2 * 1024 * 1024,
 ): { readonly ok: boolean; readonly stdout: string } {
   try {
-    const stdout = execFileSync('git', args, {
-      cwd,
-      env: buildSanitizedGitEnv(),
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-      maxBuffer,
-    });
+    // WP-A3: Disable untrusted repo fsmonitor hooks on every git invocation.
+    const stdout = execFileSync(
+      'git',
+      ['-c', 'core.fsmonitor=false', ...args],
+      {
+        cwd,
+        env: buildSanitizedGitEnv(),
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        maxBuffer,
+      },
+    );
     return { ok: true, stdout };
   } catch {
     return { ok: false, stdout: '' };
@@ -261,12 +266,18 @@ function collectGitBinaryPaths(workspaceDir: string): Set<string> {
     'HEAD',
     '--numstat',
     '-z',
+    '--no-textconv',
     '--no-ext-diff',
   ]);
   const raw = numstat.ok
     ? numstat.stdout
-    : runGitSafe(workspaceDir, ['diff', '--numstat', '-z', '--no-ext-diff'])
-        .stdout;
+    : runGitSafe(workspaceDir, [
+        'diff',
+        '--numstat',
+        '-z',
+        '--no-textconv',
+        '--no-ext-diff',
+      ]).stdout;
   if (!raw) return binaryPaths;
 
   for (const part of raw.split('\0')) {
@@ -386,8 +397,23 @@ export function synthesizeFallbackWorktreeDiff(
       }
     } else {
       const diffArgs = hasHead
-        ? ['diff', 'HEAD', '--no-ext-diff', '--no-color', '--', safeRel]
-        : ['diff', '--no-ext-diff', '--no-color', '--', safeRel];
+        ? [
+            'diff',
+            'HEAD',
+            '--no-textconv',
+            '--no-ext-diff',
+            '--no-color',
+            '--',
+            safeRel,
+          ]
+        : [
+            'diff',
+            '--no-textconv',
+            '--no-ext-diff',
+            '--no-color',
+            '--',
+            safeRel,
+          ];
       const diffRes = runGitSafe(workspaceAbs, diffArgs);
       if (diffRes.ok && diffRes.stdout.trim()) {
         rawDiff = diffRes.stdout;
@@ -395,6 +421,7 @@ export function synthesizeFallbackWorktreeDiff(
         const cachedRes = runGitSafe(workspaceAbs, [
           'diff',
           '--cached',
+          '--no-textconv',
           '--no-ext-diff',
           '--no-color',
           '--',

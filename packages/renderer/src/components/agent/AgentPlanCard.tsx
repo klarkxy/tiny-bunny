@@ -11,6 +11,7 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { AnimatedNumber } from '@/components/AnimatedNumber';
 import { Badge, type BadgeProps } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import {
   Collapsible,
   CollapsibleContent,
@@ -214,7 +215,7 @@ export function AgentPlanCard({
     <>
       <div className="flex w-full items-center gap-2">
         <i className="task-dot" data-state={resolvedState} aria-hidden="true" />
-        <strong className="min-w-0 flex-1 truncate text-[13.5px] text-foreground">
+        <strong className="min-w-0 flex-1 truncate text-sm text-foreground">
           {resolvedTitle}
         </strong>
         {resolvedSpaceName && (
@@ -282,14 +283,14 @@ export function AgentPlanCard({
       )}
     >
       {onSelect ? (
-        <button
+        <Button
           ref={selectButtonRef}
-          type="button"
-          className="progress-card-btn flex w-full flex-col items-stretch rounded-none bg-transparent px-4 py-[13px] text-left text-foreground transition-colors"
+          variant="ghost"
+          className="h-auto w-full flex-col items-stretch rounded-none border-0 bg-transparent px-4 py-3 text-left font-normal whitespace-normal text-foreground"
           onClick={onSelect}
         >
           {headerContent}
-        </button>
+        </Button>
       ) : (
         <div>{headerContent}</div>
       )}
@@ -302,7 +303,7 @@ export function AgentPlanCard({
           <Collapsible open={stepsOpen} onOpenChange={setStepsOpen}>
             <CollapsibleTrigger
               type="button"
-              className="mt-1 flex h-7 min-h-7 w-full items-center justify-start gap-1.5 rounded-[8px] bg-secondary/60 px-2 py-1 text-xs text-muted-foreground hover:bg-secondary hover:text-foreground"
+              className="mt-1 flex h-7 min-h-7 w-full cursor-pointer items-center justify-start gap-1.5 rounded-sm bg-secondary/60 px-2 py-1 text-xs text-muted-foreground hover:bg-secondary hover:text-foreground"
             >
               <ChevronRight
                 className={cn(
@@ -326,7 +327,7 @@ export function AgentPlanCard({
                       key={step.id}
                       data-slot="agent-plan-step"
                       data-step-status={step.status}
-                      className="flex items-center gap-2 rounded-[7px] px-1.5 py-1 text-xs text-foreground"
+                      className="flex items-center gap-2 rounded-sm px-1.5 py-1 text-xs text-foreground"
                     >
                       <PlanStepIcon status={step.status} />
                       <span className="min-w-0 flex-1 truncate">
@@ -336,7 +337,7 @@ export function AgentPlanCard({
                           step.title
                         )}
                         {step.detail && (
-                          <span className="ml-1.5 text-[11px] text-muted-foreground">
+                          <span className="ml-1.5 text-xs text-faint">
                             {step.detail}
                           </span>
                         )}

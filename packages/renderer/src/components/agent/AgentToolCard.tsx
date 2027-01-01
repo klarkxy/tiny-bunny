@@ -123,14 +123,14 @@ export function AgentToolCard({
       data-slot="agent-tool-card"
       data-status={status}
       className={cn(
-        'overflow-hidden rounded-[11px] border border-border bg-card text-card-foreground',
+        'overflow-hidden rounded-md border border-border bg-card text-card-foreground',
         className,
       )}
     >
       <CollapsibleTrigger
         type="button"
         disabled={!hasDetails}
-        className="flex min-h-8 w-full items-center justify-start gap-2 rounded-none bg-transparent px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-secondary/70 hover:text-foreground disabled:cursor-default disabled:opacity-100"
+        className="flex min-h-8 w-full cursor-pointer items-center justify-start gap-2 rounded-none bg-transparent px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-secondary/70 hover:text-foreground disabled:cursor-default disabled:opacity-100"
       >
         {icon ?? (
           <Wrench
@@ -150,9 +150,7 @@ export function AgentToolCard({
           {status === 'running' ? <TextShimmer>{name}</TextShimmer> : name}
         </span>
         {meta && (
-          <span className="shrink-0 text-[11px] text-muted-foreground">
-            {meta}
-          </span>
+          <span className="shrink-0 text-xs text-muted-foreground">{meta}</span>
         )}
         <Badge variant={statusInfo.variant} className="shrink-0">
           <ToolStatusIcon status={status} />
@@ -170,23 +168,21 @@ export function AgentToolCard({
       </CollapsibleTrigger>
 
       {summary && !open && (
-        <div className="truncate border-t border-border/60 bg-background/50 px-2.5 py-1 text-[11px] text-muted-foreground">
+        <div className="truncate border-t border-border/60 bg-background/50 px-2.5 py-1 text-xs text-muted-foreground">
           {summary}
         </div>
       )}
 
       {hasDetails && (
         <CollapsibleContent className="flex flex-col gap-2 border-t border-border bg-background/60 p-2.5 text-xs">
-          {summary && <p className="text-muted-foreground">{summary}</p>}
+          {summary && <p className="m-0 text-muted-foreground">{summary}</p>}
           {input && (
             <div className="flex flex-col gap-1">
-              <span className="text-[11px] font-medium text-muted-foreground">
-                输入参数
-              </span>
+              <span className="text-xs font-medium text-faint">输入参数</span>
               <ScrollableRegion
                 as="pre"
                 label={`${name} 输入参数`}
-                className="max-h-36 overflow-auto rounded-[8px] border border-border bg-card px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-foreground"
+                className="m-0 max-h-36 overflow-auto rounded-sm border border-border bg-card px-2.5 py-2 font-mono text-xs leading-relaxed text-foreground"
               >
                 {input}
               </ScrollableRegion>
@@ -195,9 +191,7 @@ export function AgentToolCard({
           {output && (
             <div className="flex flex-col gap-1">
               {!outputAsReadonlyTextarea && (
-                <span className="text-[11px] font-medium text-muted-foreground">
-                  执行输出
-                </span>
+                <span className="text-xs font-medium text-faint">执行输出</span>
               )}
               {outputAsReadonlyTextarea ? (
                 <textarea
@@ -211,7 +205,7 @@ export function AgentToolCard({
                 <ScrollableRegion
                   as="pre"
                   label={outputAriaLabel ?? `${name} 执行输出`}
-                  className="max-h-48 overflow-auto rounded-[8px] border border-border bg-card px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-foreground"
+                  className="m-0 max-h-48 overflow-auto rounded-sm border border-border bg-card px-2.5 py-2 font-mono text-xs leading-relaxed text-foreground"
                 >
                   {output}
                 </ScrollableRegion>

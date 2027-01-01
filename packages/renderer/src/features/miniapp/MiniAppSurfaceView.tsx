@@ -5,6 +5,8 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import { MessageSquarePlus, RefreshCw } from 'lucide-react';
 import { memo } from 'react';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { MINIAPP_STATE_LABELS } from './MiniAppListView';
 
 export interface MiniAppSurfaceProps {
@@ -33,24 +35,33 @@ export const MiniAppSurface = memo(function MiniAppSurface({
     : board.library.find((i) => i.appId === app.id && i.kind !== 'link');
   const headerTitle = activeArtifact?.title ?? item?.title ?? app.name;
   return (
-    <aside className="paper" aria-label={app.name}>
-      <header>
-        <button type="button" className="mobile" onClick={back}>
+    <aside className="tb-side paper" aria-label={app.name}>
+      <header className="tb-side-head">
+        <Button
+          variant="ghost"
+          size="sm"
+          className="mobile hidden max-[756px]:inline-flex"
+          onClick={back}
+        >
           返回对话
-        </button>
-        <strong className="truncate">{headerTitle}</strong>
+        </Button>
+        <strong className="truncate text-sm text-foreground">
+          {headerTitle}
+        </strong>
         {activeArtifact?.spaceName && (
-          <span className="provider-badge">{activeArtifact.spaceName}</span>
+          <Badge variant="secondary">{activeArtifact.spaceName}</Badge>
         )}
-        <small className="ml-auto">{MINIAPP_STATE_LABELS[app.state]}</small>
+        <span className="ml-auto text-xs text-faint">
+          {MINIAPP_STATE_LABELS[app.state]}
+        </span>
       </header>
       <div className="pages">
         <div className="account-card miniapp-surface-card">
           <div className="account-card-head">
             <strong>{app.name}</strong>
-            <span className="provider-badge ml-auto">
+            <Badge variant="secondary" className="ml-auto">
               {MINIAPP_STATE_LABELS[app.state]}
-            </span>
+            </Badge>
           </div>
           {activeArtifact && (
             <p className="account-hint">
@@ -73,13 +84,14 @@ export const MiniAppSurface = memo(function MiniAppSurface({
               </div>
               {onRetryOpen && (
                 <div className="account-actions">
-                  <button
-                    type="button"
-                    className="mini-btn primary-soft"
+                  <Button
+                    variant="secondary"
+                    size="sm"
                     onClick={() => onRetryOpen(app.id)}
                   >
-                    <RefreshCw size={12} /> 重试打开
-                  </button>
+                    <RefreshCw className="size-3.5" aria-hidden="true" />
+                    <span>重试打开</span>
+                  </Button>
                 </div>
               )}
             </>
@@ -90,13 +102,13 @@ export const MiniAppSurface = memo(function MiniAppSurface({
               <p className="account-hint">小程序当前未运行。</p>
               {onRetryOpen && (
                 <div className="account-actions">
-                  <button
-                    type="button"
-                    className="mini-btn primary-soft"
+                  <Button
+                    variant="primary"
+                    size="sm"
                     onClick={() => onRetryOpen(app.id)}
                   >
                     打开小程序
-                  </button>
+                  </Button>
                 </div>
               )}
             </>
@@ -113,15 +125,19 @@ export const MiniAppSurface = memo(function MiniAppSurface({
               </p>
               {onTellBunny && (
                 <div className="account-actions">
-                  <button
-                    type="button"
-                    className="mini-btn"
+                  <Button
+                    variant="secondary"
+                    size="sm"
                     onClick={() =>
                       onTellBunny(`关于小程序「${app.name}」的后续事项：`)
                     }
                   >
-                    <MessageSquarePlus size={12} /> 交给 Bunny
-                  </button>
+                    <MessageSquarePlus
+                      className="size-3.5"
+                      aria-hidden="true"
+                    />
+                    <span>交给 Bunny</span>
+                  </Button>
                 </div>
               )}
             </>

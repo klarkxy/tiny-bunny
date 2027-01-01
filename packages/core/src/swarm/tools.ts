@@ -145,7 +145,9 @@ const SWARM_TOOL_SCHEMA = {
     },
     reasoning_effort: {
       type: 'string',
-      description: 'Optional reasoning effort token (e.g. low, medium, high).',
+      enum: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+      description:
+        'Optional reasoning effort level (minimal, low, medium, high, xhigh; trimmed per backend support).',
     },
     variant: {
       type: 'string',

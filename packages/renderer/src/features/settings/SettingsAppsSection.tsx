@@ -5,6 +5,7 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import { useCallback, useMemo, useState } from 'react';
 import { CliExtensionsPanel } from '@/CliExtensionsPanel';
+import { SettingRow } from '@/components/blocks';
 import { Switch } from '@/components/ui/switch';
 
 export interface SettingsAppsSectionProps {
@@ -51,52 +52,56 @@ export function SettingsAppsSection({
 
   return (
     <section data-testid="settings-section-apps">
-      <h3>小程序与插件</h3>
-      <p className="account-hint" style={{ marginTop: 4 }}>
+      <h4 className="tb-page-title">小程序与插件</h4>
+      <p className="tb-page-lead">
         统一管理已安装的小程序、插件市场、本地导入与外部工具（MCP）。
       </p>
 
       {cliExtensions ? (
-        <div style={{ marginTop: 10 }}>
-          <CliExtensionsPanel
-            cliExtensions={cliExtensions}
-            visible={visible}
-            mode="apps"
-            activeConversationId={activeConversationId}
-            onNotify={onNotify}
-            onExtensionsUpdated={onExtensionsUpdated}
-            onSkillsChanged={onSkillsChanged}
-            onOpenMiniApp={onOpenMiniApp}
-            onInstalledPluginIdsChange={handleInstalledPluginIdsChange}
-          />
-        </div>
+        <CliExtensionsPanel
+          cliExtensions={cliExtensions}
+          visible={visible}
+          mode="apps"
+          activeConversationId={activeConversationId}
+          onNotify={onNotify}
+          onExtensionsUpdated={onExtensionsUpdated}
+          onSkillsChanged={onSkillsChanged}
+          onOpenMiniApp={onOpenMiniApp}
+          onInstalledPluginIdsChange={handleInstalledPluginIdsChange}
+        />
       ) : standaloneConnections.length === 0 ? (
-        <p className="account-hint" style={{ marginTop: 8 }}>
-          尚未安装任何插件或小程序。
-        </p>
+        <div className="tb-card">
+          <p className="account-hint">尚未安装任何插件或小程序。</p>
+        </div>
       ) : null}
 
       {standaloneConnections.length > 0 && (
-        <div style={{ marginTop: 12 }}>
-          <small style={{ display: 'block', marginBottom: 4 }}>独立连接</small>
-          {standaloneConnections.map((c) => (
-            <div key={c.id} className="setting-action justify-between">
-              <label htmlFor={`standalone-conn-${c.id}`}>{c.name}</label>
-              <Switch
-                id={`standalone-conn-${c.id}`}
-                checked={c.enabled}
-                aria-label={c.name}
-                onCheckedChange={(checked) =>
-                  void onChange?.({
-                    kind: 'connection',
-                    id: c.id,
-                    enabled: checked,
-                  })
+        <>
+          <div className="tb-section-label">独立连接</div>
+          <div className="tb-rows">
+            {standaloneConnections.map((c) => (
+              <SettingRow
+                key={c.id}
+                label={c.name}
+                htmlFor={`standalone-conn-${c.id}`}
+                control={
+                  <Switch
+                    id={`standalone-conn-${c.id}`}
+                    checked={c.enabled}
+                    aria-label={c.name}
+                    onCheckedChange={(checked) =>
+                      void onChange?.({
+                        kind: 'connection',
+                        id: c.id,
+                        enabled: checked,
+                      })
+                    }
+                  />
                 }
               />
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        </>
       )}
     </section>
   );

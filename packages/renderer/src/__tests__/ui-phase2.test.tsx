@@ -3242,13 +3242,13 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
     });
     expect({
       tag: doc.activeElement?.tagName,
-      cls: doc.activeElement?.getAttribute('class'),
+      slot: doc.activeElement?.getAttribute('data-slot'),
       label: doc.activeElement?.getAttribute('aria-label'),
       secondConnected: secondDeleteBtn.isConnected,
       secondDisabled: secondDeleteBtn.disabled,
     }).toEqual({
       tag: 'BUTTON',
-      cls: 'icon-xs',
+      slot: 'button',
       label: '删除排队消息',
       secondConnected: true,
       secondDisabled: false,

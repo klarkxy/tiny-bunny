@@ -66,13 +66,16 @@ export const SwarmStrip = memo(function SwarmStrip({
           className="flex flex-wrap items-center gap-2 border-b border-border bg-secondary/75 px-3.5 py-2 text-xs text-foreground"
         >
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
-            <span className="inline-flex items-center gap-1.5 font-semibold text-primary">
-              <Users className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
+              <Users
+                className="size-3.5 shrink-0 text-muted-foreground"
+                aria-hidden="true"
+              />
               <span>
                 蜂群 <AnimatedNumber value={activeSwarms.length} />
               </span>
             </span>
-            <span className="inline-flex items-center gap-2 text-[11.5px] text-muted-foreground">
+            <span className="inline-flex items-center gap-2 text-xs text-muted-foreground">
               <span data-swarm-metric="working">
                 <AnimatedNumber value={workingCount} /> 运行
               </span>
@@ -87,10 +90,11 @@ export const SwarmStrip = memo(function SwarmStrip({
 
           <div className="ml-auto flex shrink-0 items-center gap-1.5">
             {totalPendingDecisions > 0 && (
-              <button
-                type="button"
+              <Button
+                variant="soft"
+                size="sm"
                 data-swarm-action="open-decisions"
-                className="min-h-6 rounded-full border border-warning/40 bg-accent px-2 py-0.5 text-[11px] font-semibold text-primary hover:bg-primary hover:text-primary-foreground"
+                className="h-6 min-h-6 rounded-full px-2 text-xs font-semibold"
                 onClick={() =>
                   onOpenSwarm({
                     swarmId: firstDecisionSwarm?.id,
@@ -102,11 +106,11 @@ export const SwarmStrip = memo(function SwarmStrip({
                 <span>
                   待审批 <AnimatedNumber value={totalPendingDecisions} />
                 </span>
-              </button>
+              </Button>
             )}
             <Button
-              size="xs"
-              variant="soft"
+              size="sm"
+              variant="ghost"
               data-swarm-action="open-panel"
               onClick={() =>
                 onOpenSwarm({
@@ -116,7 +120,7 @@ export const SwarmStrip = memo(function SwarmStrip({
               }
             >
               <span>查看</span>
-              <ChevronRight className="size-3" aria-hidden="true" />
+              <ChevronRight className="size-3.5" aria-hidden="true" />
             </Button>
           </div>
 

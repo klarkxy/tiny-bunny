@@ -28,6 +28,7 @@ import {
 } from '../process-manager.js';
 import {
   assertSafeExtraArgsForBackend,
+  assertValidModelSpecForBackend,
   BoundedLineSplitter,
   buildChildEnvHygienePatch,
   buildTimeoutAbortSignal,
@@ -951,6 +952,10 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
       this.backendId,
       request.target.extraArgs,
     );
+    const validatedModel = assertValidModelSpecForBackend(
+      this.backendId,
+      request.target.model,
+    );
     const workspaceAbs = path.resolve(request.workspaceDir);
     // Spawn the long-lived shared pooled daemon with a neutral non-worktree `cwd` so Windows
     // never holds a directory handle lock on Turn 1's transient worktree (#347 #6).
@@ -1064,16 +1069,14 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
       };
     });
 
-    const effectiveModel: WorkerEffectiveModel | undefined = request.target
-      .model?.modelId
-      ? {
-          providerId: request.target.model.providerId ?? 'openai',
-          modelId: request.target.model.modelId,
-          ...(request.target.model.effort
-            ? { effort: request.target.model.effort }
-            : {}),
-        }
-      : undefined;
+    const effectiveModel: WorkerEffectiveModel | undefined =
+      validatedModel?.modelId
+        ? {
+            providerId: validatedModel.providerId ?? 'openai',
+            modelId: validatedModel.modelId,
+            ...(validatedModel.effort ? { effort: validatedModel.effort } : {}),
+          }
+        : undefined;
 
     const observer: CodexTurnObserver = {
       runId: request.runId,
@@ -1608,8 +1611,8 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
               cwd: workspaceAbs,
               sandbox,
               approvalPolicy,
-              ...(request.target.model?.modelId
-                ? { model: request.target.model.modelId }
+              ...(validatedModel?.modelId
+                ? { model: validatedModel.modelId }
                 : {}),
             },
             turnAbort.signal,
@@ -1643,8 +1646,8 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
                 cwd: workspaceAbs,
                 sandbox,
                 approvalPolicy,
-                ...(request.target.model?.modelId
-                  ? { model: request.target.model.modelId }
+                ...(validatedModel?.modelId
+                  ? { model: validatedModel.modelId }
                   : {}),
               },
               turnAbort.signal,
@@ -1693,9 +1696,7 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
         safeEmitStream(hooks, {
           type: 'session.ready',
           sessionId: threadId,
-          ...(request.target.model?.modelId
-            ? { model: request.target.model.modelId }
-            : {}),
+          ...(validatedModel?.modelId ? { model: validatedModel.modelId } : {}),
         });
 
         // 2. Start turn with Codex app-server v2 `TurnStartParams` (`sandboxPolicy` object).
@@ -1712,11 +1713,11 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
             input: [{ type: 'text', text: request.prompt }],
             sandboxPolicy,
             approvalPolicy,
-            ...(request.target.model?.modelId
-              ? { model: request.target.model.modelId }
+            ...(validatedModel?.modelId
+              ? { model: validatedModel.modelId }
               : {}),
-            ...(request.target.model?.effort
-              ? { effort: request.target.model.effort }
+            ...(validatedModel?.effort
+              ? { effort: validatedModel.effort }
               : {}),
           },
           turnAbort.signal,
