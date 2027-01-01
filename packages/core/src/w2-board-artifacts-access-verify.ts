@@ -3040,6 +3040,67 @@ async function run(): Promise<void> {
       'Concurrent addLibraryItem write during async sync must NOT be overwritten by stale catalog snapshot',
     );
 
+    // Double-concurrency guard: a direct registerMiniAppArtifact write (catalogManaged = false)
+    // followed by a folderAuthVersion change during the same async catalog sync window must NOT
+    // reset the write-version baseline in the folderAuthVersion recheck loop or re-add the item
+    // to catalogManagedArtifactIds at commit time.
+    const doubleRaceFolder = path.join(tempRoot, 'double-race-folder');
+    mkdirSync(doubleRaceFolder, { recursive: true });
+    await restartedInternal.syncTasksFromLiveRuntime({
+      cliService: {
+        listSessions: async () => [],
+        listArtifacts: async () => {
+          activeRestartedServer.engine.registerMiniAppArtifact({
+            id: 'art-race-filler-002',
+            appId: 'direct-miniapp',
+            title: 'Direct MiniApp Across Auth Recheck',
+            pathOrUrl: reportFile,
+            workspaceDir,
+          });
+          activeRestartedServer.engine.grantFolder({
+            folder: {
+              id: 'folder-double-race',
+              name: 'double-race-folder',
+              kind: 'folder',
+            },
+            path: doubleRaceFolder,
+            access: 'read',
+          });
+          return {
+            artifacts: [reportRaceRow, ...raceFillerRows.slice(0, 5)],
+            hasMore: false,
+            indexing: false,
+            indexErrorCount: 0,
+            spaces: [{ id: 'space-alpha', name: 'Alpha Space' }],
+          };
+        },
+      },
+      bunnyAgentName: 'bunny',
+      bunnyMainSessionId: 'bunny-root-2',
+    });
+    const afterDoubleRaceLibrary = (
+      await httpReq(restartedServer, 'GET', '/v1/library')
+    ).json<LibraryItem[]>();
+    const doubleRaceItem = afterDoubleRaceLibrary.find(
+      (i) => i.id === 'art-race-filler-002',
+    );
+    assert.equal(
+      doubleRaceItem?.title,
+      'Direct MiniApp Across Auth Recheck',
+      'Direct registerMiniAppArtifact write followed by folderAuthVersion change during sync must NOT be overwritten by rechecked catalog snapshot',
+    );
+    assert.equal(doubleRaceItem?.source.kind, 'miniapp');
+    const managedIdsAfterDoubleRace = (
+      restartedServer.engine as unknown as {
+        catalogManagedArtifactIds: Set<string>;
+      }
+    ).catalogManagedArtifactIds;
+    assert.equal(
+      managedIdsAfterDoubleRace.has('art-race-filler-002'),
+      false,
+      'Direct registerMiniAppArtifact write followed by folderAuthVersion change must NOT be re-added to catalogManagedArtifactIds',
+    );
+
     // Concurrent MiniApp mutation during async revoke-folder revalidation:
     // revoking a folder must still transition all revoked artifacts to `unavailable` even when
     // recomputeArtifactsMiniAppOpenability runs mid-revalidation.

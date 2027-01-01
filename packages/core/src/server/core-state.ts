@@ -5525,15 +5525,17 @@ export class TinyBunnyCoreEngine {
 
         // If folder grants changed while async catalog pagination was in flight, immediately
         // revalidate fetched records against the latest authorized folder set before committing.
+        // Keep `writeVersionBeforeCatalog` fixed across recheck iterations so direct writes
+        // (e.g. `registerMiniAppArtifact` setting `catalogManaged: false`) that happened before a
+        // concurrent `folderAuthVersion` change are never overwritten or re-added to
+        // `catalogManagedArtifactIds` at commit time.
         let result = rawArtifactResult;
         let verifiedAuthVersion = authVersionBeforeCatalog;
-        let verifiedWriteVersion = writeVersionBeforeCatalog;
         while (
           result.supported &&
           this.folderAuthVersion !== verifiedAuthVersion
         ) {
           verifiedAuthVersion = this.folderAuthVersion;
-          verifiedWriteVersion = this.artifactWriteVersion;
           const latestAuthorized = this.getAuthorizedFolderPaths();
           const preparedRoots = await prepareArtifactBoundaryRoots(
             latestAuthorized,
@@ -5699,7 +5701,7 @@ export class TinyBunnyCoreEngine {
               if (
                 !result.recordsById.has(oldId) &&
                 (this.artifactWriteVersionById.get(oldId) ?? 0) <=
-                  verifiedWriteVersion
+                  writeVersionBeforeCatalog
               ) {
                 this.artifactRecordsById.delete(oldId);
                 this.catalogManagedArtifactIds.delete(oldId);
@@ -5719,7 +5721,7 @@ export class TinyBunnyCoreEngine {
           for (const record of result.records) {
             const id = record.item.id;
             const liveWriteVersion = this.artifactWriteVersionById.get(id) ?? 0;
-            if (liveWriteVersion > verifiedWriteVersion) {
+            if (liveWriteVersion > writeVersionBeforeCatalog) {
               // Preserve fresher direct/status writes (openArtifact, registerMiniAppArtifact,
               // addLibraryItem) that occurred while async catalog sync was yielded.
               const liveItem = existingLibraryById.get(id);
@@ -5788,7 +5790,7 @@ export class TinyBunnyCoreEngine {
               allowPrune &&
               previousManagedIds.has(existing.id) &&
               (this.artifactWriteVersionById.get(existing.id) ?? 0) <=
-                verifiedWriteVersion
+                writeVersionBeforeCatalog
             ) {
               continue;
             }
