@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -965,8 +965,35 @@ async function runLivePoisonedEnvCheck(electronBinary) {
       }).catch(() => undefined);
     }
     if (child && child.exitCode === null && child.signalCode === null) {
+      const resolveWindowsTaskkillPath = () => {
+        const raw =
+          Object.entries(process.env)
+            .find(([key]) => key.toLowerCase() === 'systemroot')?.[1]
+            ?.trim() || 'C:\\Windows';
+        const systemRoot =
+          /^[A-Za-z]:[\\/]/u.test(raw) && !/[\0\r\n]/u.test(raw)
+            ? path.win32.normalize(raw)
+            : 'C:\\Windows';
+        return path.win32.join(systemRoot, 'System32', 'taskkill.exe');
+      };
       const killTree = (sig) => {
-        if (process.platform !== 'win32' && child.pid) {
+        if (process.platform === 'win32' && child.pid) {
+          const result = spawnSync(
+            resolveWindowsTaskkillPath(),
+            ['/PID', String(child.pid), '/T', '/F'],
+            {
+              stdio: 'ignore',
+              windowsHide: true,
+              timeout: 10_000,
+            },
+          );
+          if (!result.error && result.status === 0) {
+            return;
+          }
+          console.warn(
+            `[verify-electron-isolation] taskkill.exe failed for PID ${child.pid} (status=${result.status ?? 'null'} signal=${result.signal ?? 'null'}${result.error ? ` error=${result.error.message}` : ''}); falling back to child.kill(${sig}), which may not terminate descendant Core processes.`,
+          );
+        } else if (process.platform !== 'win32' && child.pid) {
           try {
             process.kill(-child.pid, sig);
             return;
