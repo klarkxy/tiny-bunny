@@ -35,6 +35,8 @@
   --color-destructive-foreground: var(--on);
   --color-border: var(--line);
   --color-line-strong: var(--line-strong);
+  --color-control-border: var(--control-border);
+  --color-control-track: var(--control-track);
   --color-input: var(--line-strong);
   --color-ring: var(--highlight-color);
   --color-success: var(--green);
@@ -72,6 +74,8 @@
     --bubble: light-dark(#f0f1f3, #2c2c2e);
     --line: light-dark(#e5e6e8, #363638);
     --line-strong: light-dark(#cfd2d7, #49494d);
+    --control-border: light-dark(#737880, #8c8f96);
+    --control-track: light-dark(#737880, #8c8f96);
     --ink: light-dark(#232426, #e6e6e8);
     --muted: light-dark(#50545b, #bdbdc1);
     --faint: light-dark(#5c6168, #adadb4);
