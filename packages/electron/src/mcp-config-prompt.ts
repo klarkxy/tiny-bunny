@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type {
@@ -10,9 +10,19 @@ import type {
   CliMcpServerEdit,
   CliMcpTransport,
 } from '@tiny-bunny/shared-contract';
-import { BrowserWindow, session, shell } from 'electron';
+import { type BrowserWindow, shell } from 'electron';
 
 import { assertSafeElectronDataDir } from './core-manager.js';
+import {
+  buildPromptDocumentHtml,
+  buildPromptUrls,
+  escapeHtml,
+  hasControlChars,
+  isLoopbackHost,
+  openIsolatedPromptWindow,
+  SingleUseTtlStore,
+  safeInlineJson,
+} from './isolated-prompt-window.js';
 
 export type McpConfigSecretMode = 'keep' | 'merge' | 'replace' | 'clear';
 
@@ -61,13 +71,11 @@ interface StoredMcpConfigEntry {
   readonly mode: 'create' | 'update';
   readonly serverId?: string;
   readonly draft: ValidatedMcpConfigDraft;
-  readonly expiresAt: number;
 }
 
 interface StoredLocalPluginEntry {
   readonly directoryPath: string;
   readonly name: string;
-  readonly expiresAt: number;
 }
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
@@ -113,45 +121,7 @@ const PLUGIN_MANIFEST_CANDIDATES = [
 
 const MCP_PROMPT_SCHEME = 'tiny-bunny-mcp';
 const MCP_PROMPT_HOST = 'editor';
-const MCP_ENTRY_URL = `${MCP_PROMPT_SCHEME}://${MCP_PROMPT_HOST}/entry`;
-const MCP_SUBMIT_URL = `${MCP_PROMPT_SCHEME}://${MCP_PROMPT_HOST}/submit`;
-const MCP_CANCEL_URL = `${MCP_PROMPT_SCHEME}://${MCP_PROMPT_HOST}/cancel`;
-const MCP_OPEN_URL = `${MCP_PROMPT_SCHEME}://${MCP_PROMPT_HOST}/open-external`;
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function safeInlineJson(value: unknown): string {
-  return JSON.stringify(value)
-    .replace(/</g, '\\u003c')
-    .replace(/>/g, '\\u003e')
-    .replace(/\u2028/g, '\\u2028')
-    .replace(/\u2029/g, '\\u2029');
-}
-
-function hasControlChars(text: string): boolean {
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
-
-function isLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  return (
-    lower === '127.0.0.1' ||
-    lower === 'localhost' ||
-    lower === '[::1]' ||
-    lower === '::1'
-  );
-}
+const MCP_PROMPT_URLS = buildPromptUrls(MCP_PROMPT_SCHEME, MCP_PROMPT_HOST);
 
 export function assertSafeMcpRemoteUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
@@ -505,37 +475,12 @@ function buildMcpEditorHtml(
     ? `当前已保存键名（不回显值）：${meta.headerKeys.join('、')}`
     : '';
 
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src ${MCP_PROMPT_SCHEME}://${MCP_PROMPT_HOST};" />
-  <title>${escapeHtml(title)}</title>
-  <style>
-    :root {
-      color-scheme: light dark;
-      --paper: light-dark(#faf7f4, #161317);
-      --surface: light-dark(#ffffff, #1f1a20);
-      --alt: light-dark(#f3ece7, #282129);
-      --line: light-dark(#e6dce0, #3e333c);
-      --ink: light-dark(#2b2127, #f1e9ed);
-      --muted: light-dark(#74636e, #bdaab6);
-      --rose: light-dark(#a83862, #e58aaa);
-      --on: light-dark(#ffffff, #3f001c);
-      font: 13.5px/1.55 'Noto Sans SC', 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      background: var(--paper);
-      color: var(--ink);
-      padding: 18px 20px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-      user-select: none;
-    }
-    h1 { font-size: 16px; font-weight: 600; }
-    p.desc { font-size: 12px; color: var(--muted); }
+  return buildPromptDocumentHtml({
+    title,
+    nonce,
+    scheme: MCP_PROMPT_SCHEME,
+    host: MCP_PROMPT_HOST,
+    styles: `    p.desc { font-size: 12px; color: var(--muted); }
     form { display: flex; flex-direction: column; gap: 10px; }
     label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--ink); }
     label.field small { color: var(--muted); font-size: 11.5px; }
@@ -556,30 +501,8 @@ function buildMcpEditorHtml(
     textarea { resize: vertical; min-height: 62px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
     input:focus, select:focus, textarea:focus { border-color: var(--rose); }
     .section { display: flex; flex-direction: column; gap: 8px; padding: 10px 11px; border-radius: 11px; background: var(--alt); border: 1px solid var(--line); }
-    .hidden { display: none !important; }
-    .err { color: var(--rose); font-size: 12px; min-height: 18px; }
-    .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
-    button {
-      border: 1px solid var(--line);
-      background: var(--surface);
-      color: var(--ink);
-      border-radius: 9px;
-      padding: 7px 14px;
-      font-size: 13px;
-      cursor: pointer;
-    }
-    button:hover { background: var(--alt); }
-    button.primary {
-      background: var(--rose);
-      border-color: var(--rose);
-      color: var(--on);
-      font-weight: 600;
-    }
-    button.primary:disabled { opacity: 0.45; cursor: default; }
-  </style>
-</head>
-<body>
-  <h1>${escapeHtml(title)}</h1>
+    .hidden { display: none !important; }`,
+    bodyHtml: `  <h1>${escapeHtml(title)}</h1>
   <p class="desc">${
     isUpdate
       ? '敏感环境变量与请求头不会回显。默认保留原有敏感配置，仅在你明确选择「补充/覆盖」「完全替换」或「清空」时改动。'
@@ -674,9 +597,8 @@ function buildMcpEditorHtml(
       <button type="button" id="cancel-btn">取消</button>
       <button type="submit" class="primary" id="submit-btn">${isUpdate ? '确认更新' : '确认创建'}</button>
     </div>
-  </form>
-  <script nonce="${nonce}">
-    (() => {
+  </form>`,
+    script: `    (() => {
       const nonce = ${safeInlineJson(nonce)};
       const isUpdate = ${safeInlineJson(isUpdate)};
       const form = document.getElementById('mcp-form');
@@ -730,7 +652,7 @@ function buildMcpEditorHtml(
         submitBtn.disabled = true;
         cancelBtn.disabled = true;
         try {
-          await fetch(${JSON.stringify(MCP_CANCEL_URL)}, {
+          await fetch(${JSON.stringify(MCP_PROMPT_URLS.cancelUrl)}, {
             method: 'POST',
             headers: { 'X-Prompt-Nonce': nonce },
           });
@@ -769,7 +691,7 @@ function buildMcpEditorHtml(
             headersMode: headersModeSelect ? headersModeSelect.value : (isUpdate ? 'keep' : 'replace'),
             headersText: headersInput.value,
           };
-          const res = await fetch(${JSON.stringify(MCP_SUBMIT_URL)}, {
+          const res = await fetch(${JSON.stringify(MCP_PROMPT_URLS.submitUrl)}, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json; charset=utf-8',
@@ -793,10 +715,8 @@ function buildMcpEditorHtml(
       });
 
       nameInput.focus();
-    })();
-  </script>
-</body>
-</html>`;
+    })();`,
+  });
 }
 
 function buildMcpAuthPromptHtml(
@@ -807,42 +727,21 @@ function buildMcpAuthPromptHtml(
   const hostNote = params.authorizationHost
     ? `授权域名：${params.authorizationHost}`
     : '';
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src ${MCP_PROMPT_SCHEME}://${MCP_PROMPT_HOST};" />
-  <title>外部工具网页授权</title>
-  <style>
-    :root {
-      color-scheme: light dark;
-      --paper: light-dark(#faf7f4, #161317);
-      --surface: light-dark(#ffffff, #1f1a20);
-      --alt: light-dark(#f3ece7, #282129);
-      --line: light-dark(#e6dce0, #3e333c);
-      --ink: light-dark(#2b2127, #f1e9ed);
-      --muted: light-dark(#74636e, #bdaab6);
-      --rose: light-dark(#a83862, #e58aaa);
-      --on: light-dark(#ffffff, #3f001c);
-      font: 13.5px/1.55 'Noto Sans SC', 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { background: var(--paper); color: var(--ink); padding: 18px 20px; display: flex; flex-direction: column; gap: 11px; user-select: none; }
-    h1 { font-size: 16px; font-weight: 600; }
+  return buildPromptDocumentHtml({
+    title: '外部工具网页授权',
+    nonce,
+    scheme: MCP_PROMPT_SCHEME,
+    host: MCP_PROMPT_HOST,
+    styles: `    body { gap: 11px; }
     p { font-size: 12px; color: var(--muted); }
     .url-box { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; background: var(--alt); border: 1px solid var(--line); }
     .url-text { flex: 1; min-width: 0; font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
     input { width: 100%; padding: 8px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); font-size: 12.5px; outline: none; }
     input:focus { border-color: var(--rose); }
-    .err { color: var(--rose); font-size: 12px; min-height: 16px; }
-    .actions { display: flex; justify-content: flex-end; gap: 8px; }
-    button { border: 1px solid var(--line); background: var(--surface); color: var(--ink); border-radius: 9px; padding: 7px 13px; font-size: 13px; cursor: pointer; }
-    button:hover { background: var(--alt); }
-    button.primary { background: var(--rose); border-color: var(--rose); color: var(--on); font-weight: 600; }
-  </style>
-</head>
-<body>
-  <h1>授权外部工具「${escapeHtml(params.serverName)}」</h1>
+    .err { min-height: 16px; }
+    .actions { margin-top: 0; }
+    button { padding: 7px 13px; }`,
+    bodyHtml: `  <h1>授权外部工具「${escapeHtml(params.serverName)}」</h1>
   <p>请核对下方授权地址后在浏览器中完成登录。若网页未自动跳回，可将回调地址粘贴到下方输入框提交。${hostNote ? `（${escapeHtml(hostNote)}）` : ''}</p>
   <div class="url-box">
     <span class="url-text" title="${escapeHtml(safeUrl)}">${escapeHtml(safeUrl)}</span>
@@ -856,9 +755,8 @@ function buildMcpAuthPromptHtml(
       <button type="button" id="cancel-btn">取消授权</button>
       <button type="submit" class="primary" id="submit-btn">已完成网页授权</button>
     </div>
-  </form>
-  <script nonce="${nonce}">
-    (() => {
+  </form>`,
+    script: `    (() => {
       const nonce = ${safeInlineJson(nonce)};
       const safeUrl = ${safeInlineJson(safeUrl)};
       const copyBtn = document.getElementById('copy-btn');
@@ -883,7 +781,7 @@ function buildMcpAuthPromptHtml(
         errBox.textContent = '';
         openBtn.disabled = true;
         try {
-          const res = await fetch(${JSON.stringify(MCP_OPEN_URL)}, {
+          const res = await fetch(${JSON.stringify(MCP_PROMPT_URLS.openExternalUrl)}, {
             method: 'POST',
             headers: { 'X-Prompt-Nonce': nonce },
           });
@@ -901,7 +799,7 @@ function buildMcpAuthPromptHtml(
         if (busy) return;
         busy = true;
         try {
-          await fetch(${JSON.stringify(MCP_CANCEL_URL)}, {
+          await fetch(${JSON.stringify(MCP_PROMPT_URLS.cancelUrl)}, {
             method: 'POST',
             headers: { 'X-Prompt-Nonce': nonce },
           });
@@ -913,7 +811,7 @@ function buildMcpAuthPromptHtml(
         busy = true;
         errBox.textContent = '';
         try {
-          const res = await fetch(${JSON.stringify(MCP_SUBMIT_URL)}, {
+          const res = await fetch(${JSON.stringify(MCP_PROMPT_URLS.submitUrl)}, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-Prompt-Nonce': nonce },
             body: JSON.stringify({ callbackUrl: callbackInput.value }),
@@ -927,126 +825,29 @@ function buildMcpAuthPromptHtml(
           busy = false;
         }
       });
-    })();
-  </script>
-</body>
-</html>`;
+    })();`,
+  });
 }
 
 async function openIsolatedMcpEditorWindow(
   parent: BrowserWindow | null,
   initial: McpConfigPromptInitial,
 ): Promise<ValidatedMcpConfigDraft | undefined> {
-  const nonce = randomBytes(24).toString('hex');
-  const partition = `temp:tiny-bunny-mcp-${randomUUID()}`;
-  const editorSession = session.fromPartition(partition, { cache: false });
-  const html = buildMcpEditorHtml(initial, nonce);
-
-  return new Promise<ValidatedMcpConfigDraft | undefined>((resolve) => {
-    let settled = false;
-    let win: BrowserWindow | null = null;
-
-    const cleanupAndResolve = (value: ValidatedMcpConfigDraft | undefined) => {
-      if (settled) return;
-      settled = true;
-      try {
-        editorSession.protocol.unhandle(MCP_PROMPT_SCHEME);
-      } catch {
-        // Ignore if already unmounted.
-      }
-      void editorSession.clearStorageData().catch(() => undefined);
-      if (win && !win.isDestroyed()) {
-        try {
-          win.close();
-        } catch {
-          // Ignore close errors.
-        }
-      }
-      win = null;
-      resolve(value);
-    };
-
-    editorSession.protocol.handle(MCP_PROMPT_SCHEME, async (request) => {
-      const url = request.url;
-      if (request.method === 'GET' && url === MCP_ENTRY_URL) {
-        return new Response(html, {
-          status: 200,
-          headers: {
-            'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'no-store',
-          },
-        });
-      }
-
-      if (request.headers.get('x-prompt-nonce') !== nonce) {
-        return new Response('Forbidden', { status: 403 });
-      }
-
-      if (request.method === 'POST' && url === MCP_CANCEL_URL) {
-        queueMicrotask(() => cleanupAndResolve(undefined));
-        return new Response('cancelled', { status: 200 });
-      }
-
-      if (request.method === 'POST' && url === MCP_SUBMIT_URL) {
-        try {
-          const parsed = (await request.json()) as unknown;
-          const validated = validateSubmittedPayload(
-            parsed,
-            initial.mode,
-            initial.meta,
-          );
-          queueMicrotask(() => cleanupAndResolve(validated));
-          return new Response('ok', { status: 200 });
-        } catch (err) {
-          return new Response(
-            err instanceof Error ? err.message : '配置内容无效，请检查后重试。',
-            { status: 400 },
-          );
-        }
-      }
-
-      return new Response('Not Found', { status: 404 });
-    });
-
-    win = new BrowserWindow({
-      width: 520,
-      height: initial.mode === 'update' ? 610 : 540,
-      resizable: false,
-      minimizable: false,
-      maximizable: false,
-      fullscreenable: false,
-      modal: Boolean(parent && !parent.isDestroyed()),
-      parent: parent && !parent.isDestroyed() ? parent : undefined,
-      title:
-        initial.mode === 'update' ? '编辑外部工具配置' : '新增外部工具配置',
-      autoHideMenuBar: true,
-      show: false,
-      webPreferences: {
-        session: editorSession,
-        contextIsolation: true,
-        sandbox: true,
-        nodeIntegration: false,
-        webSecurity: true,
-        allowRunningInsecureContent: false,
-        spellcheck: false,
-      },
-    });
-
-    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    win.webContents.on('will-navigate', (event, targetUrl) => {
-      if (targetUrl !== MCP_ENTRY_URL) event.preventDefault();
-    });
-    win.webContents.on('will-redirect', (event, targetUrl) => {
-      if (targetUrl !== MCP_ENTRY_URL) event.preventDefault();
-    });
-    win.once('ready-to-show', () => {
-      if (win && !win.isDestroyed()) {
-        win.show();
-        win.focus();
-      }
-    });
-    win.once('closed', () => cleanupAndResolve(undefined));
-    void win.loadURL(MCP_ENTRY_URL).catch(() => cleanupAndResolve(undefined));
+  return openIsolatedPromptWindow<ValidatedMcpConfigDraft | undefined>({
+    parent,
+    scheme: MCP_PROMPT_SCHEME,
+    host: MCP_PROMPT_HOST,
+    partitionPrefix: 'tiny-bunny-mcp',
+    width: 520,
+    height: initial.mode === 'update' ? 610 : 540,
+    title: initial.mode === 'update' ? '编辑外部工具配置' : '新增外部工具配置',
+    cancelValue: undefined,
+    fallbackSubmitError: '配置内容无效，请检查后重试。',
+    buildHtml: (nonce) => buildMcpEditorHtml(initial, nonce),
+    onSubmit: (payload) => ({
+      ok: true,
+      value: validateSubmittedPayload(payload, initial.mode, initial.meta),
+    }),
   });
 }
 
@@ -1056,154 +857,69 @@ async function openIsolatedMcpAuthWindow(
   openExternalFn: (url: string) => Promise<void>,
 ): Promise<McpOAuthPromptOutcome> {
   const safeUrl = assertSafeMcpAuthUrl(params.authUrl);
-  const nonce = randomBytes(24).toString('hex');
-  const partition = `temp:tiny-bunny-mcp-auth-${randomUUID()}`;
-  const authSession = session.fromPartition(partition, { cache: false });
-  const html = buildMcpAuthPromptHtml(params, safeUrl, nonce);
-
-  return new Promise<McpOAuthPromptOutcome>((resolve) => {
-    let settled = false;
-    let win: BrowserWindow | null = null;
-
-    const cleanupAndResolve = (outcome: McpOAuthPromptOutcome) => {
-      if (settled) return;
-      settled = true;
+  return openIsolatedPromptWindow<McpOAuthPromptOutcome>({
+    parent,
+    scheme: MCP_PROMPT_SCHEME,
+    host: MCP_PROMPT_HOST,
+    partitionPrefix: 'tiny-bunny-mcp-auth',
+    width: 480,
+    height: 310,
+    title: `授权 ${params.serverName}`,
+    cancelValue: { action: 'cancel' },
+    fallbackSubmitError: '回调地址格式无效。',
+    buildHtml: (nonce) => buildMcpAuthPromptHtml(params, safeUrl, nonce),
+    onOpenExternal: async () => {
       try {
-        authSession.protocol.unhandle(MCP_PROMPT_SCHEME);
-      } catch {
-        // Ignore if already unmounted.
+        await openExternalFn(safeUrl);
+        return new Response('ok', { status: 200 });
+      } catch (err) {
+        return new Response(
+          err instanceof Error
+            ? `无法打开浏览器：${err.message}`
+            : '无法自动打开浏览器，请复制链接手动打开。',
+          { status: 500 },
+        );
       }
-      void authSession.clearStorageData().catch(() => undefined);
-      if (win && !win.isDestroyed()) {
-        try {
-          win.close();
-        } catch {
-          // Ignore close errors.
-        }
+    },
+    onSubmit: (payload) => {
+      const parsed = payload as { callbackUrl?: unknown } | null;
+      const rawCallback =
+        typeof parsed?.callbackUrl === 'string'
+          ? parsed.callbackUrl.trim()
+          : '';
+      if (!rawCallback) {
+        return { ok: true, value: { action: 'continue' } };
       }
-      win = null;
-      resolve(outcome);
-    };
-
-    authSession.protocol.handle(MCP_PROMPT_SCHEME, async (request) => {
-      const url = request.url;
-      if (request.method === 'GET' && url === MCP_ENTRY_URL) {
-        return new Response(html, {
-          status: 200,
-          headers: {
-            'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'no-store',
-          },
-        });
+      if (
+        rawCallback.length > MAX_CALLBACK_URL_LENGTH ||
+        hasControlChars(rawCallback)
+      ) {
+        return { ok: false, error: '回调地址格式无效。' };
       }
-      if (request.headers.get('x-prompt-nonce') !== nonce) {
-        return new Response('Forbidden', { status: 403 });
-      }
-      if (request.method === 'POST' && url === MCP_OPEN_URL) {
-        try {
-          await openExternalFn(safeUrl);
-          return new Response('ok', { status: 200 });
-        } catch (err) {
-          return new Response(
-            err instanceof Error
-              ? `无法打开浏览器：${err.message}`
-              : '无法自动打开浏览器，请复制链接手动打开。',
-            { status: 500 },
-          );
-        }
-      }
-      if (request.method === 'POST' && url === MCP_CANCEL_URL) {
-        queueMicrotask(() => cleanupAndResolve({ action: 'cancel' }));
-        return new Response('cancelled', { status: 200 });
-      }
-      if (request.method === 'POST' && url === MCP_SUBMIT_URL) {
-        try {
-          const parsed = (await request.json()) as { callbackUrl?: unknown };
-          const rawCallback =
-            typeof parsed?.callbackUrl === 'string'
-              ? parsed.callbackUrl.trim()
-              : '';
-          if (!rawCallback) {
-            queueMicrotask(() => cleanupAndResolve({ action: 'continue' }));
-            return new Response('ok', { status: 200 });
-          }
-          if (
-            rawCallback.length > MAX_CALLBACK_URL_LENGTH ||
-            hasControlChars(rawCallback)
-          ) {
-            return new Response('回调地址格式无效。', { status: 400 });
-          }
-          assertSafeMcpAuthUrl(rawCallback);
-          queueMicrotask(() =>
-            cleanupAndResolve({ action: 'complete', callbackUrl: rawCallback }),
-          );
-          return new Response('ok', { status: 200 });
-        } catch (err) {
-          return new Response(
-            err instanceof Error ? err.message : '回调地址格式无效。',
-            { status: 400 },
-          );
-        }
-      }
-      return new Response('Not Found', { status: 404 });
-    });
-
-    win = new BrowserWindow({
-      width: 480,
-      height: 310,
-      resizable: false,
-      minimizable: false,
-      maximizable: false,
-      fullscreenable: false,
-      modal: Boolean(parent && !parent.isDestroyed()),
-      parent: parent && !parent.isDestroyed() ? parent : undefined,
-      title: `授权 ${params.serverName}`,
-      autoHideMenuBar: true,
-      show: false,
-      webPreferences: {
-        session: authSession,
-        contextIsolation: true,
-        sandbox: true,
-        nodeIntegration: false,
-        webSecurity: true,
-        allowRunningInsecureContent: false,
-        spellcheck: false,
-      },
-    });
-
-    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    win.webContents.on('will-navigate', (event, targetUrl) => {
-      if (targetUrl !== MCP_ENTRY_URL) event.preventDefault();
-    });
-    win.webContents.on('will-redirect', (event, targetUrl) => {
-      if (targetUrl !== MCP_ENTRY_URL) event.preventDefault();
-    });
-    win.once('ready-to-show', () => {
-      if (win && !win.isDestroyed()) {
-        win.show();
-        win.focus();
-      }
-    });
-    win.once('closed', () => cleanupAndResolve({ action: 'cancel' }));
-    void win
-      .loadURL(MCP_ENTRY_URL)
-      .catch(() => cleanupAndResolve({ action: 'cancel' }));
+      assertSafeMcpAuthUrl(rawCallback);
+      return {
+        ok: true,
+        value: { action: 'complete', callbackUrl: rawCallback },
+      };
+    },
   });
 }
 
 export class MainMcpConfigManager {
   private readonly getParentWindow: () => BrowserWindow | null;
-  private readonly ttlMs: number;
   private readonly promptConfigImpl: (
     initial: McpConfigPromptInitial,
   ) => Promise<ValidatedMcpConfigDraft | undefined>;
   private readonly openExternalImpl: (url: string) => Promise<void>;
-  private readonly store = new Map<string, StoredMcpConfigEntry>();
+  private readonly store: SingleUseTtlStore<StoredMcpConfigEntry>;
   private promptInFlight = false;
 
   constructor(options: McpConfigManagerOptions) {
     this.getParentWindow = options.getParentWindow;
-    this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
+    this.store = new SingleUseTtlStore<StoredMcpConfigEntry>({
+      ttlMs: options.ttlMs ?? DEFAULT_TTL_MS,
+      maxEntries: MAX_STORED_ENTRIES,
+    });
     this.openExternalImpl =
       options.openExternal ??
       ((url: string) => shell.openExternal(assertSafeMcpAuthUrl(url)));
@@ -1211,17 +927,6 @@ export class MainMcpConfigManager {
       options.promptConfig ??
       ((initial) =>
         openIsolatedMcpEditorWindow(this.getParentWindow(), initial));
-  }
-
-  private pruneExpired(now = Date.now()): void {
-    for (const [id, entry] of this.store) {
-      if (entry.expiresAt <= now) this.store.delete(id);
-    }
-    while (this.store.size > MAX_STORED_ENTRIES) {
-      const oldestKey = this.store.keys().next().value;
-      if (!oldestKey) break;
-      this.store.delete(oldestKey);
-    }
   }
 
   async openExternalAuthUrl(rawUrl: string): Promise<void> {
@@ -1260,13 +965,11 @@ export class MainMcpConfigManager {
       const draft = await this.promptConfigImpl(initial);
       if (!draft) return undefined;
 
-      this.pruneExpired();
       const configEditId = `mcp-${randomUUID()}`;
       this.store.set(configEditId, {
         mode: initial.mode,
         ...(initial.meta ? { serverId: initial.meta.id } : {}),
         draft,
-        expiresAt: Date.now() + this.ttlMs,
       });
 
       return {
@@ -1291,10 +994,7 @@ export class MainMcpConfigManager {
     if (!trimmed) {
       throw new Error('缺少有效的外部工具配置凭据，请重新打开编辑窗口确认。');
     }
-    this.pruneExpired();
-    const entry = this.store.get(trimmed);
-    // Single-use: always delete on lookup attempt to prevent replay/probing.
-    this.store.delete(trimmed);
+    const entry = this.store.consume(trimmed);
     if (!entry) {
       throw new Error('外部工具配置已过期或已被使用，请重新打开编辑窗口确认。');
     }
@@ -1317,22 +1017,13 @@ export class MainMcpConfigManager {
  * Never exposes host paths to the Renderer.
  */
 export class MainLocalPluginSelectionStore {
-  private readonly ttlMs: number;
-  private readonly store = new Map<string, StoredLocalPluginEntry>();
+  private readonly store: SingleUseTtlStore<StoredLocalPluginEntry>;
 
   constructor(ttlMs = DEFAULT_TTL_MS) {
-    this.ttlMs = ttlMs;
-  }
-
-  private pruneExpired(now = Date.now()): void {
-    for (const [id, entry] of this.store) {
-      if (entry.expiresAt <= now) this.store.delete(id);
-    }
-    while (this.store.size > MAX_STORED_ENTRIES) {
-      const oldestKey = this.store.keys().next().value;
-      if (!oldestKey) break;
-      this.store.delete(oldestKey);
-    }
+    this.store = new SingleUseTtlStore<StoredLocalPluginEntry>({
+      ttlMs,
+      maxEntries: MAX_STORED_ENTRIES,
+    });
   }
 
   registerSelectedDirectory(
@@ -1386,13 +1077,11 @@ export class MainLocalPluginSelectionStore {
       );
     }
 
-    this.pruneExpired();
     const packageSelectionId = `plugsel-${randomUUID()}`;
     const name = path.basename(canonical) || 'local-plugin';
     this.store.set(packageSelectionId, {
       directoryPath: canonical,
       name,
-      expiresAt: Date.now() + this.ttlMs,
     });
     return { packageSelectionId, name };
   }
@@ -1402,9 +1091,7 @@ export class MainLocalPluginSelectionStore {
     if (!trimmed) {
       throw new Error('缺少有效的本地插件选择凭据，请重新选择目录。');
     }
-    this.pruneExpired();
-    const entry = this.store.get(trimmed);
-    this.store.delete(trimmed);
+    const entry = this.store.consume(trimmed);
     if (!entry) {
       throw new Error('本地插件目录选择已过期或已被使用，请重新选择目录。');
     }

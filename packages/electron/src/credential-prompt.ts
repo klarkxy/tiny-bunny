@@ -1,6 +1,16 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { CliProviderProtocol } from '@tiny-bunny/shared-contract';
-import { BrowserWindow, session, shell } from 'electron';
+import { type BrowserWindow, shell } from 'electron';
+
+import {
+  buildPromptDocumentHtml,
+  buildPromptUrls,
+  escapeHtml,
+  isLoopbackHost,
+  openIsolatedPromptWindow,
+  SingleUseTtlStore,
+  safeInlineJson,
+} from './isolated-prompt-window.js';
 
 export type CredentialEditTarget =
   | { readonly kind: 'minimax' }
@@ -37,7 +47,6 @@ export interface CredentialManagerOptions {
 interface StoredCredentialEntry {
   readonly secret: string;
   readonly targetSignature: string;
-  readonly expiresAt: number;
 }
 
 const DEFAULT_CREDENTIAL_TTL_MS = 5 * 60 * 1000;
@@ -52,27 +61,7 @@ const VALID_PROTOCOLS = new Set<CliProviderProtocol>([
 
 const PROMPT_SCHEME = 'tiny-bunny-prompt';
 const PROMPT_HOST = 'prompt';
-const PROMPT_ENTRY_URL = `${PROMPT_SCHEME}://${PROMPT_HOST}/entry`;
-const PROMPT_SUBMIT_URL = `${PROMPT_SCHEME}://${PROMPT_HOST}/submit`;
-const PROMPT_CANCEL_URL = `${PROMPT_SCHEME}://${PROMPT_HOST}/cancel`;
-const PROMPT_OPEN_URL = `${PROMPT_SCHEME}://${PROMPT_HOST}/open-external`;
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function safeInlineJson(value: unknown): string {
-  return JSON.stringify(value)
-    .replace(/</g, '\\u003c')
-    .replace(/>/g, '\\u003e')
-    .replace(/\u2028/g, '\\u2028')
-    .replace(/\u2029/g, '\\u2029');
-}
+const PROMPT_URLS = buildPromptUrls(PROMPT_SCHEME, PROMPT_HOST);
 
 export function assertSafeExternalHttpsUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
@@ -107,13 +96,7 @@ export function normalizeProviderBaseUrl(rawUrl: string): string {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('接口地址仅支持 https:// 或本机 http:// 协议。');
   }
-  const hostname = parsed.hostname.toLowerCase();
-  const isLoopback =
-    hostname === '127.0.0.1' ||
-    hostname === 'localhost' ||
-    hostname === '[::1]' ||
-    hostname === '::1';
-  if (parsed.protocol === 'http:' && !isLoopback) {
+  if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
     throw new Error(
       '非本机接口地址仅支持 https:// 协议，请改用 HTTPS 后再录入密钥。',
     );
@@ -157,36 +140,18 @@ function buildPromptHtml(
   const safeUserCode = options.userCode?.trim()
     ? escapeHtml(options.userCode.trim())
     : '';
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src ${PROMPT_SCHEME}://${PROMPT_HOST};" />
-  <title>${escapeHtml(options.title)}</title>
-  <style>
-    :root {
-      color-scheme: light dark;
-      --paper: light-dark(#faf7f4, #161317);
-      --surface: light-dark(#ffffff, #1f1a20);
-      --alt: light-dark(#f3ece7, #282129);
-      --line: light-dark(#e6dce0, #3e333c);
-      --ink: light-dark(#2b2127, #f1e9ed);
-      --muted: light-dark(#74636e, #bdaab6);
-      --rose: light-dark(#a83862, #e58aaa);
-      --on: light-dark(#ffffff, #3f001c);
+  return buildPromptDocumentHtml({
+    title: options.title,
+    nonce,
+    scheme: PROMPT_SCHEME,
+    host: PROMPT_HOST,
+    styles: `    :root {
       font: 14px/1.6 'Noto Sans SC', 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
     }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      background: var(--paper);
-      color: var(--ink);
       padding: 20px;
-      display: flex;
-      flex-direction: column;
       gap: 12px;
-      user-select: none;
     }
-    h1 { font-size: 16px; font-weight: 600; }
     p { font-size: 12.5px; color: var(--muted); line-height: 1.55; }
     .url-box, .code-box {
       display: flex;
@@ -228,29 +193,8 @@ function buildPromptHtml(
       outline: none;
     }
     input:focus { border-color: var(--rose); }
-    .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
-    button {
-      border: 1px solid var(--line);
-      background: var(--surface);
-      color: var(--ink);
-      border-radius: 9px;
-      padding: 7px 14px;
-      font-size: 13px;
-      cursor: pointer;
-    }
-    button:hover { background: var(--alt); }
-    button.primary {
-      background: var(--rose);
-      border-color: var(--rose);
-      color: var(--on);
-      font-weight: 600;
-    }
-    button.primary:disabled { opacity: 0.45; cursor: default; }
-    .err { color: var(--rose); font-size: 12px; min-height: 18px; }
-  </style>
-</head>
-<body>
-  <h1>${escapeHtml(options.heading)}</h1>
+    .actions { margin-top: 4px; }`,
+    bodyHtml: `  <h1>${escapeHtml(options.heading)}</h1>
   <p>${escapeHtml(options.description)}</p>
   ${
     hasExternalUrl
@@ -290,9 +234,8 @@ function buildPromptHtml(
       <button type="button" id="cancel-btn">取消</button>
       <button type="submit" class="primary" id="submit-btn"${isDeviceConfirm ? '' : ' disabled'}>${escapeHtml(options.confirmLabel)}</button>
     </div>
-  </form>
-  <script nonce="${nonce}">
-    (() => {
+  </form>`,
+    script: `    (() => {
       const nonce = ${safeInlineJson(nonce)};
       const isDeviceConfirm = ${safeInlineJson(isDeviceConfirm)};
       const maxLength = ${safeInlineJson(maxLength)};
@@ -353,7 +296,7 @@ function buildPromptHtml(
       }
       if (openUrlBtn) {
         openUrlBtn.addEventListener('click', () => {
-          void fetch(${JSON.stringify(PROMPT_OPEN_URL)}, {
+          void fetch(${JSON.stringify(PROMPT_URLS.openExternalUrl)}, {
             method: 'POST',
             headers: { 'X-Prompt-Nonce': nonce },
           }).catch(() => undefined);
@@ -364,7 +307,7 @@ function buildPromptHtml(
         busy = true;
         syncState();
         try {
-          const res = await fetch(${JSON.stringify(PROMPT_CANCEL_URL)}, {
+          const res = await fetch(${JSON.stringify(PROMPT_URLS.cancelUrl)}, {
             method: 'POST',
             headers: { 'X-Prompt-Nonce': nonce },
           });
@@ -404,7 +347,7 @@ function buildPromptHtml(
         errBox.textContent = '';
         syncState();
         try {
-          const res = await fetch(${JSON.stringify(PROMPT_SUBMIT_URL)}, {
+          const res = await fetch(${JSON.stringify(PROMPT_URLS.submitUrl)}, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json; charset=utf-8',
@@ -426,13 +369,11 @@ function buildPromptHtml(
       });
       if (input) input.focus();
       else submitBtn.focus();
-    })();
-  </script>
-</body>
-</html>`;
+    })();`,
+  });
 }
 
-async function openIsolatedPromptWindow(
+async function openCredentialPromptWindow(
   parent: BrowserWindow | null,
   options: CredentialPromptWindowOptions,
   openExternalFn: (url: string) => Promise<void>,
@@ -442,154 +383,55 @@ async function openIsolatedPromptWindow(
     : undefined;
   const isDeviceConfirm = options.mode === 'device-confirm';
   const maxLength = options.maxLength ?? MAX_API_KEY_LENGTH;
-  const nonce = randomBytes(24).toString('hex');
-  const partition = `temp:tiny-bunny-cred-${randomUUID()}`;
-  const promptSession = session.fromPartition(partition, { cache: false });
-  const html = buildPromptHtml(
-    {
-      ...options,
-      ...(safeExternalUrl ? { externalUrl: safeExternalUrl } : {}),
-    },
-    nonce,
-  );
+  const hasUserCode = Boolean(options.userCode?.trim());
 
-  return new Promise<string | undefined>((resolve) => {
-    let settled = false;
-    let win: BrowserWindow | null = null;
-
-    const cleanupAndResolve = (value: string | undefined) => {
-      if (settled) return;
-      settled = true;
-      try {
-        promptSession.protocol.unhandle(PROMPT_SCHEME);
-      } catch {
-        // Ignore if already unmounted.
-      }
-      void promptSession.clearStorageData().catch(() => undefined);
-      if (win && !win.isDestroyed()) {
-        try {
-          win.close();
-        } catch {
-          // Ignore close error.
-        }
-      }
-      win = null;
-      resolve(value);
-    };
-
-    promptSession.protocol.handle(PROMPT_SCHEME, async (request) => {
-      const url = request.url;
-      if (request.method === 'GET' && url === PROMPT_ENTRY_URL) {
-        return new Response(html, {
-          status: 200,
-          headers: {
-            'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'no-store',
-          },
-        });
-      }
-
-      const providedNonce = request.headers.get('x-prompt-nonce');
-      if (providedNonce !== nonce) {
-        return new Response('Forbidden', { status: 403 });
-      }
-
-      if (
-        request.method === 'POST' &&
-        url === PROMPT_OPEN_URL &&
-        safeExternalUrl
-      ) {
-        void openExternalFn(safeExternalUrl).catch(() => undefined);
-        return new Response('ok', { status: 200 });
-      }
-
-      if (request.method === 'POST' && url === PROMPT_CANCEL_URL) {
-        queueMicrotask(() => cleanupAndResolve(undefined));
-        return new Response('cancelled', { status: 200 });
-      }
-
-      if (request.method === 'POST' && url === PROMPT_SUBMIT_URL) {
-        try {
-          const parsed = (await request.json()) as { value?: unknown };
-          if (isDeviceConfirm) {
-            queueMicrotask(() => cleanupAndResolve('confirmed'));
-            return new Response('ok', { status: 200 });
-          }
-          const raw =
-            typeof parsed?.value === 'string' ? parsed.value.trim() : '';
-          if (!raw) {
-            return new Response('请输入有效内容。', { status: 400 });
-          }
-          if (raw.length > maxLength) {
-            return new Response(`输入长度不能超过 ${maxLength} 个字符。`, {
-              status: 400,
-            });
-          }
-          queueMicrotask(() => cleanupAndResolve(raw));
+  return openIsolatedPromptWindow<string | undefined>({
+    parent,
+    scheme: PROMPT_SCHEME,
+    host: PROMPT_HOST,
+    partitionPrefix: 'tiny-bunny-cred',
+    width: 460,
+    height: isDeviceConfirm
+      ? hasUserCode
+        ? 310
+        : 260
+      : safeExternalUrl
+        ? 310
+        : 255,
+    title: options.title,
+    cancelValue: undefined,
+    invalidJsonMessage: '请求格式无效，请重试。',
+    buildHtml: (nonce) =>
+      buildPromptHtml(
+        {
+          ...options,
+          ...(safeExternalUrl ? { externalUrl: safeExternalUrl } : {}),
+        },
+        nonce,
+      ),
+    onOpenExternal: safeExternalUrl
+      ? () => {
+          void openExternalFn(safeExternalUrl).catch(() => undefined);
           return new Response('ok', { status: 200 });
-        } catch {
-          return new Response('请求格式无效，请重试。', { status: 400 });
         }
+      : undefined,
+    onSubmit: (payload) => {
+      if (isDeviceConfirm) {
+        return { ok: true, value: 'confirmed' };
       }
-
-      return new Response('Not Found', { status: 404 });
-    });
-
-    const hasUserCode = Boolean(options.userCode?.trim());
-    win = new BrowserWindow({
-      width: 460,
-      height: isDeviceConfirm
-        ? hasUserCode
-          ? 310
-          : 260
-        : safeExternalUrl
-          ? 310
-          : 255,
-      resizable: false,
-      minimizable: false,
-      maximizable: false,
-      fullscreenable: false,
-      modal: Boolean(parent && !parent.isDestroyed()),
-      parent: parent && !parent.isDestroyed() ? parent : undefined,
-      title: options.title,
-      autoHideMenuBar: true,
-      show: false,
-      webPreferences: {
-        session: promptSession,
-        contextIsolation: true,
-        sandbox: true,
-        nodeIntegration: false,
-        webSecurity: true,
-        allowRunningInsecureContent: false,
-        spellcheck: false,
-      },
-    });
-
-    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    win.webContents.on('will-navigate', (event, targetUrl) => {
-      if (targetUrl !== PROMPT_ENTRY_URL) {
-        event.preventDefault();
+      const parsed = payload as { value?: unknown } | null;
+      const raw = typeof parsed?.value === 'string' ? parsed.value.trim() : '';
+      if (!raw) {
+        return { ok: false, error: '请输入有效内容。' };
       }
-    });
-    win.webContents.on('will-redirect', (event, targetUrl) => {
-      if (targetUrl !== PROMPT_ENTRY_URL) {
-        event.preventDefault();
+      if (raw.length > maxLength) {
+        return {
+          ok: false,
+          error: `输入长度不能超过 ${maxLength} 个字符。`,
+        };
       }
-    });
-
-    win.once('ready-to-show', () => {
-      if (win && !win.isDestroyed()) {
-        win.show();
-        win.focus();
-      }
-    });
-    win.once('closed', () => {
-      cleanupAndResolve(undefined);
-    });
-
-    void win.loadURL(PROMPT_ENTRY_URL).catch(() => {
-      cleanupAndResolve(undefined);
-    });
+      return { ok: true, value: raw };
+    },
   });
 }
 
@@ -603,41 +445,30 @@ async function openIsolatedPromptWindow(
  */
 export class MainCredentialManager {
   private readonly getParentWindow: () => BrowserWindow | null;
-  private readonly ttlMs: number;
   private readonly promptSecretImpl: (
     options: CredentialPromptWindowOptions,
   ) => Promise<string | undefined>;
   private readonly openExternalImpl: (url: string) => Promise<void>;
-  private readonly store = new Map<string, StoredCredentialEntry>();
+  private readonly store: SingleUseTtlStore<StoredCredentialEntry>;
   private promptInFlight = false;
 
   constructor(options: CredentialManagerOptions) {
     this.getParentWindow = options.getParentWindow;
-    this.ttlMs = options.ttlMs ?? DEFAULT_CREDENTIAL_TTL_MS;
+    this.store = new SingleUseTtlStore<StoredCredentialEntry>({
+      ttlMs: options.ttlMs ?? DEFAULT_CREDENTIAL_TTL_MS,
+      maxEntries: MAX_STORED_CREDENTIALS,
+    });
     this.openExternalImpl =
       options.openExternal ??
       ((url: string) => shell.openExternal(assertSafeExternalHttpsUrl(url)));
     this.promptSecretImpl =
       options.promptSecret ??
       ((promptOptions) =>
-        openIsolatedPromptWindow(
+        openCredentialPromptWindow(
           this.getParentWindow(),
           promptOptions,
           this.openExternalImpl,
         ));
-  }
-
-  private pruneExpired(now = Date.now()): void {
-    for (const [id, entry] of this.store) {
-      if (entry.expiresAt <= now) {
-        this.store.delete(id);
-      }
-    }
-    while (this.store.size > MAX_STORED_CREDENTIALS) {
-      const oldestKey = this.store.keys().next().value;
-      if (!oldestKey) break;
-      this.store.delete(oldestKey);
-    }
   }
 
   async openExternalAuthorizationUrl(rawUrl: string): Promise<void> {
@@ -681,12 +512,10 @@ export class MainCredentialManager {
       const secret = await this.promptSecretImpl(promptOptions);
       if (!secret) return undefined;
 
-      this.pruneExpired();
       const credentialEditId = `cred-${randomUUID()}`;
       this.store.set(credentialEditId, {
         secret,
         targetSignature: signature,
-        expiresAt: Date.now() + this.ttlMs,
       });
       return { credentialEditId };
     } finally {
@@ -706,10 +535,7 @@ export class MainCredentialManager {
     if (!trimmedId) {
       throw new Error('缺少有效的密钥录入凭据，请重新录入密钥。');
     }
-    this.pruneExpired();
-    const entry = this.store.get(trimmedId);
-    // Single-use: always delete on lookup attempt (even on mismatch) to prevent probing/replay.
-    this.store.delete(trimmedId);
+    const entry = this.store.consume(trimmedId);
     if (!entry) {
       throw new Error('密钥录入已过期或已被使用，请重新录入密钥。');
     }
