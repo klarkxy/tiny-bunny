@@ -5924,6 +5924,73 @@ async function testAsyncBatchedFallbackDiffAndNonBlockingTimer(
     firstStaged?.diff?.includes('+unborn staged content'),
     'Staged-only addition on unborn HEAD must synthesize diff via batched --cached',
   );
+
+  // 3. Unstaged deletion (` D old`) + staged similar addition (`A  new`) must not
+  //    collapse into a rename chunk that drops the deleted file's diff (`--no-renames`).
+  const renameCollisionRepo = path.join(
+    tempRoot,
+    'batched-diff-no-renames-repo',
+  );
+  mkdirSync(renameCollisionRepo, { recursive: true });
+  runGitChecked(renameCollisionRepo, ['init']);
+  runGitChecked(renameCollisionRepo, [
+    'config',
+    'user.email',
+    'verify@example.com',
+  ]);
+  runGitChecked(renameCollisionRepo, ['config', 'user.name', 'Verify']);
+  const sharedBody = [
+    'export function computeValue(input: number): number {',
+    '  const step1 = input * 2;',
+    '  const step2 = step1 + 42;',
+    '  return step2 - 7;',
+    '}',
+    '',
+  ].join('\n');
+  writeFileSync(
+    path.join(renameCollisionRepo, 'old-similar.ts'),
+    sharedBody,
+    'utf8',
+  );
+  runGitChecked(renameCollisionRepo, ['add', 'old-similar.ts']);
+  runGitChecked(renameCollisionRepo, ['commit', '-m', 'seed similar file']);
+
+  // Unstaged deletion of old-similar.ts (` D old-similar.ts`)
+  rmSync(path.join(renameCollisionRepo, 'old-similar.ts'));
+  // Staged addition of new-similar.ts with nearly identical content (`A  new-similar.ts`)
+  writeFileSync(
+    path.join(renameCollisionRepo, 'new-similar.ts'),
+    sharedBody.replace('return step2 - 7;', 'return step2 - 8;'),
+    'utf8',
+  );
+  runGitChecked(renameCollisionRepo, ['add', 'new-similar.ts']);
+
+  const noRenamesDiff = await synthesizeFallbackWorktreeDiff({
+    workspaceDir: renameCollisionRepo,
+  });
+  const noRenamesByPath = new Map(
+    noRenamesDiff.map((f) => [f.relativePath, f]),
+  );
+  const oldDeleted = noRenamesByPath.get('old-similar.ts');
+  assert.equal(
+    oldDeleted?.kind,
+    'deleted',
+    'Unstaged deletion must retain deleted kind alongside similar staged addition',
+  );
+  assert.ok(
+    oldDeleted?.diff?.includes('-export function computeValue'),
+    `Unstaged deletion must preserve deleted diff chunk instead of collapsing into rename, got: ${JSON.stringify(oldDeleted)}`,
+  );
+  const newAdded = noRenamesByPath.get('new-similar.ts');
+  assert.equal(
+    newAdded?.kind,
+    'added',
+    'Similar staged addition must retain added kind',
+  );
+  assert.ok(
+    newAdded?.diff?.includes('+export function computeValue'),
+    `Similar staged addition must preserve added diff chunk, got: ${JSON.stringify(newAdded)}`,
+  );
 }
 
 async function testWpA3ArgHardeningAndAdapterHygiene(

@@ -642,8 +642,15 @@ export async function synthesizeFallbackWorktreeDiff(
 
   const batchMaxBuffer = Math.max(16 * 1024 * 1024, maxTotalBytes * 8);
   const primaryDiffPrefix = hasHead
-    ? ['diff', 'HEAD', '--no-textconv', '--no-ext-diff', '--no-color']
-    : ['diff', '--no-textconv', '--no-ext-diff', '--no-color'];
+    ? [
+        'diff',
+        'HEAD',
+        '--no-renames',
+        '--no-textconv',
+        '--no-ext-diff',
+        '--no-color',
+      ]
+    : ['diff', '--no-renames', '--no-textconv', '--no-ext-diff', '--no-color'];
 
   const [trackedDiffMap, untrackedDiffPairs] = await Promise.all([
     collectBatchedTrackedDiffs(
@@ -679,7 +686,14 @@ export async function synthesizeFallbackWorktreeDiff(
     const cachedDiffMap = await collectBatchedTrackedDiffs(
       workspaceAbs,
       missingAddedPaths,
-      ['diff', '--cached', '--no-textconv', '--no-ext-diff', '--no-color'],
+      [
+        'diff',
+        '--cached',
+        '--no-renames',
+        '--no-textconv',
+        '--no-ext-diff',
+        '--no-color',
+      ],
       batchMaxBuffer,
     );
     for (const [k, v] of cachedDiffMap.entries()) {
