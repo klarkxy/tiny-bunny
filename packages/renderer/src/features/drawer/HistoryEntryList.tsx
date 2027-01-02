@@ -6,7 +6,14 @@ import type {
   MiniApp,
 } from '@tiny-bunny/shared-contract';
 import { EyeOff, FileText } from 'lucide-react';
-import { formatHistoryExcerpt, type HistoryJumpHandler } from './history-types';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  formatHistoryExcerpt,
+  type HistoryJumpHandler,
+  historyMatchSnippet,
+  historySearchTerms,
+} from './history-types';
 
 export type HistoryLocateUiState =
   | { readonly status: 'idle' }
@@ -40,10 +47,7 @@ export function HistoryArtifactActions({
 }: HistoryArtifactActionsProps) {
   if (entry.artifacts.length === 0) return null;
   return (
-    <div
-      className="flex items-center gap-2"
-      style={{ flexWrap: 'wrap', marginTop: 4 }}
-    >
+    <div className="mt-1 flex flex-wrap items-center gap-2">
       {entry.artifacts.map((art) => {
         const libItem = libraryById.get(art.id);
         const linkedApp = libItem?.appId
@@ -51,14 +55,17 @@ export function HistoryArtifactActions({
           : undefined;
         if (linkedApp) {
           return (
-            <button
+            <Button
               key={art.id}
-              type="button"
-              className="mini-btn"
+              variant="secondary"
+              size="sm"
               onClick={() => enter(linkedApp)}
             >
-              <FileText size={12} /> 打开「{art.title}」（{linkedApp.name}）
-            </button>
+              <FileText className="size-3.5" aria-hidden="true" />
+              <span>
+                打开「{art.title}」（{linkedApp.name}）
+              </span>
+            </Button>
           );
         }
         if (libItem) {
@@ -66,10 +73,10 @@ export function HistoryArtifactActions({
             ? `（小程序 ${libItem.appId} 不可用 · 定位抽屉）`
             : '';
           return (
-            <button
+            <Button
               key={art.id}
-              type="button"
-              className="mini-btn"
+              variant="secondary"
+              size="sm"
               title={
                 libItem.appId
                   ? `关联小程序「${libItem.appId}」当前未启用或不可用，点击在成果抽屉中定位`
@@ -77,18 +84,21 @@ export function HistoryArtifactActions({
               }
               onClick={() => onOpenLibraryArtifact?.(libItem.id)}
             >
-              <FileText size={12} /> 查看成果「{art.title}」{unavailableAppHint}
-            </button>
+              <FileText className="size-3.5" aria-hidden="true" />
+              <span>
+                查看成果「{art.title}」{unavailableAppHint}
+              </span>
+            </Button>
           );
         }
         return (
-          <span
+          <Badge
             key={art.id}
-            className="provider-badge"
+            variant="secondary"
             title="该成果不在当前成果库或关联小程序不可用"
           >
             {art.title}（暂不可打开）
-          </span>
+          </Badge>
         );
       })}
     </div>
@@ -130,39 +140,37 @@ export function ArchivedSegmentCard({
 }: ArchivedSegmentCardProps) {
   const archivedExcerpt = formatHistoryExcerpt(context.entry.text);
   return (
-    <div className="account-card" style={{ marginTop: 6, marginBottom: 8 }}>
+    <div className="account-card my-2">
       <div className="flex items-center gap-2">
-        <h3 ref={headingRef} tabIndex={-1} style={{ margin: 0, fontSize: 13 }}>
+        <h3
+          ref={headingRef}
+          tabIndex={-1}
+          className="m-0 text-sm font-semibold text-foreground"
+        >
           只读归档分段
         </h3>
-        <span className="provider-badge">{context.location.segmentId}</span>
+        <Badge variant="secondary">{context.location.segmentId}</Badge>
         {context.location.projectId && (
-          <span className="provider-badge">
+          <Badge variant="secondary">
             {resolveProjectLabel(context.location.projectId)}
-          </span>
+          </Badge>
         )}
-        <button type="button" className="mini-btn ml-auto" onClick={onClose}>
+        <Button variant="ghost" size="sm" className="ml-auto" onClick={onClose}>
           返回列表
-        </button>
+        </Button>
       </div>
-      <p className="account-hint" style={{ marginTop: 4 }}>
+      <p className="account-hint mt-1">
         {appUnavailable
           ? '该记录来自历史分段，且对应小程序当前未启用或不可用；以下为只读归档上下文。'
-          : '该记录属于已翻篇的历史分段，当前主会话已进入新分段；以下为原始轮次的只读归档上下文。'}
+          : '这是当时的对话。你可以引用原文，继续讨论。'}
       </p>
-      <div style={{ marginTop: 6 }}>
+      <div className="mt-1.5 flex flex-col gap-1.5">
         {context.before.map((prev) => (
           <p key={prev.id} className="account-hint">
             <b>{formatAuthor(prev)}</b>　{prev.text}
           </p>
         ))}
-        <p
-          style={{
-            padding: '4px 6px',
-            borderRadius: 6,
-            background: 'rgba(37, 99, 235, 0.08)',
-          }}
-        >
+        <p className="history-archived-highlight m-0 text-sm">
           <b>{formatAuthor(context.entry)}</b>　{context.entry.text}
         </p>
         {context.after.map((next) => (
@@ -178,26 +186,26 @@ export function ArchivedSegmentCard({
           onOpenLibraryArtifact={onOpenLibraryArtifact}
         />
       </div>
-      <div className="account-actions" style={{ marginTop: 6 }}>
+      <div className="account-actions mt-1.5">
         {onTellBunny && (
-          <button
-            type="button"
-            className="mini-btn primary-soft"
+          <Button
+            variant="secondary"
+            size="sm"
             aria-label={`引用到输入框：${archivedExcerpt}`}
             onClick={() => onTellBunny(formatQuoteText(context.entry))}
           >
             引用到输入框
-          </button>
+          </Button>
         )}
         {!appUnavailable && (
-          <button
-            type="button"
-            className="mini-btn"
+          <Button
+            variant="ghost"
+            size="sm"
             aria-label={`前往当前新分段：${archivedExcerpt}`}
             onClick={onGoActiveSegment}
           >
             前往当前新分段
-          </button>
+          </Button>
         )}
       </div>
     </div>
@@ -205,6 +213,7 @@ export function ArchivedSegmentCard({
 }
 
 export interface HistoryEntryListProps {
+  readonly query: string;
   readonly historyPage: HistorySearchPage;
   readonly historyProjectMode: 'current' | 'all';
   readonly historyLoadingMore: boolean;
@@ -234,6 +243,7 @@ export interface HistoryEntryListProps {
 }
 
 export function HistoryEntryList({
+  query,
   historyPage,
   historyProjectMode,
   historyLoadingMore,
@@ -255,13 +265,15 @@ export function HistoryEntryList({
   onTellBunny,
   onLoadMore,
 }: HistoryEntryListProps) {
+  const terms = historySearchTerms(query);
   return (
-    <div>
+    <div className="flex flex-col gap-1">
       {historyPage.items.map((entry) => {
         const isExpanded =
           locateState.status !== 'idle' && locateState.entryId === entry.id;
         const contextPanelId = `history-context-${entry.id}`;
         const entryExcerpt = formatHistoryExcerpt(entry.text);
+        const snippet = historyMatchSnippet(entry.text, terms);
         const entryProjectLabel =
           resolveProjectLabel(entry.projectId) ??
           (historyProjectMode === 'all' ? '默认工作区' : undefined);
@@ -269,61 +281,72 @@ export function HistoryEntryList({
           <div
             key={entry.id}
             data-history-entry-id={entry.id}
-            style={{ padding: '4px 0' }}
+            className="border-b border-border py-1 last:border-b-0"
           >
             <div className="flex items-start gap-1">
-              <button
-                type="button"
-                className="row flex-1"
-                style={{ textAlign: 'left' }}
+              <Button
+                variant="ghost"
+                className="tb-list-row h-auto flex-1 justify-start text-left font-normal whitespace-normal"
                 aria-expanded={isExpanded}
                 aria-controls={isExpanded ? contextPanelId : undefined}
                 onClick={() => onToggleContext(entry)}
               >
                 <div className="min-w-0 flex-1">
-                  <div
-                    className="flex items-center gap-2"
-                    style={{ flexWrap: 'wrap' }}
-                  >
-                    <b>{formatAuthor(entry)}</b>
-                    <small>{entry.at.slice(0, 16).replace('T', ' ')}</small>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <b className="text-sm text-foreground">
+                      {formatAuthor(entry)}
+                    </b>
+                    <span className="text-xs text-faint">
+                      {entry.at.slice(0, 16).replace('T', ' ')}
+                    </span>
                     {entryProjectLabel && (
-                      <span className="provider-badge">
-                        {entryProjectLabel}
-                      </span>
+                      <Badge variant="secondary">{entryProjectLabel}</Badge>
                     )}
                     {entry.artifacts.length > 0 && (
-                      <span className="provider-badge">
+                      <Badge variant="secondary">
                         产物 {entry.artifacts.length}
-                      </span>
+                      </Badge>
                     )}
                   </div>
-                  <p>{entry.text}</p>
+                  <p className="m-0 mt-1 text-sm text-foreground wrap-anywhere">
+                    {snippet ? (
+                      <>
+                        {snippet.before}
+                        <mark className="bg-accent font-semibold text-foreground">
+                          {snippet.hit}
+                        </mark>
+                        {snippet.after}
+                      </>
+                    ) : terms.length ? (
+                      formatHistoryExcerpt(entry.text, 120)
+                    ) : (
+                      entry.text
+                    )}
+                  </p>
                 </div>
-              </button>
+              </Button>
               {canHideEntry && (
-                <button
-                  type="button"
-                  className="mini-btn shrink-0"
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="mt-2 shrink-0 px-2 text-muted-foreground hover:bg-muted hover:text-foreground"
                   title="从纯净历史中隐藏"
                   aria-label={`从纯净历史中隐藏：${entryExcerpt}`}
                   data-testid={`history-hide-${entry.id}`}
                   onClick={() => onRequestHide(entry)}
                 >
-                  <EyeOff size={12} aria-hidden="true" />
-                  <span>从纯净历史中隐藏</span>
-                </button>
+                  <EyeOff className="size-3.5" aria-hidden="true" />
+                  <span className="sr-only">从纯净历史中隐藏</span>
+                </Button>
               )}
             </div>
 
             {isExpanded && (
-              <div
-                id={contextPanelId}
-                className="account-card"
-                style={{ marginTop: 4, marginBottom: 6 }}
-              >
+              <div id={contextPanelId} className="account-card my-1.5">
                 {locateState.status === 'loading' ? (
-                  <small>正在加载前后文…</small>
+                  <span className="text-xs text-muted-foreground">
+                    正在加载前后文…
+                  </span>
                 ) : locateState.status === 'not-found' ? (
                   <p className="account-hint">
                     该历史记录已被隐藏或不再存在，已刷新列表。
@@ -331,13 +354,13 @@ export function HistoryEntryList({
                 ) : locateState.status === 'error' ? (
                   <div className="account-actions">
                     <span className="account-hint">{locateState.message}</span>
-                    <button
-                      type="button"
-                      className="mini-btn"
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       onClick={() => onRetryContext(entry.id)}
                     >
                       重试
-                    </button>
+                    </Button>
                   </div>
                 ) : locateState.status === 'ok' ? (
                   <>
@@ -346,8 +369,10 @@ export function HistoryEntryList({
                         <b>{formatAuthor(prev)}</b>　{prev.text}
                       </p>
                     ))}
-                    <p>
-                      <b>{formatAuthor(locateState.context.entry)}</b>　
+                    <p className="m-0 text-sm text-foreground">
+                      <b className="mr-3">
+                        {formatAuthor(locateState.context.entry)}
+                      </b>
                       {locateState.context.entry.text}
                     </p>
                     {locateState.context.after.map((next) => (
@@ -362,11 +387,11 @@ export function HistoryEntryList({
                       enter={enter}
                       onOpenLibraryArtifact={onOpenLibraryArtifact}
                     />
-                    <div className="account-actions" style={{ marginTop: 6 }}>
+                    <div className="account-actions mt-1.5">
                       {onJumpToHistory && (
-                        <button
-                          type="button"
-                          className="mini-btn primary-soft"
+                        <Button
+                          variant="secondary"
+                          size="sm"
                           aria-label={`定位原轮次：${entryExcerpt}`}
                           onClick={(e) => {
                             const outcome = onJumpToHistory(
@@ -383,12 +408,12 @@ export function HistoryEntryList({
                           }}
                         >
                           定位原轮次
-                        </button>
+                        </Button>
                       )}
                       {onTellBunny && (
-                        <button
-                          type="button"
-                          className="mini-btn"
+                        <Button
+                          variant="ghost"
+                          size="sm"
                           aria-label={`引用到输入框：${entryExcerpt}`}
                           onClick={() =>
                             onTellBunny(
@@ -397,7 +422,7 @@ export function HistoryEntryList({
                           }
                         >
                           引用到输入框
-                        </button>
+                        </Button>
                       )}
                     </div>
                   </>
@@ -408,17 +433,17 @@ export function HistoryEntryList({
         );
       })}
       {historyPage.hasMore && onLoadMore && (
-        <div className="account-actions" style={{ marginTop: 6 }}>
-          <button
-            type="button"
-            className="mini-btn"
+        <div className="account-actions mt-2">
+          <Button
+            variant="secondary"
+            size="sm"
             disabled={historyLoadingMore || historyQueryPending}
             onClick={onLoadMore}
           >
             {historyLoadingMore || historyQueryPending
               ? '正在加载…'
               : `加载更多（共 ${historyPage.totalMatched} 条）`}
-          </button>
+          </Button>
         </div>
       )}
     </div>

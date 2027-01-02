@@ -6,8 +6,8 @@ import type {
   HistoryLocationRef,
   HistorySearchOptions,
   MiniApp,
+  PreferencesPatch,
   SettingsChange,
-  Settings as SettingsData,
   SwarmSummary,
   Task,
 } from '@tiny-bunny/shared-contract';
@@ -18,6 +18,7 @@ import type {
 } from '@/features/drawer/history-types';
 import type { SwarmPanelTab } from '@/features/swarm/swarm-helpers';
 import type { LatestRequestGuard } from '@/hooks/useLatestRequest';
+import { formatUserFacingError } from '@/lib/copy';
 import {
   type AppStores,
   type SettingsSection,
@@ -93,9 +94,7 @@ export function useShellActions({
             } catch (err) {
               if (!navToken.isCurrent()) return;
               notify(
-                err instanceof Error
-                  ? err.message
-                  : `打开小程序「${next.name}」失败`,
+                formatUserFacingError(err, `打开小程序「${next.name}」失败`),
               );
             }
           });
@@ -142,9 +141,7 @@ export function useShellActions({
           } catch (err) {
             if (!navToken.isCurrent()) return;
             notify(
-              err instanceof Error
-                ? err.message
-                : '重新打开小程序失败，请稍后重试',
+              formatUserFacingError(err, '重新打开小程序失败，请稍后重试'),
             );
           }
         });
@@ -240,7 +237,7 @@ export function useShellActions({
           notify(`已打开「${opened.title}」`);
         }
       } catch (err) {
-        notify(err instanceof Error ? err.message : '打开成果失败');
+        notify(formatUserFacingError(err, '打开成果失败'));
         const libVerBeforeRefresh = stores.shell.getState().libraryVersion;
         const tasksVerBeforeRefresh = stores.shell.getState().tasksVersion;
         void liveBridge
@@ -307,7 +304,7 @@ export function useShellActions({
         notify('已从纯净历史中隐藏（原始运行记录仍保留在本地）');
         return true;
       } catch (err) {
-        notify(err instanceof Error ? err.message : '隐藏历史条目失败');
+        notify(formatUserFacingError(err, '隐藏历史条目失败'));
         return false;
       }
     },
@@ -386,7 +383,7 @@ export function useShellActions({
       stores.account.refreshSegmentProjectIds(liveBridge, stores.shell);
       notify(`已授权文件夹：@${folder.name}`);
     } catch (err) {
-      notify(err instanceof Error ? err.message : '授权文件夹失败');
+      notify(formatUserFacingError(err, '授权文件夹失败'));
     }
   }, [liveBridge, stores, notify]);
 
@@ -423,7 +420,7 @@ export function useShellActions({
         );
         return true;
       } catch (err) {
-        notify(err instanceof Error ? err.message : '更新文件夹授权级别失败');
+        notify(formatUserFacingError(err, '更新文件夹授权级别失败'));
         return false;
       }
     },
@@ -453,7 +450,7 @@ export function useShellActions({
         stores.account.refreshSegmentProjectIds(liveBridge, stores.shell);
         notify('已撤销文件夹授权');
       } catch (err) {
-        notify(err instanceof Error ? err.message : '撤销文件夹授权失败');
+        notify(formatUserFacingError(err, '撤销文件夹授权失败'));
       }
     },
     [liveBridge, stores, notify],
@@ -472,9 +469,7 @@ export function useShellActions({
   );
 
   const handleUpdatePreferences = useCallback(
-    (
-      patch: Partial<Pick<SettingsData['preferences'], 'theme' | 'keepInTray'>>,
-    ): Promise<boolean> =>
+    (patch: PreferencesPatch): Promise<boolean> =>
       stores.account.updatePreferences(
         liveBridge,
         stores.shell,

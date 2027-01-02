@@ -3,7 +3,6 @@ import type {
   Board,
   ChatMessage,
   CliSlashCommand,
-  CompactionResult,
   DeliveryMode,
   FolderRef,
   InlineCard,
@@ -16,15 +15,14 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import {
   ArrowUp,
-  BookOpen,
   Check,
   ChevronRight,
-  Ellipsis,
+  Cpu,
   FileText,
   Film,
   Folder,
+  History,
   Image,
-  Minimize2,
   Paperclip,
   Square,
   X,
@@ -35,13 +33,13 @@ import {
   AgentConfirmationCard,
   type AgentConfirmationResolution,
 } from './components/agent/AgentConfirmationCard';
-import { AgentPlanCard } from './components/agent/AgentPlanCard';
 import { AgentQueueBar } from './components/agent/AgentQueueBar';
 import {
   AgentReasoning,
   parseAssistantReasoning,
 } from './components/agent/AgentReasoning';
 import { MarkdownReply } from './components/MarkdownReply';
+import { Button } from './components/ui/button';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -51,6 +49,12 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from './components/ui/dropdown-menu';
+import { DispatchNoteCard } from './features/chat/DispatchNoteCard';
+import {
+  EmptyChatWelcome,
+  type FirstLaunchAccountIntent,
+  FirstLaunchCard,
+} from './features/chat/FirstLaunchCard';
 import { SwarmReportNotice } from './features/chat/SwarmReportNotice';
 import { useLatestRequest } from './hooks/useLatestRequest';
 import { shouldPrefillSlashCommand } from './lib/btw';
@@ -99,15 +103,36 @@ function AttachmentIcon({ kind }: { kind: AttachmentRef['kind'] }) {
 
 export function Progress({
   task,
+  libraryById,
+  miniappsById,
   onSelect,
+  onOpenArtifact,
+  onOpenDrawer,
+  onEnterMiniApp,
+  onTellBunny,
 }: {
   task: Task;
+  libraryById?: ReadonlyMap<string, LibraryItem>;
+  miniappsById?: ReadonlyMap<string, MiniApp>;
   onSelect?: (task: Task) => void;
+  onOpenArtifact?: (
+    artifactId: string,
+    mode?: 'miniapp' | 'system' | 'link',
+  ) => Promise<void> | void;
+  onOpenDrawer?: () => void;
+  onEnterMiniApp?: (app: MiniApp) => void;
+  onTellBunny?: (text: string) => void;
 }) {
   return (
-    <AgentPlanCard
+    <DispatchNoteCard
       task={task}
-      onSelect={onSelect ? () => onSelect(task) : undefined}
+      libraryById={libraryById}
+      miniappsById={miniappsById}
+      onSelectTask={onSelect}
+      onOpenArtifact={onOpenArtifact}
+      onOpenDrawer={onOpenDrawer}
+      onEnterMiniApp={onEnterMiniApp}
+      onTellBunny={onTellBunny}
     />
   );
 }
@@ -135,6 +160,12 @@ interface FeedRowProps {
   tasksById: ReadonlyMap<string, Task>;
   cardsById: ReadonlyMap<string, InlineCard>;
   onSelectTask?: (task: Task) => void;
+  onOpenArtifact?: (
+    artifactId: string,
+    mode?: 'miniapp' | 'system' | 'link',
+  ) => Promise<void> | void;
+  onOpenDrawer?: () => void;
+  onTellBunny?: (text: string) => void;
 }
 
 export const FeedRow = memo(function FeedRow({
@@ -148,6 +179,9 @@ export const FeedRow = memo(function FeedRow({
   tasksById,
   cardsById,
   onSelectTask,
+  onOpenArtifact,
+  onOpenDrawer,
+  onTellBunny,
 }: FeedRowProps) {
   const highlightedAttr = highlighted ? 'true' : undefined;
   switch (m.kind) {
@@ -243,15 +277,17 @@ export const FeedRow = memo(function FeedRow({
                 : undefined;
               return (
                 app && (
-                  <button
-                    type="button"
-                    className="link mt-2"
+                  <Button
+                    variant="link"
+                    size="sm"
+                    className="mt-2 h-auto min-h-6 gap-1 px-0"
                     key={a.id}
                     onClick={() => enter(app)}
                   >
-                    <FileText />用{app.name}继续施工
-                    <ChevronRight />
-                  </button>
+                    <FileText className="size-3.5" aria-hidden="true" />
+                    <span>用{app.name}继续施工</span>
+                    <ChevronRight className="size-3.5" aria-hidden="true" />
+                  </Button>
                 )
               );
             })}
@@ -260,15 +296,26 @@ export const FeedRow = memo(function FeedRow({
     }
     case 'progress': {
       const task = tasksById.get(m.taskId);
-      return task ? <Progress task={task} onSelect={onSelectTask} /> : null;
+      return task ? (
+        <Progress
+          task={task}
+          libraryById={libraryById}
+          miniappsById={miniappsById}
+          onSelect={onSelectTask}
+          onOpenArtifact={onOpenArtifact}
+          onOpenDrawer={onOpenDrawer}
+          onEnterMiniApp={enter}
+          onTellBunny={onTellBunny}
+        />
+      ) : null;
     }
     case 'request': {
       const card = cardsById.get(m.requestId);
       const result = answer ?? (card?.state === 'answered' ? '已处理' : '');
       return result ? (
-        <small>
-          <Check />
-          {result}
+        <small className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+          <Check className="size-3.5 text-success" aria-hidden="true" />
+          <span>{result}</span>
         </small>
       ) : null;
     }
@@ -294,7 +341,13 @@ export const Feed = memo(function Feed({
   board,
   cards,
   onSelectTask,
+  onOpenArtifact,
+  onOpenDrawer,
+  onTellBunny,
   highlightedMessageId,
+  firstLaunchUnconfigured = false,
+  onOpenAccountSettings,
+  onSelectSuggestion,
 }: {
   detail: boolean;
   messages: readonly ChatMessage[];
@@ -303,7 +356,16 @@ export const Feed = memo(function Feed({
   board: Board;
   cards: readonly InlineCard[];
   onSelectTask?: (task: Task) => void;
+  onOpenArtifact?: (
+    artifactId: string,
+    mode?: 'miniapp' | 'system' | 'link',
+  ) => Promise<void> | void;
+  onOpenDrawer?: () => void;
+  onTellBunny?: (text: string) => void;
   highlightedMessageId?: string | null;
+  firstLaunchUnconfigured?: boolean;
+  onOpenAccountSettings?: (intent: FirstLaunchAccountIntent) => void;
+  onSelectSuggestion?: (prompt: string) => void;
 }) {
   const libraryById = useMemo(() => indexById(board.library), [board.library]);
   const miniappsById = useMemo(
@@ -313,8 +375,15 @@ export const Feed = memo(function Feed({
   const tasksById = useMemo(() => indexById(board.tasks), [board.tasks]);
   const cardsById = useMemo(() => indexById(cards), [cards]);
 
-  if (!messages.length)
+  if (!messages.length) {
+    if (!detail && firstLaunchUnconfigured && onOpenAccountSettings) {
+      return <FirstLaunchCard onOpenAccountSettings={onOpenAccountSettings} />;
+    }
+    if (!detail) {
+      return <EmptyChatWelcome onSelectSuggestion={onSelectSuggestion} />;
+    }
     return <p className="empty">新的一页，想从哪里开始？</p>;
+  }
   return messages.map((m) => (
     <FeedRow
       key={m.id}
@@ -330,6 +399,9 @@ export const Feed = memo(function Feed({
       tasksById={tasksById}
       cardsById={cardsById}
       onSelectTask={onSelectTask}
+      onOpenArtifact={onOpenArtifact}
+      onOpenDrawer={onOpenDrawer}
+      onTellBunny={onTellBunny}
     />
   ));
 });
@@ -384,9 +456,8 @@ export interface ComposerProps {
   onStopCurrent?: () => void;
   onStopTask?: (taskId: string) => void;
   onStopAll?: () => void;
-  onCompact?: (
-    customInstructions?: string,
-  ) => Promise<CompactionResult | undefined> | undefined;
+  onOpenHistory?: () => void;
+  onOpenModelSettings?: () => void;
   activeSegmentId?: string;
   turnOverConfirmation?: TurnOverConfirmation;
   onPrepareTurnOver?: () => Promise<TurnOverConfirmation | undefined>;
@@ -410,6 +481,7 @@ export interface ComposerProps {
   ) => Promise<void> | void;
   readonly conversationKey?: ConversationKey;
   readonly lifecycleBusyExternal?: boolean;
+  readonly firstLaunchUnconfigured?: boolean;
 }
 
 export const Composer = memo(function Composer({
@@ -436,7 +508,8 @@ export const Composer = memo(function Composer({
   onStopCurrent,
   onStopTask,
   onStopAll,
-  onCompact,
+  onOpenHistory,
+  onOpenModelSettings,
   activeSegmentId,
   turnOverConfirmation,
   onPrepareTurnOver,
@@ -451,17 +524,14 @@ export const Composer = memo(function Composer({
   onUnmatchedSlashCommand,
   conversationKey,
   lifecycleBusyExternal = false,
+  firstLaunchUnconfigured = false,
 }: ComposerProps) {
   const appStores = useOptionalAppStores();
   const [drag, highlight] = useState(false);
   const [stopMenuOpen, setStopMenuOpen] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
-  const [inlinePanel, setInlinePanel] = useState<'compact' | 'turnover' | null>(
-    null,
-  );
-  const [compactNote, setCompactNote] = useState('');
-  const [compacting, setCompacting] = useState(false);
+  const [inlinePanel, setInlinePanel] = useState<'turnover' | null>(null);
   const [preparingTurnOver, setPreparingTurnOver] = useState(false);
   const [turningOver, setTurningOver] = useState(false);
   const deliverySwitchId = useId();
@@ -469,13 +539,6 @@ export const Composer = memo(function Composer({
   const files = useRef<HTMLInputElement>(null);
   const footerRef = useRef<HTMLElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const compactInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (inlinePanel === 'compact') {
-      compactInputRef.current?.focus();
-    }
-  }, [inlinePanel]);
   const panelOpGuard = useLatestRequest();
   const onCancelTurnOverRef = useRef(onCancelTurnOver);
   onCancelTurnOverRef.current = onCancelTurnOver;
@@ -520,7 +583,7 @@ export const Composer = memo(function Composer({
     (busy || runningTasks.length > 0) &&
     Boolean(onStopCurrent || onStopTask || onStopAll);
   const lifecycleBusy =
-    compacting || preparingTurnOver || turningOver || lifecycleBusyExternal;
+    preparingTurnOver || turningOver || lifecycleBusyExternal;
 
   const validTurnOverConfirmation =
     turnOverConfirmation &&
@@ -603,40 +666,13 @@ export const Composer = memo(function Composer({
     setInlinePanel(null);
   }
 
-  function toggleCompactPanel() {
-    if (lifecycleBusy) return;
-    panelOpGuard.invalidate();
-    if (inlinePanel === 'turnover') {
-      onCancelTurnOver?.();
-    }
-    setInlinePanel((prev) => (prev === 'compact' ? null : 'compact'));
-  }
-
-  async function submitCompact() {
-    if (!onCompact || lifecycleBusy) return;
-    const token = panelOpGuard.next();
-    setCompacting(true);
-    try {
-      await onCompact(compactNote.trim() || undefined);
-      if (token.isCurrent()) {
-        setCompactNote('');
-        setInlinePanel(null);
-      }
-    } finally {
-      setCompacting(false);
-    }
-  }
-
   async function openTurnOverConfirm() {
     if (!onConfirmTurnOver || !onPrepareTurnOver) {
       flip?.();
       return;
     }
     if (lifecycleBusy) return;
-    if (inlinePanel === 'turnover') {
-      closeInlinePanel();
-      return;
-    }
+    if (inlinePanel === 'turnover') return;
     const token = panelOpGuard.next();
     setPreparingTurnOver(true);
     try {
@@ -731,7 +767,7 @@ export const Composer = memo(function Composer({
   }, []);
 
   return (
-    <footer ref={footerRef}>
+    <footer ref={footerRef} className="tb-footer">
       <MotionPresence initial={false}>
         {turnOverError && (
           <m.div
@@ -745,14 +781,14 @@ export const Composer = memo(function Composer({
           >
             <span>{turnOverError}</span>
             {onDismissTurnOverError && (
-              <button
-                type="button"
-                className="icon-xs"
+              <Button
+                variant="ghost"
+                size="icon-xs"
                 aria-label="关闭提示"
                 onClick={onDismissTurnOverError}
               >
-                <X size={13} />
-              </button>
+                <X className="size-3.5" aria-hidden="true" />
+              </Button>
             )}
           </m.div>
         )}
@@ -801,14 +837,15 @@ export const Composer = memo(function Composer({
                   {attachmentKindLabel(att.kind)} · {formatBytes(att.sizeBytes)}
                 </span>
                 {onRemoveAttachment && (
-                  <button
-                    type="button"
-                    className="chip-remove"
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    className="rounded-full"
                     aria-label={`移除附件 ${att.name}`}
                     onClick={() => onRemoveAttachment(att.id)}
                   >
-                    <X size={12} />
-                  </button>
+                    <X className="size-3" aria-hidden="true" />
+                  </Button>
                 )}
               </span>
             ))}
@@ -821,14 +858,15 @@ export const Composer = memo(function Composer({
                 <Folder size={13} />
                 <span className="chip-name truncate">@{folder.name}</span>
                 {onRemoveFolder && (
-                  <button
-                    type="button"
-                    className="chip-remove"
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    className="rounded-full"
                     aria-label={`移除文件夹 ${folder.name}`}
                     onClick={() => onRemoveFolder(folder.id)}
                   >
-                    <X size={12} />
-                  </button>
+                    <X className="size-3" aria-hidden="true" />
+                  </Button>
                 )}
               </span>
             ))}
@@ -836,55 +874,6 @@ export const Composer = memo(function Composer({
         )}
 
         <MotionPresence initial={false}>
-          {inlinePanel === 'compact' && (
-            <m.div
-              key="inline-compact"
-              className="inline-panel"
-              initial={MOTION_PANEL_INITIAL}
-              animate={MOTION_PANEL_ANIMATE}
-              exit={MOTION_PANEL_EXIT}
-              transition={resolveTransition(MOTION_EASE_OUT)}
-            >
-              <p>压缩上下文会整理较早记录，并保留工具执行脉络。</p>
-              <div className="inline-panel-row">
-                <input
-                  ref={compactInputRef}
-                  type="text"
-                  className="composer-input"
-                  aria-label="压缩保留说明"
-                  placeholder="可选：留一句希望保留的重点…"
-                  value={compactNote}
-                  disabled={lifecycleBusy}
-                  onChange={(e) => setCompactNote(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      void submitCompact();
-                    } else if (e.key === 'Escape' && !lifecycleBusy) {
-                      closeInlinePanel();
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className="mini-btn"
-                  disabled={lifecycleBusy}
-                  onClick={closeInlinePanel}
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  className="mini-btn primary-soft"
-                  disabled={lifecycleBusy}
-                  onClick={() => void submitCompact()}
-                >
-                  {compacting ? '压缩中…' : '开始压缩'}
-                </button>
-              </div>
-            </m.div>
-          )}
-
           {inlinePanel === 'turnover' && validTurnOverConfirmation && (
             <m.div
               key="inline-turnover"
@@ -894,24 +883,27 @@ export const Composer = memo(function Composer({
               exit={MOTION_PANEL_EXIT}
               transition={resolveTransition(MOTION_EASE_OUT)}
             >
-              <p>翻篇归档只保留你的原话和最终答复，并开启新的一页。</p>
+              <p>
+                {detail ? '应用插件更改会开始新对话。' : '即将开始新对话。'}
+                你仍可在「找以前的对话」中查看原话和最终答复。
+              </p>
               <div className="inline-panel-row justify-end">
-                <button
-                  type="button"
-                  className="mini-btn"
+                <Button
+                  variant="secondary"
+                  size="sm"
                   disabled={lifecycleBusy}
                   onClick={closeInlinePanel}
                 >
                   取消
-                </button>
-                <button
-                  type="button"
-                  className="mini-btn primary-soft"
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
                   disabled={lifecycleBusy}
                   onClick={() => void submitTurnOver()}
                 >
-                  {turningOver ? '翻篇中…' : '确认翻篇'}
-                </button>
+                  {turningOver ? '正在开始新对话…' : '确认开始新对话'}
+                </Button>
               </div>
             </m.div>
           )}
@@ -928,7 +920,9 @@ export const Composer = memo(function Composer({
                 : '输入下一条消息，排在当前回复之后…'
               : detail
                 ? '想改哪里？'
-                : '说说你的愿望，或拖入文件和文件夹…'
+                : firstLaunchUnconfigured
+                  ? '接上模型后就能开始聊'
+                  : '说说想做的事，或者把文件拖进来…'
           }
           value={value}
           onChange={(e) => {
@@ -936,7 +930,14 @@ export const Composer = memo(function Composer({
             change(e.target.value);
           }}
           onKeyDown={(e) => {
-            if (slashMenuOpen && !e.nativeEvent.isComposing) {
+            // Some IMEs clear isComposing on the keydown that accepts a candidate.
+            if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)
+              return;
+            if (e.key === 'Enter' && e.repeat && !e.shiftKey) {
+              e.preventDefault();
+              return;
+            }
+            if (slashMenuOpen) {
               if (e.key === 'ArrowDown' && filteredSlashCommands.length > 0) {
                 e.preventDefault();
                 setSlashIndex(
@@ -979,11 +980,7 @@ export const Composer = memo(function Composer({
                 }
               }
             }
-            if (
-              e.key === 'Enter' &&
-              !e.shiftKey &&
-              !e.nativeEvent.isComposing
-            ) {
+            if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
               triggerSend();
             }
@@ -1003,57 +1000,43 @@ export const Composer = memo(function Composer({
               }}
             />
           )}
-          <button
-            type="button"
-            className="bar-btn"
+          <Button
+            variant="ghost"
+            size="icon-sm"
             title="添加附件"
             aria-label="添加附件"
             onClick={() =>
               onPickAttachments ? onPickAttachments() : files.current?.click()
             }
           >
-            <Paperclip size={15} />
-            <span className="bar-label">附件</span>
-          </button>
+            <Paperclip className="size-4" aria-hidden="true" />
+            <span className="bar-label sr-only">附件</span>
+          </Button>
 
-          {(onCompact || onPrepareTurnOver || flip) && (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  className="bar-btn"
-                  title="更多对话操作（压缩上下文 / 翻篇）"
-                  aria-label="更多对话操作"
-                  data-testid="composer-more-btn"
-                  disabled={lifecycleBusy}
-                >
-                  <Ellipsis size={15} aria-hidden="true" />
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent side="top" align="start" className="w-56">
-                <DropdownMenuLabel>对话太长时</DropdownMenuLabel>
-                {onCompact && (
-                  <DropdownMenuItem
-                    data-testid="composer-action-compact"
-                    disabled={lifecycleBusy}
-                    onSelect={toggleCompactPanel}
-                  >
-                    <Minimize2 size={14} aria-hidden="true" />
-                    <span>压缩上下文</span>
-                  </DropdownMenuItem>
-                )}
-                {(onPrepareTurnOver || flip) && (
-                  <DropdownMenuItem
-                    data-testid="composer-action-turnover"
-                    disabled={lifecycleBusy}
-                    onSelect={() => void openTurnOverConfirm()}
-                  >
-                    <BookOpen size={14} aria-hidden="true" />
-                    <span>翻篇，开始新一段</span>
-                  </DropdownMenuItem>
-                )}
-              </DropdownMenuContent>
-            </DropdownMenu>
+          {onOpenModelSettings && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              title="选择模型"
+              aria-label="选择模型"
+              data-testid="composer-model-btn"
+              onClick={() => onOpenModelSettings()}
+            >
+              <Cpu className="size-4" aria-hidden="true" />
+            </Button>
+          )}
+
+          {onOpenHistory && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              title="找以前的对话"
+              aria-label="找以前的对话"
+              data-testid="composer-history-btn"
+              onClick={onOpenHistory}
+            >
+              <History className="size-4" aria-hidden="true" />
+            </Button>
           )}
 
           <div className="composer-bar-right">
@@ -1064,14 +1047,15 @@ export const Composer = memo(function Composer({
                   onOpenChange={setStopMenuOpen}
                 >
                   <DropdownMenuTrigger asChild>
-                    <button
-                      type="button"
-                      className="stop-trigger"
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      className="stop-trigger rounded-full"
                       title="停止运行中的回复或后台任务"
                     >
-                      <Square size={12} />
+                      <Square className="size-3" aria-hidden="true" />
                       <span>停止</span>
-                    </button>
+                    </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent side="top" align="end" className="w-56">
                     {busy && onStopCurrent && (
@@ -1081,7 +1065,7 @@ export const Composer = memo(function Composer({
                           onSelect={() => onStopCurrent()}
                         >
                           <strong className="text-xs">停当前</strong>
-                          <span className="text-[11px] text-muted-foreground">
+                          <span className="text-xs text-muted-foreground">
                             仅停止这一轮，保留排队消息
                           </span>
                         </DropdownMenuItem>
@@ -1101,7 +1085,7 @@ export const Composer = memo(function Composer({
                               <span className="w-full truncate font-medium">
                                 {task.title}
                               </span>
-                              <span className="w-full truncate text-[11px] text-muted-foreground">
+                              <span className="w-full truncate text-xs text-muted-foreground">
                                 {task.label}
                               </span>
                             </DropdownMenuItem>
@@ -1124,7 +1108,7 @@ export const Composer = memo(function Composer({
                             <strong className="text-xs text-destructive">
                               全部停
                             </strong>
-                            <span className="text-[11px] text-muted-foreground">
+                            <span className="text-xs text-muted-foreground">
                               停当前回复和全部后台任务
                             </span>
                           </DropdownMenuItem>
@@ -1137,9 +1121,11 @@ export const Composer = memo(function Composer({
             )}
 
             {busy && (
-              <fieldset className="delivery-switch" aria-label="运行中发送方式">
-                <button
-                  type="button"
+              <fieldset className="tb-seg" aria-label="运行中发送方式">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="tb-seg-btn"
                   aria-pressed={deliveryMode === 'steer'}
                   onClick={() => onDeliveryModeChange?.('steer')}
                 >
@@ -1147,9 +1133,11 @@ export const Composer = memo(function Composer({
                     <MotionSwitchPill layoutId={`${deliverySwitchId}-pill`} />
                   )}
                   <span className="motion-switch-label">插话</span>
-                </button>
-                <button
-                  type="button"
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="tb-seg-btn"
                   aria-pressed={deliveryMode === 'enqueue'}
                   onClick={() => onDeliveryModeChange?.('enqueue')}
                 >
@@ -1157,13 +1145,15 @@ export const Composer = memo(function Composer({
                     <MotionSwitchPill layoutId={`${deliverySwitchId}-pill`} />
                   )}
                   <span className="motion-switch-label">排队</span>
-                </button>
+                </Button>
               </fieldset>
             )}
 
-            <button
-              type="button"
-              className="primary"
+            <Button
+              variant="primary"
+              size="icon"
+              className="tb-send-btn rounded-full border-0 bg-primary text-primary-foreground hover:brightness-105 disabled:bg-secondary disabled:text-faint disabled:opacity-100"
+              data-testid="composer-send-btn"
               title={
                 busy
                   ? deliveryMode === 'steer'
@@ -1181,8 +1171,8 @@ export const Composer = memo(function Composer({
               disabled={!canSend}
               onClick={triggerSend}
             >
-              <ArrowUp size={16} />
-            </button>
+              <ArrowUp className="size-4" aria-hidden="true" />
+            </Button>
           </div>
         </div>
       </div>

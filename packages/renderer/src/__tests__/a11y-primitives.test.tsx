@@ -14,6 +14,10 @@ import { mockSettings, mockShell } from '@tiny-bunny/shared-contract/mock-data';
 import { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  historyMatchSnippet,
+  historySearchTerms,
+} from '../features/drawer/history-types';
 import { App } from '../main';
 import { Board } from '../Panels';
 
@@ -1126,7 +1130,7 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
     const backBtn = must(
       findElements(
         container,
-        (el) => el.tagName === 'BUTTON' && el.getAttribute('class') === 'back',
+        (el) => el.tagName === 'BUTTON' && el.className.includes('back'),
       )[0],
       'backBtn',
     );
@@ -1349,7 +1353,30 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
     });
   });
 
-  it('moves keyboard focus with preventScroll to the target Chat message when jumping to an active history turn', async () => {
+  it('centers history snippets on literal folded hits and preserves original wording', () => {
+    const text = `${'前'.repeat(200)}ﬃＡ+B${'后'.repeat(200)}`;
+    expect(historyMatchSnippet(text, historySearchTerms('文件，a+b'))).toEqual({
+      before: `…${'前'.repeat(47)}ﬃ`,
+      hit: 'Ａ+B',
+      after: `${'后'.repeat(72)}…`,
+    });
+    expect(historyMatchSnippet('什么？', historySearchTerms('?'))?.hit).toBe(
+      '？',
+    );
+    const before = `🐰${'前'.repeat(47)}`;
+    const after = `${'后'.repeat(71)}🐰`;
+    expect(historyMatchSnippet(`${before}词${after}`, ['词'])).toEqual({
+      before,
+      hit: '词',
+      after,
+    });
+    expect(historyMatchSnippet(text, historySearchTerms(''))).toBeNull();
+    expect(
+      historyMatchSnippet(text, historySearchTerms('artifact-only')),
+    ).toBeNull();
+  });
+
+  it('preserves history author through paging and moves keyboard focus to the active chat turn', async () => {
     const activeMsg: ChatMessage = {
       id: 'msg-target-42',
       kind: 'assistant',
@@ -1405,13 +1432,17 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
       string,
       unknown
     >;
+    const queryHistory = vi.fn().mockResolvedValue({
+      items: [entry],
+      totalMatched: 2,
+      hasMore: true,
+      nextCursor: 'older',
+    });
     win.tinyBunny = {
       getSnapshot: vi.fn().mockResolvedValue({ cursor: '0', state: shell }),
       subscribe: vi.fn(() => () => {}),
       searchHistory: vi.fn().mockResolvedValue([]),
-      queryHistory: vi
-        .fn()
-        .mockResolvedValue({ items: [entry], totalMatched: 1, hasMore: false }),
+      queryHistory,
       locateHistoryEntry: vi.fn().mockResolvedValue(ctx),
     } as unknown as BunnyBridge;
 
@@ -1493,6 +1524,42 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
       )[0],
       'historyAside',
     );
+
+    const authors = must(
+      findElements(
+        historyAside,
+        (el) => el.getAttribute('aria-label') === '按作者筛选',
+      )[0],
+      'authors',
+    );
+    const buttons = findElements(authors, (el) => el.tagName === 'BUTTON');
+    const mine = must(buttons[0], 'mine');
+    const answers = must(buttons[1], 'answers');
+    const initialOptions = queryHistory.mock.lastCall?.[1];
+    await act(async () => mine.click());
+    expect(mine.getAttribute('aria-pressed')).toBe('true');
+    expect(queryHistory).toHaveBeenLastCalledWith('', {
+      ...initialOptions,
+      role: 'user',
+    });
+    await act(async () => answers.click());
+    expect(mine.getAttribute('aria-pressed')).toBe('false');
+    expect(answers.getAttribute('aria-pressed')).toBe('true');
+    const more = must(
+      findElements(
+        historyAside,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('加载更多'),
+      )[0],
+      'more',
+    );
+    await act(async () => more.click());
+    expect(queryHistory).toHaveBeenLastCalledWith('', {
+      ...initialOptions,
+      role: 'assistant',
+      cursor: 'older',
+    });
+    await act(async () => answers.click());
+    expect(queryHistory).toHaveBeenLastCalledWith('', initialOptions);
 
     const historyRowBtn = must(
       findElements(

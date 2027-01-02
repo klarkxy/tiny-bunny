@@ -3,11 +3,12 @@ import type {
   InlineCard,
   SwarmSummary,
 } from '@tiny-bunny/shared-contract';
-import { ChevronRight, Plus, Users } from 'lucide-react';
+import { Plus, Users } from 'lucide-react';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { FilterChipGroup, type FilterChipItem } from '@/AccessiblePrimitives';
 import { SidePanelHeader } from '@/components/blocks';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import {
   formatShortTime,
   SWARM_MODE_LABELS,
@@ -90,74 +91,80 @@ export const TaskListView = memo(function TaskListView({
     <aside
       ref={asideRef}
       tabIndex={-1}
+      className="tb-side"
       aria-label="任务"
       data-testid="tasks-list-view"
     >
       <SidePanelHeader
         title="任务"
         trailing={
-          <button
-            type="button"
-            className="mini-btn"
+          <Button
+            variant="secondary"
+            size="sm"
             data-testid="tasks-open-swarm-btn"
             onClick={() => onOpenSwarm()}
           >
-            <Plus size={12} aria-hidden="true" />
+            <Plus className="size-3.5" aria-hidden="true" />
             <span>蜂群</span>
-          </button>
+          </Button>
         }
         onClose={onClose}
         closeLabel="关闭任务列表"
       />
 
-      <div className="pages">
+      <div className="pages flex flex-col gap-3">
         {spaceFilters.length > 0 && (
-          <FilterChipGroup label="按空间筛选" items={spaceFilterItems} />
+          <FilterChipGroup
+            label="按空间筛选"
+            className="tb-chips"
+            items={spaceFilterItems}
+          />
         )}
 
         {swarms.length > 0 && (
-          <section className="mb-3 flex flex-col gap-1.5" aria-label="蜂群任务">
-            <div className="flex items-center justify-between px-1">
-              <small className="text-muted-foreground">蜂群协同任务</small>
-            </div>
+          <section className="task-list" aria-label="蜂群任务">
+            <h4 className="tb-section-label">蜂群协同任务</h4>
             {swarms.map((swarm) => {
               const statusMeta = SWARM_STATUS_META[swarm.status];
               return (
-                <button
+                <Button
                   key={swarm.id}
-                  type="button"
-                  className="row task-list-row"
+                  variant="ghost"
+                  className="tb-list-row h-auto w-full justify-start font-normal whitespace-normal"
                   data-swarm-row-id={swarm.id}
                   onClick={() => onOpenSwarm(swarm.id)}
                 >
                   <Users
-                    size={16}
-                    className="shrink-0 text-primary"
+                    className="size-4 shrink-0 text-muted-foreground"
                     aria-hidden="true"
                   />
                   <div className="min-w-0 flex-1 text-left">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <strong className="truncate">{swarm.title}</strong>
-                      <Badge variant={statusMeta.variant}>
-                        {statusMeta.label}
-                      </Badge>
-                      <Badge variant="outline">
-                        {SWARM_MODE_LABELS[swarm.mode]}
-                      </Badge>
+                    <div className="flex items-center gap-1.5">
+                      <strong
+                        className="truncate text-sm font-medium text-foreground"
+                        title={swarm.title}
+                      >
+                        {swarm.title}
+                      </strong>
                       {swarm.pendingDecisions > 0 && (
-                        <Badge variant="warning">
+                        <Badge variant="default">
                           待审批 {swarm.pendingDecisions}
                         </Badge>
                       )}
                     </div>
-                    <p className="truncate">
+                    <p className="m-0 mt-0.5 truncate text-xs text-muted-foreground">
+                      {SWARM_MODE_LABELS[swarm.mode]} ·{' '}
                       {swarm.memberCounts.working} 运行 ·{' '}
-                      {swarm.memberCounts.pending} 排队 · 更新于{' '}
-                      {formatShortTime(swarm.updatedAt)}
+                      {swarm.memberCounts.pending} 排队
                     </p>
                   </div>
-                  <ChevronRight className="ml-auto shrink-0" />
-                </button>
+                  <span className="flex shrink-0 flex-col items-end gap-0.5 text-xs tabular-nums text-muted-foreground">
+                    <Badge variant={statusMeta.variant}>
+                      {statusMeta.label}
+                    </Badge>
+                    {formatShortTime(swarm.updatedAt)}
+                  </span>
+                </Button>
               );
             })}
           </section>
@@ -167,14 +174,12 @@ export const TaskListView = memo(function TaskListView({
           <p className="account-hint">
             {selectedSpaceId
               ? '当前空间下还没有任务。'
-              : '当前还没有任务。直接向 Bunny 说出需求，后台执行中的任务与蜂群协作会展示在这里。'}
+              : '当前还没有任务。向 Bunny 提出需求后，可在这里查看后台任务和蜂群进度。'}
           </p>
         ) : visibleTasks.length === 0 ? null : (
           <div className="task-list">
             {swarms.length > 0 && (
-              <div className="mb-1 px-1">
-                <small className="text-muted-foreground">后台任务</small>
-              </div>
+              <h4 className="tb-section-label">后台任务</h4>
             )}
             {visibleTasks.map((task) => {
               const p = task.progress;
@@ -186,27 +191,47 @@ export const TaskListView = memo(function TaskListView({
                 (a) => a.role !== 'evidence',
               ).length;
               return (
-                <button
+                <Button
                   key={task.id}
-                  type="button"
-                  className="row task-list-row"
+                  variant="ghost"
+                  className="tb-list-row task-list-row h-auto w-full justify-start font-normal whitespace-normal"
                   data-task-id={task.id}
                   onClick={(e) => onSelectTask(task.id, e.currentTarget)}
                 >
-                  <i data-state={task.state} aria-hidden="true" />
-                  <div className="min-w-0 flex-1">
+                  <i
+                    className="task-dot"
+                    data-state={task.state}
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0 flex-1 text-left">
                     <div className="flex items-center gap-2">
-                      <strong className="truncate">{task.title}</strong>
-                      {task.spaceName && (
-                        <span className="provider-badge">{task.spaceName}</span>
-                      )}
+                      <strong
+                        className="truncate text-sm font-medium text-foreground"
+                        title={task.title}
+                      >
+                        {task.title}
+                      </strong>
                       {hasTaskPending && (
-                        <span className="provider-badge">待决定</span>
+                        <Badge variant="default">待决定</Badge>
                       )}
                     </div>
-                    <p className="truncate">{task.label}</p>
+                    <p className="m-0 mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+                      {task.spaceName && (
+                        <span
+                          className="max-w-[45%] truncate"
+                          title={task.spaceName}
+                        >
+                          {task.spaceName}
+                        </span>
+                      )}
+                      {task.spaceName && task.label && <span>·</span>}
+                      <span className="truncate" title={task.label}>
+                        {task.label}
+                      </span>
+                    </p>
                     {p && (
                       <progress
+                        className="tb-meter mt-1.5"
                         aria-label={task.title}
                         value={p.done}
                         max={p.total}
@@ -214,7 +239,7 @@ export const TaskListView = memo(function TaskListView({
                     )}
                     {(deliverableCount > 0 ||
                       (task.childSessions?.length ?? 0) > 0) && (
-                      <small>
+                      <div className="mt-1 text-xs text-faint">
                         {deliverableCount > 0
                           ? `已产出 ${deliverableCount} 项成果`
                           : ''}
@@ -225,15 +250,16 @@ export const TaskListView = memo(function TaskListView({
                         {(task.childSessions?.length ?? 0) > 0
                           ? `${task.childSessions?.length} 个子会话`
                           : ''}
-                      </small>
+                      </div>
                     )}
                   </div>
-                  <small className="ml-auto shrink-0">
-                    {p ? `${p.done}/${p.total}` : getTaskStateLabel(task)} ·{' '}
-                    {task.updatedAt.slice(11, 16)}
-                  </small>
-                  <ChevronRight />
-                </button>
+                  <span className="flex shrink-0 flex-col items-end gap-0.5 text-xs tabular-nums text-muted-foreground">
+                    <span>
+                      {p ? `${p.done}/${p.total}` : getTaskStateLabel(task)}
+                    </span>
+                    <span>{task.updatedAt.slice(11, 16)}</span>
+                  </span>
+                </Button>
               );
             })}
           </div>
@@ -241,9 +267,9 @@ export const TaskListView = memo(function TaskListView({
 
         {onOpenDrawer && (
           <div className="board-cli-shortcuts">
-            <button type="button" className="mini-btn" onClick={onOpenDrawer}>
+            <Button variant="secondary" size="sm" onClick={onOpenDrawer}>
               去抽屉查看成果
-            </button>
+            </Button>
           </div>
         )}
       </div>

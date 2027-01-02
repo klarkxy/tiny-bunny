@@ -467,6 +467,11 @@ class TestElement extends TestNode {
   checkVisibility(): boolean {
     return !this.hidden && this.style.display !== 'none';
   }
+  hasPointerCapture(): boolean {
+    return false;
+  }
+  setPointerCapture(): void {}
+  releasePointerCapture(): void {}
   click(): void {
     if (this.disabled) return;
     this.focus();
@@ -1329,22 +1334,33 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       await Promise.resolve();
     });
 
-    // 1. Member roster: resolvedModel, backendKind, access, full worktree branch/path, queuePosition & blockedBy
+    // 1. Member roster: plain-language labels in primary view, WP-E6 relative worktree + branch,
+    //    and technical identifiers (resolvedModel, blockedBy, memberId, profileId) inside "详细信息" Collapsible
     const roster = must(
       container.querySelector('[data-slot="swarm-member-roster"]'),
       'roster',
     );
     expect(roster.textContent).toContain('@worker-1');
-    expect(roster.textContent).toContain('外部 ACP');
+    expect(roster.textContent).toContain('外部助手');
     expect(roster.textContent).toContain('读写');
-    expect(roster.textContent).toContain('acp:gemini:gemini-2.5-pro');
     expect(roster.textContent).toContain(
       'swarm/sw-alpha/worker-1-very-long-branch-suffix-verify-no-truncation',
     );
     expect(roster.textContent).toContain(
       'worker-1-complete-tail-segment-visible',
     );
-    expect(roster.textContent).toContain('队列位次 #2');
+    expect(roster.textContent).toContain('排队中 · 第 2 位');
+    const memberDetailsTrigger = must(
+      findElements(
+        roster,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('详细信息'),
+      )[0],
+      'memberDetailsTrigger',
+    );
+    act(() => {
+      memberDetailsTrigger.click();
+    });
+    expect(roster.textContent).toContain('acp:gemini:gemini-2.5-pro');
     expect(roster.textContent).toContain('adapter:acp:gemini');
     expect(roster.textContent).toContain('provider:gemini:local-cli-session');
 
@@ -1416,14 +1432,24 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       container.querySelector('[data-slot="swarm-decision-inbox"]'),
       'decisionInbox',
     );
-    expect(inbox.textContent).toContain('sw-alpha');
-    expect(inbox.textContent).toContain('mem-worker-1');
     expect(inbox.textContent).toContain('@worker-1');
     expect(inbox.textContent).toContain('swarm-ui-tail-visible.test.tsx');
     expect(inbox.textContent).toContain(
       'WorkersConfigPanel.tsx#full-tail-check',
     );
     expect(inbox.textContent).not.toContain('始终允许');
+    const decisionDetailsTrigger = must(
+      findElements(
+        inbox,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('详细信息'),
+      )[0],
+      'decisionDetailsTrigger',
+    );
+    act(() => {
+      decisionDetailsTrigger.click();
+    });
+    expect(inbox.textContent).toContain('sw-alpha');
+    expect(inbox.textContent).toContain('mem-worker-1');
 
     const allowOnceBtn = must(
       findElements(
@@ -1474,10 +1500,11 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       )[0],
       'deleteAlertDialog',
     );
-    expect(alertDialog.textContent).toContain('Worktree 安全保护');
+    expect(alertDialog.textContent).toContain('独立分支目录安全保护');
     expect(alertDialog.textContent).toContain(
-      'worker-1-complete-tail-segment-visible',
+      'swarm/sw-alpha/worker-1-very-long-branch-suffix-verify-no-truncation',
     );
+    expect(alertDialog.textContent).not.toContain('H:\\Worktrees');
 
     const confirmDeleteBtn = must(
       findElements(
@@ -1623,7 +1650,19 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       await Promise.resolve();
     });
 
-    // 1. All 8 concurrency dimensions & live buckets rendered
+    // 1. Expand "按模型、按来源细调" to verify all 8 concurrency dimensions & live buckets
+    const fineTuneTrigger = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' &&
+          el.textContent.includes('按模型、按来源细调'),
+      )[0],
+      'fineTuneTrigger',
+    );
+    act(() => {
+      fineTuneTrigger.click();
+    });
     for (const dim of [
       'global',
       'backend',
@@ -1645,7 +1684,7 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
     const globalInput = must(
       findElements(
         container,
-        (el) => el.getAttribute('aria-label') === '全局并发上限',
+        (el) => el.getAttribute('aria-label') === '最多同时运行的任务',
       )[0],
       'globalMaxInput',
     );
@@ -1656,7 +1695,7 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       findElements(
         container,
         (el) =>
-          el.tagName === 'BUTTON' && el.textContent.includes('保存并发上限'),
+          el.tagName === 'BUTTON' && el.textContent.includes('保存并发设置'),
       )[0],
       'saveConcBtn',
     );
@@ -1678,6 +1717,14 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       container.querySelector('[data-section="external-adapters"]'),
       'adaptersSection',
     );
+    for (const trigger of findElements(
+      adaptersSection,
+      (el) => el.tagName === 'BUTTON' && el.textContent.includes('详细信息'),
+    )) {
+      act(() => {
+        trigger.click();
+      });
+    }
     expect(adaptersSection.textContent).toContain('acp:gemini');
     expect(adaptersSection.textContent).toContain('v0.8.2');
     expect(adaptersSection.textContent).toContain('Binary not found in PATH');
@@ -2045,6 +2092,26 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    const fineTuneBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' &&
+          el.textContent.includes('按模型、按来源细调'),
+      )[0],
+      'fineTuneBtnSeq',
+    );
+    act(() => {
+      fineTuneBtn.click();
+    });
+    for (const trigger of findElements(
+      container,
+      (el) => el.tagName === 'BUTTON' && el.textContent.includes('详细信息'),
+    )) {
+      act(() => {
+        trigger.click();
+      });
+    }
     expect(container.textContent).toContain('profile:fresh-bucket');
     expect(container.textContent).toContain('2.0.0-fresh');
 
@@ -2140,14 +2207,38 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
     const profileSelect = must(
       findElements(
         container,
-        (el) => el.getAttribute('aria-label') === '选择工作器配置档',
+        (el) => el.getAttribute('aria-label') === '选择助手配置',
       )[0],
       'profileSelect',
     );
-    const optionValues = profileSelect.options.map((opt) =>
-      opt.getAttribute('value'),
-    );
-    expect(optionValues).toEqual(['builtin:worker', 'gemini-acp-pro']);
+    expect(profileSelect.getAttribute('role')).toBe('combobox');
+    await act(async () => {
+      profileSelect.dispatchEvent({
+        type: 'pointerdown',
+        bubbles: true,
+        button: 0,
+        ctrlKey: false,
+        pointerType: 'mouse',
+      } as unknown as Parameters<typeof profileSelect.dispatchEvent>[0]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const optionTexts = findElements(
+      doc.body,
+      (el) => el.getAttribute('role') === 'option',
+    ).map((opt) => opt.textContent);
+    expect(optionTexts.some((t) => t.includes('后台助手'))).toBe(true);
+    expect(optionTexts.some((t) => t.includes('Gemini ACP 专员'))).toBe(true);
+    expect(optionTexts).toHaveLength(2);
+    // Close dropdown before submitting
+    await act(async () => {
+      profileSelect.dispatchEvent({
+        type: 'keydown',
+        bubbles: true,
+        key: 'Escape',
+      });
+      await Promise.resolve();
+    });
 
     const goalInput = must(
       findElements(
@@ -2395,7 +2486,7 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       expect(container.textContent).toContain('BURST_DECISION_TARGET');
 
       // P2 #5 regression: while SwarmPanel is mounted on 'decisions', repeated Ctrl+K
-      // jump to '工作器与 8 维并发' switches tab reliably even after manual switching!
+      // jump to '同时运行与外部助手' switches tab reliably even after manual switching!
       act(() => {
         win.dispatchWindowKeyDown('k', { ctrlKey: true });
       });
@@ -2411,7 +2502,7 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
           palette,
           (el) =>
             el.hasAttribute('cmdk-item') &&
-            el.textContent.includes('工作器与 8 维并发'),
+            el.textContent.includes('同时运行与外部助手'),
         )[0],
         'workersItem',
       );
@@ -2511,6 +2602,18 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
     });
 
     // P2 #6 / P3 #9: Expired cooldown timestamp must NOT render any cooldown text or badge
+    const fineTuneExpiredBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' &&
+          el.textContent.includes('按模型、按来源细调'),
+      )[0],
+      'fineTuneExpiredBtn',
+    );
+    act(() => {
+      fineTuneExpiredBtn.click();
+    });
     const expiredBucket = must(
       container.querySelector('[data-bucket-key="adapter:acp:expired"]'),
       'expiredBucket',
@@ -2699,7 +2802,7 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       findElements(
         container,
         (el) =>
-          el.tagName === 'BUTTON' && el.textContent.includes('保存并发上限'),
+          el.tagName === 'BUTTON' && el.textContent.includes('保存并发设置'),
       )[0],
       'saveConcBtnLocked',
     );
@@ -2840,7 +2943,7 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
     const globalInput = must(
       findElements(
         container,
-        (el) => el.getAttribute('aria-label') === '全局并发上限',
+        (el) => el.getAttribute('aria-label') === '最多同时运行的任务',
       )[0],
       'globalInputDirty',
     );
@@ -2868,7 +2971,7 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       findElements(
         container,
         (el) =>
-          el.tagName === 'BUTTON' && el.textContent.includes('保存并发上限'),
+          el.tagName === 'BUTTON' && el.textContent.includes('保存并发设置'),
       )[0],
       'saveDirtyConcBtn',
     );
@@ -3041,7 +3144,7 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
         container,
         (el) =>
           el.tagName === 'BUTTON' &&
-          (el.textContent ?? '').includes('细粒度分桶上限'),
+          (el.textContent ?? '').includes('按模型、按来源细调'),
       )[0],
       'capsToggle',
     );

@@ -3,7 +3,7 @@ import { DropdownMenu as DropdownMenuPrimitive } from 'radix-ui';
 import {
   type ComponentProps,
   type ComponentPropsWithoutRef,
-  type ElementRef,
+  type ComponentRef,
   forwardRef,
 } from 'react';
 import { cn } from '@/lib/utils';
@@ -33,7 +33,7 @@ export function DropdownMenuPortal({
 }
 
 export const DropdownMenuTrigger = forwardRef<
-  ElementRef<typeof DropdownMenuPrimitive.Trigger>,
+  ComponentRef<typeof DropdownMenuPrimitive.Trigger>,
   ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Trigger>
 >(function DropdownMenuTrigger(props, ref) {
   return (
@@ -46,7 +46,7 @@ export const DropdownMenuTrigger = forwardRef<
 });
 
 export const DropdownMenuContent = forwardRef<
-  ElementRef<typeof DropdownMenuPrimitive.Content>,
+  ComponentRef<typeof DropdownMenuPrimitive.Content>,
   ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Content> & {
     readonly container?: HTMLElement | null;
   }
@@ -64,7 +64,7 @@ export const DropdownMenuContent = forwardRef<
         collisionPadding={collisionPadding}
         collisionBoundary={toCollisionBoundary(resolvedContainer)}
         className={cn(
-          'pointer-events-auto z-50 min-w-[11rem] max-w-[260px] overflow-x-hidden overflow-y-auto rounded-[13px] border border-border bg-popover p-1.5 text-popover-foreground shadow-[0_10px_34px_#3013221c] outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-1 data-[side=top]:slide-in-from-bottom-1',
+          'pointer-events-auto z-50 min-w-48 max-w-64 overflow-x-hidden overflow-y-auto rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-1 data-[side=top]:slide-in-from-bottom-1',
           className,
         )}
         {...props}
@@ -96,7 +96,7 @@ export function DropdownMenuItem({
       data-inset={inset}
       data-variant={variant}
       className={cn(
-        "relative flex cursor-pointer select-none items-center gap-2 rounded-[8px] px-2 py-1.5 text-xs text-foreground outline-none transition-colors data-[disabled]:pointer-events-none data-[disabled]:opacity-45 data-[highlighted]:bg-secondary data-[highlighted]:text-foreground data-[inset]:pl-7 data-[variant=destructive]:text-destructive data-[variant=destructive]:data-[highlighted]:bg-accent data-[variant=destructive]:data-[highlighted]:text-destructive [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
+        "relative flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-sm text-foreground outline-none transition-colors data-[disabled]:pointer-events-none data-[disabled]:opacity-45 data-[highlighted]:bg-secondary data-[highlighted]:text-foreground data-[inset]:pl-7 data-[variant=destructive]:text-destructive data-[variant=destructive]:data-[highlighted]:bg-destructive/10 data-[variant=destructive]:data-[highlighted]:text-destructive [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
         className,
       )}
       {...props}
@@ -114,7 +114,7 @@ export function DropdownMenuCheckboxItem({
     <DropdownMenuPrimitive.CheckboxItem
       data-slot="dropdown-menu-checkbox-item"
       className={cn(
-        'relative flex cursor-pointer select-none items-center gap-2 rounded-[8px] py-1.5 pr-2 pl-7 text-xs text-foreground outline-none transition-colors data-[disabled]:pointer-events-none data-[disabled]:opacity-45 data-[highlighted]:bg-secondary',
+        'relative flex cursor-pointer select-none items-center gap-2 rounded-sm py-1.5 pr-2 pl-7 text-xs text-foreground outline-none transition-colors data-[disabled]:pointer-events-none data-[disabled]:opacity-45 data-[highlighted]:bg-secondary',
         className,
       )}
       checked={checked}
@@ -150,7 +150,7 @@ export function DropdownMenuRadioItem({
     <DropdownMenuPrimitive.RadioItem
       data-slot="dropdown-menu-radio-item"
       className={cn(
-        'relative flex cursor-pointer select-none items-center gap-2 rounded-[8px] py-1.5 pr-2 pl-7 text-xs text-foreground outline-none transition-colors data-[disabled]:pointer-events-none data-[disabled]:opacity-45 data-[highlighted]:bg-secondary',
+        'relative flex cursor-pointer select-none items-center gap-2 rounded-sm py-1.5 pr-2 pl-7 text-xs text-foreground outline-none transition-colors data-[disabled]:pointer-events-none data-[disabled]:opacity-45 data-[highlighted]:bg-secondary',
         className,
       )}
       {...props}
@@ -177,7 +177,7 @@ export function DropdownMenuLabel({
       data-slot="dropdown-menu-label"
       data-inset={inset}
       className={cn(
-        'px-2 py-1 text-[11px] font-medium text-muted-foreground data-[inset]:pl-7',
+        'px-2 py-1 text-xs font-medium text-faint data-[inset]:pl-7',
         className,
       )}
       {...props}
@@ -205,10 +205,7 @@ export function DropdownMenuShortcut({
   return (
     <span
       data-slot="dropdown-menu-shortcut"
-      className={cn(
-        'ml-auto text-[11px] tracking-wide text-muted-foreground',
-        className,
-      )}
+      className={cn('ml-auto text-xs tracking-wide text-faint', className)}
       {...props}
     />
   );
@@ -233,7 +230,7 @@ export function DropdownMenuSubTrigger({
       data-slot="dropdown-menu-sub-trigger"
       data-inset={inset}
       className={cn(
-        'flex cursor-pointer select-none items-center gap-2 rounded-[8px] px-2 py-1.5 text-xs text-foreground outline-none data-[state=open]:bg-secondary data-[highlighted]:bg-secondary data-[inset]:pl-7',
+        'flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-xs text-foreground outline-none data-[state=open]:bg-secondary data-[highlighted]:bg-secondary data-[inset]:pl-7',
         className,
       )}
       {...props}
@@ -260,7 +257,7 @@ export function DropdownMenuSubContent({
         collisionPadding={collisionPadding}
         collisionBoundary={toCollisionBoundary(resolvedContainer)}
         className={cn(
-          'pointer-events-auto z-50 min-w-[9rem] overflow-hidden rounded-[12px] border border-border bg-popover p-1 text-popover-foreground shadow-[0_10px_34px_#3013221c] data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95',
+          'pointer-events-auto z-50 min-w-36 overflow-hidden rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95',
           className,
         )}
         {...props}

@@ -1024,6 +1024,10 @@ const cliBridges: CliBridgesBridge = Object.freeze({
 });
 
 const bridge: BunnyBridge = {
+  drafts: {
+    load: () => ipcRenderer.invoke(IPC_CHANNELS.draftsLoad),
+    save: (entry) => ipcRenderer.invoke(IPC_CHANNELS.draftsSave, entry),
+  },
   realtime,
   cliAccount,
   cliSecurity,

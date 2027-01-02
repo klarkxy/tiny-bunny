@@ -1,10 +1,7 @@
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-export const defaultRepoRoot = fileURLToPath(
-  new URL('../../', import.meta.url),
-);
+export const defaultRepoRoot = path.resolve(import.meta.dirname, '../..');
 
 /**
  * Resolve the installed Electron executable path from the repository root.

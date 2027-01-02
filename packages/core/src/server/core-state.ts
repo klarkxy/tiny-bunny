@@ -138,6 +138,7 @@ import {
   sanitizeHistoryEntry,
   sanitizePureHistoryText,
 } from '../history/pure-history-store.js';
+import { createOwnChatContributor } from '../history/read-own-chat.js';
 import {
   MiniAppAgentGateway,
   MiniAppAgentOutcomeUnknownError,
@@ -158,17 +159,21 @@ import type { WorkerPermissionRequest } from '../workers/contracts.js';
 import type { BuiltinPiCliServiceLike } from '../workers/drivers/builtin-pi-driver.js';
 import { WorkerService } from '../workers/service.js';
 import {
+  ARTIFACT_BOUNDARY_BATCH_CONCURRENCY,
   type AuthorizedArtifactOpenResult,
   buildArtifactSummary,
   buildVerifiedMiniAppArtifact,
   type CoreArtifactRecord,
   isLibraryItemEqual,
   matchMiniAppForArtifact,
+  prepareArtifactBoundaryRoots,
   resolveAuthorizedArtifactOpen,
   stripArtifactStatusSuffix,
   syncArtifactCatalogFromRuntime,
   toArtifactRef,
   verifyLocalFileBoundary,
+  verifyLocalFileBoundaryAsync,
+  yieldToEventLoop,
 } from './artifact-catalog.js';
 import {
   AttachmentRegistry,
@@ -220,6 +225,7 @@ import {
   type SessionAccessContext,
   type SessionAccessDecision,
 } from './session-access.js';
+import { readSessionState } from './session-recovery.js';
 import { SettingsStore } from './settings-store.js';
 import { HttpError } from './validation.js';
 
@@ -1511,6 +1517,9 @@ export class TinyBunnyCoreEngine {
   private readonly artifactRecordsById = new Map<string, CoreArtifactRecord>();
   private readonly catalogManagedArtifactIds = new Set<string>();
   private folderAuthVersion = 0;
+  private artifactWriteVersion = 0;
+  private readonly artifactWriteVersionById = new Map<string, number>();
+  private artifactBoundaryChain: Promise<void> = Promise.resolve();
   private boardProjectionIncomplete = false;
   private artifactCatalogResumeCursor?: string;
   private artifactCatalogStatus: {
@@ -2472,248 +2481,257 @@ export class TinyBunnyCoreEngine {
   }
 
   private loadState(): PersistedCoreState {
-    if (!existsSync(this.statePath)) {
-      return createInitialPersistedState();
+    const snapshot = readSessionState(this.statePath);
+    if (!snapshot) return createInitialPersistedState();
+    const state = this.restoreState(
+      snapshot.data as Partial<PersistedCoreState>,
+    );
+    if (snapshot.damaged) {
+      state.bunny.messages = [
+        ...state.bunny.messages,
+        {
+          id: `recovery-${randomUUID()}`,
+          at: new Date().toISOString(),
+          kind: 'notice',
+          tone: 'error',
+          text: '部分会话数据损坏，已保留原文件副本并恢复可读取的记录。可在「找以前的对话」中查找原话和答复。重发前请先核对任务进度。',
+        },
+      ];
+      writeJsonAtomic(this.statePath, state);
     }
-    try {
-      const parsed = JSON.parse(
-        readFileSync(this.statePath, 'utf8'),
-      ) as Partial<PersistedCoreState>;
-      const initial = createInitialPersistedState();
-      const loadedQueues: Record<string, PersistedConversationQueue> = {};
-      if (
-        parsed.queues &&
-        typeof parsed.queues === 'object' &&
-        !Array.isArray(parsed.queues)
-      ) {
-        for (const [convId, rawQueue] of Object.entries(parsed.queues)) {
-          if (
-            rawQueue &&
-            typeof rawQueue === 'object' &&
-            typeof rawQueue.revisionSeq === 'number' &&
-            Array.isArray(rawQueue.messages)
-          ) {
-            loadedQueues[convId] = {
-              revisionSeq: Math.max(0, Math.floor(rawQueue.revisionSeq)),
-              messages: [...rawQueue.messages],
-            };
-          }
-        }
-      }
-      const loadedRequestDedupe: Record<string, RequestDedupeEntry[]> = {};
-      if (
-        parsed.requestDedupe &&
-        typeof parsed.requestDedupe === 'object' &&
-        !Array.isArray(parsed.requestDedupe)
-      ) {
-        for (const [convId, rawEntries] of Object.entries(
-          parsed.requestDedupe,
-        )) {
-          if (Array.isArray(rawEntries)) {
-            loadedRequestDedupe[convId] = rawEntries.filter(
-              (e): e is RequestDedupeEntry =>
-                Boolean(
-                  e &&
-                    typeof e === 'object' &&
-                    typeof e.requestId === 'string' &&
-                    typeof e.fingerprint === 'string' &&
-                    e.result &&
-                    typeof e.result === 'object',
-                ),
-            );
-          }
-        }
-      }
-      const loadedDetails: Record<string, DetailState> = {};
-      if (
-        parsed.details &&
-        typeof parsed.details === 'object' &&
-        !Array.isArray(parsed.details)
-      ) {
-        for (const [appId, detail] of Object.entries(parsed.details)) {
-          if (
-            FORBIDDEN_APP_KEYS.has(appId) ||
-            !detail ||
-            typeof detail !== 'object' ||
-            !Array.isArray(detail.plugins) ||
-            !Array.isArray(detail.messages)
-          ) {
-            continue;
-          }
-          loadedDetails[appId] = {
-            ...detail,
-            conversationId: toMiniAppConversationId(appId),
+    return state;
+  }
+
+  private restoreState(
+    parsed: Partial<PersistedCoreState>,
+  ): PersistedCoreState {
+    const initial = createInitialPersistedState();
+    const loadedQueues: Record<string, PersistedConversationQueue> = {};
+    if (
+      parsed.queues &&
+      typeof parsed.queues === 'object' &&
+      !Array.isArray(parsed.queues)
+    ) {
+      for (const [convId, rawQueue] of Object.entries(parsed.queues)) {
+        if (
+          rawQueue &&
+          typeof rawQueue === 'object' &&
+          typeof rawQueue.revisionSeq === 'number' &&
+          Array.isArray(rawQueue.messages)
+        ) {
+          loadedQueues[convId] = {
+            revisionSeq: Math.max(0, Math.floor(rawQueue.revisionSeq)),
+            messages: [...rawQueue.messages],
           };
         }
       }
-      return {
-        schemaVersion: 1,
-        mode: parsed.mode ?? initial.mode,
-        bunnySegmentSeq:
-          typeof parsed.bunnySegmentSeq === 'number' &&
-          parsed.bunnySegmentSeq >= 1
-            ? parsed.bunnySegmentSeq
-            : 1,
-        bunnyCreatedAtMs:
-          typeof parsed.bunnyCreatedAtMs === 'number' &&
-          parsed.bunnyCreatedAtMs > 0
-            ? parsed.bunnyCreatedAtMs
-            : initial.bunnyCreatedAtMs,
-        bunnyUpdatedAtMs:
-          typeof parsed.bunnyUpdatedAtMs === 'number' &&
-          parsed.bunnyUpdatedAtMs > 0
-            ? parsed.bunnyUpdatedAtMs
-            : initial.bunnyUpdatedAtMs,
-        bunny: parsed.bunny
-          ? {
-              conversationId: BUNNY_CONVERSATION_ID,
-              source: { kind: 'bunny' },
-              segmentId:
-                typeof parsed.bunny.segmentId === 'string' &&
-                parsed.bunny.segmentId
-                  ? parsed.bunny.segmentId
-                  : 'bunny-seg-1',
-              status: parsed.bunny.status ?? { ...IDLE_STATUS },
-              messages: Array.isArray(parsed.bunny.messages)
-                ? [...parsed.bunny.messages]
-                : [],
-            }
-          : initial.bunny,
-        board: {
-          tasks: Array.isArray(parsed.board?.tasks)
-            ? [...parsed.board.tasks]
-            : [],
-          library: Array.isArray(parsed.board?.library)
-            ? [...parsed.board.library]
-            : [],
-          miniapps: Array.isArray(parsed.board?.miniapps)
-            ? [...parsed.board.miniapps]
-            : [],
-        },
-        details: loadedDetails,
-        miniAppSegmentSeq:
-          parsed.miniAppSegmentSeq &&
-          typeof parsed.miniAppSegmentSeq === 'object' &&
-          !Array.isArray(parsed.miniAppSegmentSeq)
-            ? Object.fromEntries(
-                Object.entries(parsed.miniAppSegmentSeq).filter(
-                  ([k]) => !FORBIDDEN_APP_KEYS.has(k),
-                ),
-              )
-            : {},
-        miniAppDrafts:
-          parsed.miniAppDrafts &&
-          typeof parsed.miniAppDrafts === 'object' &&
-          !Array.isArray(parsed.miniAppDrafts)
-            ? Object.fromEntries(
-                Object.entries(parsed.miniAppDrafts).filter(
-                  ([k, value]) =>
-                    !FORBIDDEN_APP_KEYS.has(k) &&
-                    typeof value === 'string' &&
-                    value.length > 0,
-                ),
-              )
-            : {},
-        miniAppSessionTimestamps:
-          parsed.miniAppSessionTimestamps &&
-          typeof parsed.miniAppSessionTimestamps === 'object' &&
-          !Array.isArray(parsed.miniAppSessionTimestamps)
-            ? Object.fromEntries(
-                Object.entries(parsed.miniAppSessionTimestamps).filter(
-                  ([k]) => !FORBIDDEN_APP_KEYS.has(k),
-                ),
-              )
-            : {},
-        queues: loadedQueues,
-        requestDedupe: loadedRequestDedupe,
-        cards: Array.isArray(parsed.cards) ? [...parsed.cards] : [],
-        notices: Array.isArray(parsed.notices) ? [...parsed.notices] : [],
-        sessionMessages:
-          parsed.sessionMessages &&
-          typeof parsed.sessionMessages === 'object' &&
-          !Array.isArray(parsed.sessionMessages)
-            ? { ...parsed.sessionMessages }
-            : {},
-        bunnyProjectedRuntimeMessageIds: Array.isArray(
-          parsed.bunnyProjectedRuntimeMessageIds,
-        )
-          ? parsed.bunnyProjectedRuntimeMessageIds
-              .filter(
-                (id): id is string =>
-                  typeof id === 'string' && id.trim().length > 0,
-              )
-              .slice(-MAX_PROJECTED_BUNNY_RUNTIME_IDS)
-          : [],
-        bunnyProjectedRuntimeTurnIds: Array.isArray(
-          parsed.bunnyProjectedRuntimeTurnIds,
-        )
-          ? parsed.bunnyProjectedRuntimeTurnIds
-              .filter(
-                (id): id is string =>
-                  typeof id === 'string' && id.trim().length > 0,
-              )
-              .slice(-MAX_PROJECTED_BUNNY_RUNTIME_IDS)
-          : [],
-        deletedHistoryEntryIds: Array.isArray(parsed.deletedHistoryEntryIds)
-          ? parsed.deletedHistoryEntryIds.filter(
-              (id): id is string =>
-                typeof id === 'string' && id.trim().length > 0,
-            )
-          : [],
-        pendingHistoryEntries: Array.isArray(parsed.pendingHistoryEntries)
-          ? parsed.pendingHistoryEntries
-              .map((raw) => sanitizeHistoryEntry(raw))
-              .filter((entry): entry is HistoryEntry => Boolean(entry))
-              .slice(-MAX_NON_RECONSTRUCTABLE_PENDING_HISTORY_ENTRIES)
-          : [],
-        unadmittedStartupSteerMessageIds: Array.isArray(
-          parsed.unadmittedStartupSteerMessageIds,
-        )
-          ? parsed.unadmittedStartupSteerMessageIds.filter(
-              (id): id is string =>
-                typeof id === 'string' && id.trim().length > 0,
-            )
-          : [],
-        ...(parsed.bunnySegmentProjectId === null
-          ? { bunnySegmentProjectId: null }
-          : typeof parsed.bunnySegmentProjectId === 'string' &&
-              parsed.bunnySegmentProjectId.trim().length > 0
-            ? { bunnySegmentProjectId: parsed.bunnySegmentProjectId.trim() }
-            : {}),
-        miniAppSegmentProjectIds:
-          parsed.miniAppSegmentProjectIds &&
-          typeof parsed.miniAppSegmentProjectIds === 'object' &&
-          !Array.isArray(parsed.miniAppSegmentProjectIds)
-            ? Object.fromEntries(
-                Object.entries(parsed.miniAppSegmentProjectIds)
-                  .filter(
-                    ([k, v]) =>
-                      !FORBIDDEN_APP_KEYS.has(k) &&
-                      (v === null ||
-                        (typeof v === 'string' && v.trim().length > 0)),
-                  )
-                  .map(([k, v]) => [
-                    k,
-                    v === null ? null : (v as string).trim(),
-                  ]),
-              )
-            : {},
-        knownBunnyRootSessionIds: Array.isArray(parsed.knownBunnyRootSessionIds)
-          ? [
-              ...new Set(
-                parsed.knownBunnyRootSessionIds
-                  .filter(
-                    (id): id is string =>
-                      typeof id === 'string' && id.trim().length > 0,
-                  )
-                  .map((id) => id.trim()),
-              ),
-            ].slice(-MAX_KNOWN_BUNNY_ROOT_IDS)
-          : [],
-      };
-    } catch {
-      return createInitialPersistedState();
     }
+    const loadedRequestDedupe: Record<string, RequestDedupeEntry[]> = {};
+    if (
+      parsed.requestDedupe &&
+      typeof parsed.requestDedupe === 'object' &&
+      !Array.isArray(parsed.requestDedupe)
+    ) {
+      for (const [convId, rawEntries] of Object.entries(parsed.requestDedupe)) {
+        if (Array.isArray(rawEntries)) {
+          loadedRequestDedupe[convId] = rawEntries.filter(
+            (e): e is RequestDedupeEntry =>
+              Boolean(
+                e &&
+                  typeof e === 'object' &&
+                  typeof e.requestId === 'string' &&
+                  typeof e.fingerprint === 'string' &&
+                  e.result &&
+                  typeof e.result === 'object',
+              ),
+          );
+        }
+      }
+    }
+    const loadedDetails: Record<string, DetailState> = {};
+    if (
+      parsed.details &&
+      typeof parsed.details === 'object' &&
+      !Array.isArray(parsed.details)
+    ) {
+      for (const [appId, detail] of Object.entries(parsed.details)) {
+        if (
+          FORBIDDEN_APP_KEYS.has(appId) ||
+          !detail ||
+          typeof detail !== 'object' ||
+          !Array.isArray(detail.plugins) ||
+          !Array.isArray(detail.messages)
+        ) {
+          continue;
+        }
+        loadedDetails[appId] = {
+          ...detail,
+          conversationId: toMiniAppConversationId(appId),
+        };
+      }
+    }
+    return {
+      schemaVersion: 1,
+      mode: parsed.mode ?? initial.mode,
+      bunnySegmentSeq:
+        typeof parsed.bunnySegmentSeq === 'number' &&
+        parsed.bunnySegmentSeq >= 1
+          ? parsed.bunnySegmentSeq
+          : 1,
+      bunnyCreatedAtMs:
+        typeof parsed.bunnyCreatedAtMs === 'number' &&
+        parsed.bunnyCreatedAtMs > 0
+          ? parsed.bunnyCreatedAtMs
+          : initial.bunnyCreatedAtMs,
+      bunnyUpdatedAtMs:
+        typeof parsed.bunnyUpdatedAtMs === 'number' &&
+        parsed.bunnyUpdatedAtMs > 0
+          ? parsed.bunnyUpdatedAtMs
+          : initial.bunnyUpdatedAtMs,
+      bunny: parsed.bunny
+        ? {
+            conversationId: BUNNY_CONVERSATION_ID,
+            source: { kind: 'bunny' },
+            segmentId:
+              typeof parsed.bunny.segmentId === 'string' &&
+              parsed.bunny.segmentId
+                ? parsed.bunny.segmentId
+                : 'bunny-seg-1',
+            status: parsed.bunny.status ?? { ...IDLE_STATUS },
+            messages: Array.isArray(parsed.bunny.messages)
+              ? [...parsed.bunny.messages]
+              : [],
+          }
+        : initial.bunny,
+      board: {
+        tasks: Array.isArray(parsed.board?.tasks)
+          ? [...parsed.board.tasks]
+          : [],
+        library: Array.isArray(parsed.board?.library)
+          ? [...parsed.board.library]
+          : [],
+        miniapps: Array.isArray(parsed.board?.miniapps)
+          ? [...parsed.board.miniapps]
+          : [],
+      },
+      details: loadedDetails,
+      miniAppSegmentSeq:
+        parsed.miniAppSegmentSeq &&
+        typeof parsed.miniAppSegmentSeq === 'object' &&
+        !Array.isArray(parsed.miniAppSegmentSeq)
+          ? Object.fromEntries(
+              Object.entries(parsed.miniAppSegmentSeq).filter(
+                ([k]) => !FORBIDDEN_APP_KEYS.has(k),
+              ),
+            )
+          : {},
+      miniAppDrafts:
+        parsed.miniAppDrafts &&
+        typeof parsed.miniAppDrafts === 'object' &&
+        !Array.isArray(parsed.miniAppDrafts)
+          ? Object.fromEntries(
+              Object.entries(parsed.miniAppDrafts).filter(
+                ([k, value]) =>
+                  !FORBIDDEN_APP_KEYS.has(k) &&
+                  typeof value === 'string' &&
+                  value.length > 0,
+              ),
+            )
+          : {},
+      miniAppSessionTimestamps:
+        parsed.miniAppSessionTimestamps &&
+        typeof parsed.miniAppSessionTimestamps === 'object' &&
+        !Array.isArray(parsed.miniAppSessionTimestamps)
+          ? Object.fromEntries(
+              Object.entries(parsed.miniAppSessionTimestamps).filter(
+                ([k]) => !FORBIDDEN_APP_KEYS.has(k),
+              ),
+            )
+          : {},
+      queues: loadedQueues,
+      requestDedupe: loadedRequestDedupe,
+      cards: Array.isArray(parsed.cards) ? [...parsed.cards] : [],
+      notices: Array.isArray(parsed.notices) ? [...parsed.notices] : [],
+      sessionMessages:
+        parsed.sessionMessages &&
+        typeof parsed.sessionMessages === 'object' &&
+        !Array.isArray(parsed.sessionMessages)
+          ? { ...parsed.sessionMessages }
+          : {},
+      bunnyProjectedRuntimeMessageIds: Array.isArray(
+        parsed.bunnyProjectedRuntimeMessageIds,
+      )
+        ? parsed.bunnyProjectedRuntimeMessageIds
+            .filter(
+              (id): id is string =>
+                typeof id === 'string' && id.trim().length > 0,
+            )
+            .slice(-MAX_PROJECTED_BUNNY_RUNTIME_IDS)
+        : [],
+      bunnyProjectedRuntimeTurnIds: Array.isArray(
+        parsed.bunnyProjectedRuntimeTurnIds,
+      )
+        ? parsed.bunnyProjectedRuntimeTurnIds
+            .filter(
+              (id): id is string =>
+                typeof id === 'string' && id.trim().length > 0,
+            )
+            .slice(-MAX_PROJECTED_BUNNY_RUNTIME_IDS)
+        : [],
+      deletedHistoryEntryIds: Array.isArray(parsed.deletedHistoryEntryIds)
+        ? parsed.deletedHistoryEntryIds.filter(
+            (id): id is string =>
+              typeof id === 'string' && id.trim().length > 0,
+          )
+        : [],
+      pendingHistoryEntries: Array.isArray(parsed.pendingHistoryEntries)
+        ? parsed.pendingHistoryEntries
+            .map((raw) => sanitizeHistoryEntry(raw))
+            .filter((entry): entry is HistoryEntry => Boolean(entry))
+            .slice(-MAX_NON_RECONSTRUCTABLE_PENDING_HISTORY_ENTRIES)
+        : [],
+      unadmittedStartupSteerMessageIds: Array.isArray(
+        parsed.unadmittedStartupSteerMessageIds,
+      )
+        ? parsed.unadmittedStartupSteerMessageIds.filter(
+            (id): id is string =>
+              typeof id === 'string' && id.trim().length > 0,
+          )
+        : [],
+      ...(parsed.bunnySegmentProjectId === null
+        ? { bunnySegmentProjectId: null }
+        : typeof parsed.bunnySegmentProjectId === 'string' &&
+            parsed.bunnySegmentProjectId.trim().length > 0
+          ? { bunnySegmentProjectId: parsed.bunnySegmentProjectId.trim() }
+          : {}),
+      miniAppSegmentProjectIds:
+        parsed.miniAppSegmentProjectIds &&
+        typeof parsed.miniAppSegmentProjectIds === 'object' &&
+        !Array.isArray(parsed.miniAppSegmentProjectIds)
+          ? Object.fromEntries(
+              Object.entries(parsed.miniAppSegmentProjectIds)
+                .filter(
+                  ([k, v]) =>
+                    !FORBIDDEN_APP_KEYS.has(k) &&
+                    (v === null ||
+                      (typeof v === 'string' && v.trim().length > 0)),
+                )
+                .map(([k, v]) => [k, v === null ? null : (v as string).trim()]),
+            )
+          : {},
+      knownBunnyRootSessionIds: Array.isArray(parsed.knownBunnyRootSessionIds)
+        ? [
+            ...new Set(
+              parsed.knownBunnyRootSessionIds
+                .filter(
+                  (id): id is string =>
+                    typeof id === 'string' && id.trim().length > 0,
+                )
+                .map((id) => id.trim()),
+            ),
+          ].slice(-MAX_KNOWN_BUNNY_ROOT_IDS)
+        : [],
+    };
   }
 
   private persistState(): void {
@@ -3038,13 +3056,23 @@ export class TinyBunnyCoreEngine {
     CreateLocalRuntimeHostOptions['hostToolContributor']
   > {
     const swarmContributor = this.swarm.createHostToolContributor();
+    const historyContributor = createOwnChatContributor(
+      this.history,
+      (sessionId, agentName) =>
+        !this.closed &&
+        sessionId === this.bunnyMainSessionId &&
+        agentName === this.bunnyAgentName,
+      () =>
+        this.resolveExposedSegmentProjectId({ kind: 'bunny' }) ?? '__default__',
+    );
     const customContributor = this.hostToolContributor;
     return async (context) => {
       const swarmTools = await swarmContributor(context);
       const customTools = customContributor
         ? await customContributor(context)
         : [];
-      return [...swarmTools, ...customTools];
+      const historyTools = await historyContributor(context);
+      return [...swarmTools, ...historyTools, ...customTools];
     };
   }
 
@@ -4820,6 +4848,7 @@ export class TinyBunnyCoreEngine {
   private loadPrivateArtifactIndex(): void {
     this.artifactRecordsById.clear();
     this.catalogManagedArtifactIds.clear();
+    this.artifactWriteVersionById.clear();
     if (!existsSync(this.privateArtifactsFilePath)) return;
     try {
       const parsed = JSON.parse(
@@ -4924,11 +4953,87 @@ export class TinyBunnyCoreEngine {
     );
   }
 
+  private enqueueArtifactBoundaryOp<T>(op: () => Promise<T>): Promise<T> {
+    const run = this.artifactBoundaryChain.then(op, op);
+    this.artifactBoundaryChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private writeArtifactLibraryEntry(
+    item: LibraryItem,
+    options?: {
+      readonly record?: CoreArtifactRecord;
+      readonly catalogManaged?: boolean;
+      readonly persistPrivateIndex?: boolean;
+      readonly persist?: boolean;
+      readonly recordWriteVersion?: boolean;
+    },
+  ): void {
+    const idx = this.state.board.library.findIndex((l) => l.id === item.id);
+    if (idx >= 0) {
+      this.state.board.library[idx] = item;
+    } else {
+      this.state.board.library.unshift(item);
+    }
+    if (options?.record) {
+      this.artifactRecordsById.set(item.id, options.record);
+    }
+    if (options?.catalogManaged === false) {
+      this.catalogManagedArtifactIds.delete(item.id);
+    }
+    if (options?.recordWriteVersion !== false) {
+      this.artifactWriteVersion += 1;
+      this.artifactWriteVersionById.set(item.id, this.artifactWriteVersion);
+    }
+    if (options?.persistPrivateIndex) {
+      this.persistPrivateArtifactIndex();
+    }
+    if (options?.persist !== false) {
+      this.persistState();
+    }
+    this.events.emit({ type: 'library.added', item });
+  }
+
+  private resolveLiveMiniAppOpenability(
+    record: CoreArtifactRecord,
+  ): LibraryItem {
+    const item = record.item;
+    if (item.kind === 'link' || item.fileStatus !== 'available') {
+      return item;
+    }
+    const nextMatchedApp = matchMiniAppForArtifact(
+      item.kind,
+      item.extension ?? '',
+      record.originAppId,
+      this.state.board.miniapps,
+    );
+    const nextOpenable = nextMatchedApp ? 'miniapp' : 'system';
+    if (item.appId === nextMatchedApp && item.openable === nextOpenable) {
+      return item;
+    }
+    const updatedItem: LibraryItem = {
+      ...item,
+      openable: nextOpenable,
+    };
+    if (nextMatchedApp !== undefined) {
+      updatedItem.appId = nextMatchedApp;
+    } else {
+      delete updatedItem.appId;
+    }
+    return updatedItem;
+  }
+
   private updateArtifactStatusInState(
     artifactId: string,
     nextStatus: 'available' | 'missing' | 'unavailable',
     reason: string | undefined,
-    options?: { readonly persist?: boolean },
+    options?: {
+      readonly persist?: boolean;
+      readonly recordWriteVersion?: boolean;
+    },
   ): boolean {
     let changed = false;
     let resolvedAppIdForRefs: string | undefined;
@@ -4982,10 +5087,11 @@ export class TinyBunnyCoreEngine {
               (prev.kind === 'link' ? '在线链接' : '已核验交付物')
             : prev.summary;
 
+      const fileStatusChanged =
+        prev.fileStatus !== nextStatus || prev.unavailableReason !== nextReason;
       if (
-        prev.fileStatus !== nextStatus ||
+        fileStatusChanged ||
         prev.openable !== nextOpenable ||
-        prev.unavailableReason !== nextReason ||
         prev.appId !== matchedAppId ||
         prev.summary !== nextSummary
       ) {
@@ -5005,14 +5111,14 @@ export class TinyBunnyCoreEngine {
         } else {
           delete nextItem.unavailableReason;
         }
-        this.state.board.library[libIdx] = nextItem;
-        if (existingRecord) {
-          this.artifactRecordsById.set(artifactId, {
-            ...existingRecord,
-            item: nextItem,
-          });
-        }
-        this.events.emit({ type: 'library.added', item: nextItem });
+        this.writeArtifactLibraryEntry(nextItem, {
+          ...(existingRecord
+            ? { record: { ...existingRecord, item: nextItem } }
+            : {}),
+          persist: false,
+          recordWriteVersion:
+            fileStatusChanged && options?.recordWriteVersion !== false,
+        });
         changed = true;
       }
     }
@@ -5074,6 +5180,7 @@ export class TinyBunnyCoreEngine {
       if (
         this.updateArtifactStatusInState(item.id, 'available', undefined, {
           persist: false,
+          recordWriteVersion: false,
         })
       ) {
         anyChanged = true;
@@ -5126,6 +5233,120 @@ export class TinyBunnyCoreEngine {
     if (anyChanged || this.statePersistPending) {
       this.persistState();
     }
+  }
+
+  private revalidateAllArtifactsBoundaryAsync(): Promise<void> {
+    return this.enqueueArtifactBoundaryOp(async () => {
+      let anyChanged = false;
+      let verifiedVersion = -1;
+      while (verifiedVersion !== this.folderAuthVersion) {
+        verifiedVersion = this.folderAuthVersion;
+        const passWriteVersion = this.artifactWriteVersion;
+        const authorizedPaths = this.getAuthorizedFolderPaths();
+        const preparedRoots = await prepareArtifactBoundaryRoots(
+          authorizedPaths,
+          this.workspaceAliases,
+        );
+        if (this.folderAuthVersion !== verifiedVersion) {
+          continue;
+        }
+
+        const entries = Array.from(this.artifactRecordsById.entries());
+        let restarted = false;
+        for (
+          let chunkStart = 0;
+          chunkStart < entries.length;
+          chunkStart += ARTIFACT_BOUNDARY_BATCH_CONCURRENCY
+        ) {
+          const chunk = entries.slice(
+            chunkStart,
+            chunkStart + ARTIFACT_BOUNDARY_BATCH_CONCURRENCY,
+          );
+          const chunkResults = await Promise.all(
+            chunk.map(async ([, record]) => {
+              if (
+                record.item.kind === 'link' ||
+                !record.resolvedHostPath ||
+                record.upstreamUnavailable
+              ) {
+                return undefined;
+              }
+              return verifyLocalFileBoundaryAsync(
+                record.resolvedHostPath,
+                record.workspaceDir,
+                authorizedPaths,
+                this.workspaceAliases,
+                preparedRoots,
+              );
+            }),
+          );
+          if (this.folderAuthVersion !== verifiedVersion) {
+            restarted = true;
+            break;
+          }
+          for (let i = 0; i < chunk.length; i += 1) {
+            const entry = chunk[i];
+            const recheck = chunkResults[i];
+            if (!entry || !recheck) continue;
+            const [id, snapshotRecord] = entry;
+            const currentRecord = this.artifactRecordsById.get(id);
+            if (
+              !currentRecord ||
+              currentRecord.resolvedHostPath !== snapshotRecord.resolvedHostPath
+            ) {
+              continue;
+            }
+            if (
+              (this.artifactWriteVersionById.get(id) ?? 0) > passWriteVersion
+            ) {
+              continue;
+            }
+            if (recheck.fileStatus === 'available') {
+              if (
+                this.updateArtifactStatusInState(id, 'available', undefined, {
+                  persist: false,
+                })
+              ) {
+                anyChanged = true;
+              }
+            } else if (
+              recheck.fileStatus === 'missing' ||
+              recheck.fileStatus === 'unavailable'
+            ) {
+              const reason =
+                recheck.unavailableReason ??
+                (recheck.fileStatus === 'missing'
+                  ? '文件已移动、重命名或删除。'
+                  : '目录授权已撤销，文件已无法访问。');
+              if (
+                this.updateArtifactStatusInState(
+                  id,
+                  recheck.fileStatus,
+                  reason,
+                  {
+                    persist: false,
+                  },
+                )
+              ) {
+                anyChanged = true;
+              }
+            }
+          }
+          if (
+            chunkStart + ARTIFACT_BOUNDARY_BATCH_CONCURRENCY <
+            entries.length
+          ) {
+            await yieldToEventLoop();
+          }
+        }
+        if (restarted) {
+          continue;
+        }
+      }
+      if (anyChanged || this.statePersistPending) {
+        this.persistState();
+      }
+    });
   }
 
   private recordKnownBunnyRootSessionId(
@@ -5358,220 +5579,330 @@ export class TinyBunnyCoreEngine {
           miniAppSessionToAppId.set(detail.sessionId, appId);
       }
 
-      const existingLibraryBeforeSync = new Map<string, LibraryItem>();
-      for (const item of this.state.board.library) {
-        existingLibraryBeforeSync.set(item.id, item);
-      }
-
-      const authVersionBeforeCatalog = this.folderAuthVersion;
-      const rawArtifactResult = await syncArtifactCatalogFromRuntime({
-        cliService: host.cliService,
-        spaceNamesById: this.spaceNamesById,
-        childToTaskId: this.childToTaskId,
-        knownTaskSessionIds: this.knownTaskSessionIds,
-        miniAppSessionToAppId,
-        miniapps: this.state.board.miniapps,
-        authorizedFolderPaths: this.getAuthorizedFolderPaths(),
-        workspaceAliases: this.workspaceAliases,
-        existingLibraryById: existingLibraryBeforeSync,
-        ...(this.artifactCatalogResumeCursor
-          ? { startCursor: this.artifactCatalogResumeCursor }
-          : {}),
-      });
-
-      // If folder grants changed while async catalog pagination was in flight, immediately
-      // revalidate fetched records against the latest authorized folder set before committing.
-      let artifactResult = rawArtifactResult;
-      if (
-        rawArtifactResult.supported &&
-        this.folderAuthVersion !== authVersionBeforeCatalog
-      ) {
-        const latestAuthorized = this.getAuthorizedFolderPaths();
-        const refreshedRecords: CoreArtifactRecord[] = [];
-        const refreshedRecordsById = new Map<string, CoreArtifactRecord>();
-        const refreshedArtifactsByTaskId = new Map<string, ArtifactRef[]>();
-        for (const record of rawArtifactResult.records) {
-          let nextRecord = record;
-          if (
-            record.item.kind !== 'link' &&
-            record.resolvedHostPath &&
-            !record.upstreamUnavailable
-          ) {
-            const recheck = verifyLocalFileBoundary(
-              record.resolvedHostPath,
-              record.workspaceDir,
-              latestAuthorized,
-              this.workspaceAliases,
-            );
-            const nextStatus = recheck.fileStatus;
-            const nextMatchedApp =
-              nextStatus === 'available'
-                ? matchMiniAppForArtifact(
-                    record.item.kind,
-                    record.item.extension ?? '',
-                    record.originAppId,
-                    this.state.board.miniapps,
-                  )
-                : record.originAppId;
-            const nextOpenable =
-              nextStatus !== 'available'
-                ? 'unavailable'
-                : nextMatchedApp
-                  ? 'miniapp'
-                  : 'system';
-            const nextSummary = buildArtifactSummary({
-              kind: record.item.kind,
-              role: record.item.role ?? 'deliverable',
-              fileStatus: nextStatus,
-              ...(record.sessionTitle
-                ? { sessionTitle: record.sessionTitle }
-                : {}),
-              ...(record.item.spaceName
-                ? { spaceName: record.item.spaceName }
-                : {}),
-            });
-            const nextItem: LibraryItem = {
-              ...record.item,
-              fileStatus: nextStatus,
-              openable: nextOpenable,
-              summary: nextSummary,
-            };
-            if (nextMatchedApp !== undefined) {
-              nextItem.appId = nextMatchedApp;
-            } else {
-              delete nextItem.appId;
-            }
-            if (nextStatus !== 'available' && recheck.unavailableReason) {
-              nextItem.unavailableReason = recheck.unavailableReason;
-            } else {
-              delete nextItem.unavailableReason;
-            }
-            nextRecord = {
-              ...record,
-              item: nextItem,
-              ...((recheck.resolvedPath ?? recheck.candidatePath)
-                ? {
-                    resolvedHostPath:
-                      recheck.resolvedPath ?? recheck.candidatePath,
-                  }
-                : {}),
-            };
-          }
-          refreshedRecords.push(nextRecord);
-          refreshedRecordsById.set(nextRecord.item.id, nextRecord);
-          if (nextRecord.item.taskId) {
-            const list =
-              refreshedArtifactsByTaskId.get(nextRecord.item.taskId) ?? [];
-            list.push(toArtifactRef(nextRecord.item));
-            refreshedArtifactsByTaskId.set(nextRecord.item.taskId, list);
-          }
+      const artifactResult = await this.enqueueArtifactBoundaryOp(async () => {
+        const existingLibraryBeforeSync = new Map<string, LibraryItem>();
+        for (const item of this.state.board.library) {
+          existingLibraryBeforeSync.set(item.id, item);
         }
-        artifactResult = {
-          ...rawArtifactResult,
-          records: refreshedRecords,
-          items: refreshedRecords.map((r) => r.item),
-          recordsById: refreshedRecordsById,
-          artifactsByTaskId: refreshedArtifactsByTaskId,
+
+        const authVersionBeforeCatalog = this.folderAuthVersion;
+        const writeVersionBeforeCatalog = this.artifactWriteVersion;
+        const rawArtifactResult = await syncArtifactCatalogFromRuntime({
+          cliService: host.cliService,
+          spaceNamesById: this.spaceNamesById,
+          childToTaskId: this.childToTaskId,
+          knownTaskSessionIds: this.knownTaskSessionIds,
+          miniAppSessionToAppId,
+          miniapps: this.state.board.miniapps,
+          authorizedFolderPaths: this.getAuthorizedFolderPaths(),
+          workspaceAliases: this.workspaceAliases,
+          existingLibraryById: existingLibraryBeforeSync,
+          ...(this.artifactCatalogResumeCursor
+            ? { startCursor: this.artifactCatalogResumeCursor }
+            : {}),
+        });
+
+        // If folder grants changed while async catalog pagination was in flight, immediately
+        // revalidate fetched records against the latest authorized folder set before committing.
+        // Keep `writeVersionBeforeCatalog` fixed across recheck iterations so direct writes
+        // (e.g. `registerMiniAppArtifact` setting `catalogManaged: false`) that happened before a
+        // concurrent `folderAuthVersion` change are never overwritten or re-added to
+        // `catalogManagedArtifactIds` at commit time.
+        let result = rawArtifactResult;
+        let verifiedAuthVersion = authVersionBeforeCatalog;
+        while (
+          result.supported &&
+          this.folderAuthVersion !== verifiedAuthVersion
+        ) {
+          verifiedAuthVersion = this.folderAuthVersion;
+          const latestAuthorized = this.getAuthorizedFolderPaths();
+          const preparedRoots = await prepareArtifactBoundaryRoots(
+            latestAuthorized,
+            this.workspaceAliases,
+          );
+          if (this.folderAuthVersion !== verifiedAuthVersion) {
+            continue;
+          }
+          const sourceRecords = result.records;
+          const refreshedRecords: CoreArtifactRecord[] = [];
+          const refreshedRecordsById = new Map<string, CoreArtifactRecord>();
+          const refreshedArtifactsByTaskId = new Map<string, ArtifactRef[]>();
+          let restarted = false;
+
+          for (
+            let chunkStart = 0;
+            chunkStart < sourceRecords.length;
+            chunkStart += ARTIFACT_BOUNDARY_BATCH_CONCURRENCY
+          ) {
+            const chunk = sourceRecords.slice(
+              chunkStart,
+              chunkStart + ARTIFACT_BOUNDARY_BATCH_CONCURRENCY,
+            );
+            const chunkRechecks = await Promise.all(
+              chunk.map(async (record) => {
+                if (
+                  record.item.kind === 'link' ||
+                  !record.resolvedHostPath ||
+                  record.upstreamUnavailable
+                ) {
+                  return undefined;
+                }
+                return verifyLocalFileBoundaryAsync(
+                  record.resolvedHostPath,
+                  record.workspaceDir,
+                  latestAuthorized,
+                  this.workspaceAliases,
+                  preparedRoots,
+                );
+              }),
+            );
+            if (this.folderAuthVersion !== verifiedAuthVersion) {
+              restarted = true;
+              break;
+            }
+            for (let i = 0; i < chunk.length; i += 1) {
+              const record = chunk[i];
+              if (!record) continue;
+              let nextRecord = record;
+              const recheck = chunkRechecks[i];
+              if (recheck) {
+                const nextStatus = recheck.fileStatus;
+                const nextMatchedApp =
+                  nextStatus === 'available'
+                    ? matchMiniAppForArtifact(
+                        record.item.kind,
+                        record.item.extension ?? '',
+                        record.originAppId,
+                        this.state.board.miniapps,
+                      )
+                    : record.originAppId;
+                const nextOpenable =
+                  nextStatus !== 'available'
+                    ? 'unavailable'
+                    : nextMatchedApp
+                      ? 'miniapp'
+                      : 'system';
+                const nextSummary = buildArtifactSummary({
+                  kind: record.item.kind,
+                  role: record.item.role ?? 'deliverable',
+                  fileStatus: nextStatus,
+                  ...(record.sessionTitle
+                    ? { sessionTitle: record.sessionTitle }
+                    : {}),
+                  ...(record.item.spaceName
+                    ? { spaceName: record.item.spaceName }
+                    : {}),
+                });
+                const nextItem: LibraryItem = {
+                  ...record.item,
+                  fileStatus: nextStatus,
+                  openable: nextOpenable,
+                  summary: nextSummary,
+                };
+                if (nextMatchedApp !== undefined) {
+                  nextItem.appId = nextMatchedApp;
+                } else {
+                  delete nextItem.appId;
+                }
+                if (nextStatus !== 'available' && recheck.unavailableReason) {
+                  nextItem.unavailableReason = recheck.unavailableReason;
+                } else {
+                  delete nextItem.unavailableReason;
+                }
+                nextRecord = {
+                  ...record,
+                  item: nextItem,
+                  ...((recheck.resolvedPath ?? recheck.candidatePath)
+                    ? {
+                        resolvedHostPath:
+                          recheck.resolvedPath ?? recheck.candidatePath,
+                      }
+                    : {}),
+                };
+              }
+              refreshedRecords.push(nextRecord);
+              refreshedRecordsById.set(nextRecord.item.id, nextRecord);
+              if (nextRecord.item.taskId) {
+                const list =
+                  refreshedArtifactsByTaskId.get(nextRecord.item.taskId) ?? [];
+                list.push(toArtifactRef(nextRecord.item));
+                refreshedArtifactsByTaskId.set(nextRecord.item.taskId, list);
+              }
+            }
+            if (
+              chunkStart + ARTIFACT_BOUNDARY_BATCH_CONCURRENCY <
+              sourceRecords.length
+            ) {
+              await yieldToEventLoop();
+            }
+          }
+          if (restarted) {
+            continue;
+          }
+          result = {
+            ...result,
+            records: refreshedRecords,
+            items: refreshedRecords.map((r) => r.item),
+            recordsById: refreshedRecordsById,
+            artifactsByTaskId: refreshedArtifactsByTaskId,
+          };
+        }
+
+        if (result.supported) {
+          this.artifactCatalogResumeCursor = result.incomplete
+            ? result.nextCursor
+            : undefined;
+        }
+
+        this.artifactCatalogStatus = {
+          supported: result.supported,
+          incomplete: result.incomplete,
+          indexing: result.indexing,
+          indexErrorCount: result.indexErrorCount,
+          ...(result.unsupportedReason
+            ? { unsupportedReason: result.unsupportedReason }
+            : {}),
         };
-      }
 
-      if (artifactResult.supported) {
-        this.artifactCatalogResumeCursor = artifactResult.incomplete
-          ? artifactResult.nextCursor
-          : undefined;
-      }
+        if (result.supported) {
+          const existingLibraryById = new Map<string, LibraryItem>();
+          for (const item of this.state.board.library) {
+            existingLibraryById.set(item.id, item);
+          }
 
-      this.artifactCatalogStatus = {
-        supported: artifactResult.supported,
-        incomplete: artifactResult.incomplete,
-        indexing: artifactResult.indexing,
-        indexErrorCount: artifactResult.indexErrorCount,
-        ...(artifactResult.unsupportedReason
-          ? { unsupportedReason: artifactResult.unsupportedReason }
-          : {}),
-      };
+          const previousManagedIds = new Set(this.catalogManagedArtifactIds);
+          // Only prune missing catalog items after a complete pass that started from cursor 0.
+          const allowPrune =
+            !result.incomplete && !result.indexing && !result.resumedFromCursor;
+          let privateIndexChanged = false;
+          if (allowPrune) {
+            for (const oldId of previousManagedIds) {
+              if (
+                !result.recordsById.has(oldId) &&
+                (this.artifactWriteVersionById.get(oldId) ?? 0) <=
+                  writeVersionBeforeCatalog
+              ) {
+                this.artifactRecordsById.delete(oldId);
+                this.catalogManagedArtifactIds.delete(oldId);
+                this.artifactWriteVersionById.delete(oldId);
+                privateIndexChanged = true;
+              }
+            }
+          }
 
-      const existingLibraryById = new Map<string, LibraryItem>();
-      for (const item of this.state.board.library) {
-        existingLibraryById.set(item.id, item);
-      }
+          const effectiveRecords: CoreArtifactRecord[] = [];
+          const effectiveRecordsById = new Map<string, CoreArtifactRecord>();
+          const effectiveArtifactsByTaskId = new Map<string, ArtifactRef[]>();
+          const nextLibrary: LibraryItem[] = [];
+          const emittedItems: LibraryItem[] = [];
+          const seenNextIds = new Set<string>();
 
-      if (artifactResult.supported) {
-        const previousManagedIds = new Set(this.catalogManagedArtifactIds);
-        // Only prune missing catalog items after a complete pass that started from cursor 0.
-        const allowPrune =
-          !artifactResult.incomplete &&
-          !artifactResult.indexing &&
-          !artifactResult.resumedFromCursor;
-        let privateIndexChanged = false;
-        if (allowPrune) {
-          for (const oldId of previousManagedIds) {
-            if (!artifactResult.recordsById.has(oldId)) {
-              this.artifactRecordsById.delete(oldId);
-              this.catalogManagedArtifactIds.delete(oldId);
+          for (const record of result.records) {
+            const id = record.item.id;
+            const liveWriteVersion = this.artifactWriteVersionById.get(id) ?? 0;
+            if (liveWriteVersion > writeVersionBeforeCatalog) {
+              // Preserve fresher direct/status writes (openArtifact, registerMiniAppArtifact,
+              // addLibraryItem) that occurred while async catalog sync was yielded.
+              const liveItem = existingLibraryById.get(id);
+              const liveRecord = this.artifactRecordsById.get(id);
+              if (liveItem) {
+                seenNextIds.add(id);
+                nextLibrary.push(liveItem);
+                if (liveItem.taskId) {
+                  const list =
+                    effectiveArtifactsByTaskId.get(liveItem.taskId) ?? [];
+                  list.push(toArtifactRef(liveItem));
+                  effectiveArtifactsByTaskId.set(liveItem.taskId, list);
+                }
+              }
+              if (liveRecord) {
+                effectiveRecords.push(liveRecord);
+                effectiveRecordsById.set(id, liveRecord);
+              }
+              continue;
+            }
+
+            const committedItem = this.resolveLiveMiniAppOpenability(record);
+            const committedRecord =
+              committedItem === record.item
+                ? record
+                : { ...record, item: committedItem };
+            const prevRec = this.artifactRecordsById.get(id);
+            if (
+              !prevRec ||
+              prevRec.resolvedHostPath !== committedRecord.resolvedHostPath ||
+              prevRec.workspaceDir !== committedRecord.workspaceDir ||
+              prevRec.originAppId !== committedRecord.originAppId ||
+              prevRec.sessionTitle !== committedRecord.sessionTitle ||
+              prevRec.upstreamUnavailable !==
+                committedRecord.upstreamUnavailable ||
+              !previousManagedIds.has(id)
+            ) {
               privateIndexChanged = true;
             }
+            this.artifactRecordsById.set(id, committedRecord);
+            this.catalogManagedArtifactIds.add(id);
+            effectiveRecords.push(committedRecord);
+            effectiveRecordsById.set(id, committedRecord);
+            seenNextIds.add(id);
+            nextLibrary.push(committedItem);
+            if (committedItem.taskId) {
+              const list =
+                effectiveArtifactsByTaskId.get(committedItem.taskId) ?? [];
+              list.push(toArtifactRef(committedItem));
+              effectiveArtifactsByTaskId.set(committedItem.taskId, list);
+            }
+            const prev = existingLibraryById.get(id);
+            if (!prev || !isLibraryItemEqual(prev, committedItem)) {
+              emittedItems.push(committedItem);
+            }
           }
-        }
-        for (const [id, record] of artifactResult.recordsById.entries()) {
-          const prevRec = this.artifactRecordsById.get(id);
-          if (
-            !prevRec ||
-            prevRec.resolvedHostPath !== record.resolvedHostPath ||
-            prevRec.workspaceDir !== record.workspaceDir ||
-            prevRec.originAppId !== record.originAppId ||
-            prevRec.sessionTitle !== record.sessionTitle ||
-            prevRec.upstreamUnavailable !== record.upstreamUnavailable ||
-            !previousManagedIds.has(id)
-          ) {
-            privateIndexChanged = true;
+
+          // Preserve non-catalog items (e.g., MiniApp deliverables registered directly with Core),
+          // AND when pagination was incomplete/indexing/resumed, preserve previously synced catalog items
+          // instead of silently pruning them.
+          for (const existing of this.state.board.library) {
+            if (seenNextIds.has(existing.id)) {
+              continue;
+            }
+            if (
+              allowPrune &&
+              previousManagedIds.has(existing.id) &&
+              (this.artifactWriteVersionById.get(existing.id) ?? 0) <=
+                writeVersionBeforeCatalog
+            ) {
+              continue;
+            }
+            seenNextIds.add(existing.id);
+            nextLibrary.push(existing);
           }
-          this.artifactRecordsById.set(id, record);
-          this.catalogManagedArtifactIds.add(id);
+
+          const libraryChanged =
+            emittedItems.length > 0 ||
+            nextLibrary.length !== this.state.board.library.length;
+          if (libraryChanged) {
+            this.state.board.library = nextLibrary;
+            stateDirty = true;
+            this.statePersistPending = true;
+            for (const changed of emittedItems) {
+              this.events.emit({ type: 'library.added', item: changed });
+            }
+          }
+          if (privateIndexChanged || libraryChanged) {
+            this.persistPrivateArtifactIndex();
+          }
+
+          result = {
+            ...result,
+            records: effectiveRecords,
+            items: effectiveRecords.map((r) => r.item),
+            recordsById: effectiveRecordsById,
+            artifactsByTaskId: effectiveArtifactsByTaskId,
+          };
         }
 
-        const nextLibrary: LibraryItem[] = [];
-        const emittedItems: LibraryItem[] = [];
-        const seenNextIds = new Set<string>();
-
-        for (const item of artifactResult.items) {
-          seenNextIds.add(item.id);
-          nextLibrary.push(item);
-          const prev = existingLibraryById.get(item.id);
-          if (!prev || !isLibraryItemEqual(prev, item)) {
-            emittedItems.push(item);
-          }
-        }
-
-        // Preserve non-catalog items (e.g., MiniApp deliverables registered directly with Core),
-        // AND when pagination was incomplete/indexing/resumed, preserve previously synced catalog items
-        // instead of silently pruning them.
-        for (const existing of this.state.board.library) {
-          if (seenNextIds.has(existing.id)) {
-            continue;
-          }
-          if (allowPrune && previousManagedIds.has(existing.id)) {
-            continue;
-          }
-          seenNextIds.add(existing.id);
-          nextLibrary.push(existing);
-        }
-
-        const libraryChanged =
-          emittedItems.length > 0 ||
-          nextLibrary.length !== this.state.board.library.length;
-        if (libraryChanged) {
-          this.state.board.library = nextLibrary;
-          stateDirty = true;
-          this.statePersistPending = true;
-          for (const changed of emittedItems) {
-            this.events.emit({ type: 'library.added', item: changed });
-          }
-        }
-        if (privateIndexChanged || libraryChanged) {
-          this.persistPrivateArtifactIndex();
-        }
-      }
+        return result;
+      });
 
       const allowTaskArtifactPrune =
         artifactResult.supported &&
@@ -6505,10 +6836,11 @@ export class TinyBunnyCoreEngine {
       authorizedFolderPaths: this.getAuthorizedFolderPaths(),
       workspaceAliases: this.workspaceAliases,
     });
-    this.artifactRecordsById.set(record.item.id, record);
-    this.catalogManagedArtifactIds.delete(record.item.id);
-    this.persistPrivateArtifactIndex();
-    this.addLibraryItem(record.item);
+    this.writeArtifactLibraryEntry(record.item, {
+      record,
+      catalogManaged: false,
+      persistPrivateIndex: true,
+    });
     return record.item;
   }
 
@@ -7433,7 +7765,8 @@ export class TinyBunnyCoreEngine {
 
   getSettings(): Settings {
     const base = this.settings.getSettings();
-    const providers = this.cliAccount.getUnifiedProviderStatuses();
+    const catalog = this.cliAccount.getRunnableCliModelCatalog();
+    const providers = this.cliAccount.getUnifiedProviderStatuses(catalog);
     const projectedPlugins = this.cliExtensions.getProjectedPluginConnections();
     const projectedPluginIds = new Set(projectedPlugins.map((c) => c.id));
     const standaloneConnections = base.connections.filter(
@@ -7448,6 +7781,7 @@ export class TinyBunnyCoreEngine {
       models: {
         ...base.models,
         providers,
+        ...(catalog.defaultModel && { fallbackModel: catalog.defaultModel }),
       },
       connections: [...standaloneConnections, ...projectedPlugins],
     };
@@ -7664,7 +7998,7 @@ export class TinyBunnyCoreEngine {
           revokedFolderPath,
         );
       } finally {
-        this.revalidateAllArtifactsBoundary();
+        await this.revalidateAllArtifactsBoundaryAsync();
       }
       if (this.usesNativeRuntimeQueue() && this.runtimeHost) {
         await this.cancelNativeQueuedItemsForInvalidFolders(
@@ -7687,7 +8021,7 @@ export class TinyBunnyCoreEngine {
           );
         }
       } finally {
-        this.revalidateAllArtifactsBoundary();
+        await this.revalidateAllArtifactsBoundaryAsync();
       }
       if (this.usesNativeRuntimeQueue() && this.runtimeHost) {
         await this.cancelNativeQueuedItemsForInvalidFolders(
@@ -7730,7 +8064,7 @@ export class TinyBunnyCoreEngine {
         );
       }
     } finally {
-      this.revalidateAllArtifactsBoundary();
+      await this.revalidateAllArtifactsBoundaryAsync();
     }
     if (this.usesNativeRuntimeQueue() && this.runtimeHost) {
       await this.cancelNativeQueuedItemsForInvalidFolders(
@@ -17539,14 +17873,7 @@ export class TinyBunnyCoreEngine {
    * Core-internal helper to add an artifact to the Library drawer.
    */
   addLibraryItem(item: LibraryItem): void {
-    const idx = this.state.board.library.findIndex((l) => l.id === item.id);
-    if (idx >= 0) {
-      this.state.board.library[idx] = item;
-    } else {
-      this.state.board.library.unshift(item);
-    }
-    this.persistState();
-    this.events.emit({ type: 'library.added', item });
+    this.writeArtifactLibraryEntry(item);
   }
 
   /** Waits for any in-flight turns, native queue observers, background reply syncs, scheduled queue drains, and history archives to settle (useful for deterministic tests and graceful drain). */
@@ -17567,6 +17894,7 @@ export class TinyBunnyCoreEngine {
       ]);
     }
     await this.bunnyReplySyncChain.catch(() => undefined);
+    await this.artifactBoundaryChain.catch(() => undefined);
     while (this.pendingHistoryArchives.size > 0) {
       await Promise.allSettled([...this.pendingHistoryArchives]);
     }

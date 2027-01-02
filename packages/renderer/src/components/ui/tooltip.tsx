@@ -2,7 +2,7 @@ import { Tooltip as TooltipPrimitive } from 'radix-ui';
 import {
   type ComponentProps,
   type ComponentPropsWithoutRef,
-  type ElementRef,
+  type ComponentRef,
   forwardRef,
 } from 'react';
 import { cn } from '@/lib/utils';
@@ -55,7 +55,7 @@ export function Tooltip({
 }
 
 export const TooltipTrigger = forwardRef<
-  ElementRef<typeof TooltipPrimitive.Trigger>,
+  ComponentRef<typeof TooltipPrimitive.Trigger>,
   ComponentPropsWithoutRef<typeof TooltipPrimitive.Trigger>
 >(function TooltipTrigger({ children, asChild, ...props }, ref) {
   if (!canMountRadixTooltip()) {
@@ -81,7 +81,7 @@ export const TooltipTrigger = forwardRef<
 });
 
 export const TooltipContent = forwardRef<
-  ElementRef<typeof TooltipPrimitive.Content>,
+  ComponentRef<typeof TooltipPrimitive.Content>,
   ComponentPropsWithoutRef<typeof TooltipPrimitive.Content> & {
     readonly container?: PortalTarget;
   }
@@ -109,7 +109,7 @@ export const TooltipContent = forwardRef<
         collisionPadding={collisionPadding}
         collisionBoundary={toCollisionBoundary(resolvedContainer)}
         className={cn(
-          'pointer-events-auto z-50 w-fit max-w-[240px] rounded-[8px] border border-border bg-popover px-2.5 py-1 text-xs text-popover-foreground shadow-md animate-in fade-in-0 zoom-in-95 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95',
+          'pointer-events-auto z-50 w-fit max-w-60 rounded-sm border border-border bg-popover px-2.5 py-1 text-xs text-popover-foreground shadow-md animate-in fade-in-0 zoom-in-95 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95',
           className,
         )}
         {...props}

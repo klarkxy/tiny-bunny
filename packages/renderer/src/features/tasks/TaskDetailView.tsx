@@ -24,8 +24,15 @@ import {
 } from '@/AccessiblePrimitives';
 import { AnimatedNumber } from '@/components/AnimatedNumber';
 import { AgentToolCard } from '@/components/agent/AgentToolCard';
+import {
+  type TechnicalDetailItem,
+  TechnicalDetails,
+} from '@/components/blocks';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { useCliBridgesBridge } from '@/context/BridgeContext';
 import { resolveArtifactOpenAction } from '@/features/drawer/history-types';
+import { formatUserFacingError, SERVICE_NAME } from '@/lib/copy';
 import { TaskArtifactsCard } from './TaskArtifactsCard';
 import {
   canStopTask,
@@ -129,9 +136,7 @@ export const TaskDetailView = memo(function TaskDetailView({
       } catch (err) {
         if (seq !== msgSeqRef.current) return;
         setMessagesSessionId(sessionId);
-        setMessagesError(
-          err instanceof Error ? err.message : '读取任务会话记录失败',
-        );
+        setMessagesError(formatUserFacingError(err, '读取任务会话记录失败'));
       } finally {
         if (seq === msgSeqRef.current) setMessagesLoading(false);
       }
@@ -152,7 +157,7 @@ export const TaskDetailView = memo(function TaskDetailView({
         setDiffLoaded(true);
       } catch (err) {
         if (seq !== diffSeqRef.current) return;
-        setDiffError(err instanceof Error ? err.message : '读取文件变更失败');
+        setDiffError(formatUserFacingError(err, '读取文件变更失败'));
       } finally {
         if (seq === diffSeqRef.current) setDiffLoading(false);
       }
@@ -308,7 +313,7 @@ export const TaskDetailView = memo(function TaskDetailView({
     diffLoaded && sessionDiff && sessionDiff.files.length > 0,
   );
   const diffStatusMessage = !cliBridges
-    ? '当前核心服务未启用文件变更查询能力。'
+    ? `当前${SERVICE_NAME}未启用文件变更查询能力。`
     : diffLoading
       ? '正在读取文件变更…'
       : diffError
@@ -324,11 +329,22 @@ export const TaskDetailView = memo(function TaskDetailView({
             : `${diffTarget.taskScoped ? '任务变更' : '当前主对话工作区累计变更'}：共 ${sessionDiff.files.length} 个文件${sessionDiff.truncated ? '（部分已截断）' : ''}`;
 
   return (
-    <aside aria-label="任务详情" data-testid="task-detail-view">
-      <header>
-        <button type="button" className="back" onClick={onBack}>
-          <ArrowLeft /> 任务
-        </button>
+    <aside
+      className="tb-side"
+      aria-label="任务详情"
+      data-testid="task-detail-view"
+    >
+      <header className="tb-side-head">
+        <Button
+          variant="ghost"
+          size="sm"
+          className="back shrink-0"
+          aria-label="返回任务列表"
+          onClick={onBack}
+        >
+          <ArrowLeft className="size-4" aria-hidden="true" />
+          <span>任务</span>
+        </Button>
         <h2
           ref={headingRef}
           tabIndex={-1}
@@ -336,15 +352,16 @@ export const TaskDetailView = memo(function TaskDetailView({
         >
           {selectedTask.title}
         </h2>
-        <button
-          type="button"
-          className="ml-auto"
+        <Button
+          variant="ghost"
+          size="icon"
+          className="ml-auto shrink-0"
           title="收起"
           aria-label="收起看板"
           onClick={onClose}
         >
-          <X />
-        </button>
+          <X className="size-4" aria-hidden="true" />
+        </Button>
       </header>
 
       <div className="pages task-detail">
@@ -357,24 +374,25 @@ export const TaskDetailView = memo(function TaskDetailView({
             />
             <h3>现在做到哪了</h3>
             {selectedTask.spaceName && (
-              <span className="provider-badge">{selectedTask.spaceName}</span>
+              <Badge variant="secondary">{selectedTask.spaceName}</Badge>
             )}
-            <span className="provider-badge ml-auto">
+            <Badge variant="secondary" className="ml-auto">
               {getTaskStateLabel(selectedTask)}
-            </span>
+            </Badge>
           </div>
           <p className="account-hint">
             {selectedTask.label || '暂无最新进度说明。'}
           </p>
           {selectedTask.progress && (
             <>
-              <small>
+              <span className="text-xs text-muted-foreground">
                 进度：
                 <AnimatedNumber value={selectedTask.progress.done} /> /{' '}
                 <AnimatedNumber value={selectedTask.progress.total} />{' '}
                 {selectedTask.progress.unit}
-              </small>
+              </span>
               <progress
+                className="tb-meter"
                 aria-label={selectedTask.title}
                 value={selectedTask.progress.done}
                 max={selectedTask.progress.total}
@@ -382,28 +400,31 @@ export const TaskDetailView = memo(function TaskDetailView({
             </>
           )}
           <div className="account-actions">
-            <small>
+            <span className="text-xs text-faint">
               更新于 {selectedTask.updatedAt.slice(5, 16).replace('T', ' ')}
-            </small>
+            </span>
             {stoppable && onStopTask && (
-              <button
-                type="button"
-                className="mini-btn ml-auto"
+              <Button
+                variant="destructive"
+                size="sm"
+                className="ml-auto"
                 onClick={() => onStopTask(selectedTask.id)}
               >
-                <Square size={11} /> 停止任务
-              </button>
+                <Square className="size-3" aria-hidden="true" />
+                <span>停止任务</span>
+              </Button>
             )}
             {viewedSessionId && onReadTaskMessages && (
-              <button
-                type="button"
-                className={`mini-btn ${stoppable && onStopTask ? '' : 'ml-auto'}`}
+              <Button
+                variant="secondary"
+                size="sm"
+                className={stoppable && onStopTask ? '' : 'ml-auto'}
                 disabled={messagesLoading}
                 onClick={() => void loadTaskMessages(viewedSessionId)}
               >
-                <RefreshCw size={12} />{' '}
-                {messagesLoading ? '读取中…' : '刷新记录'}
-              </button>
+                <RefreshCw className="size-3.5" aria-hidden="true" />
+                <span>{messagesLoading ? '读取中…' : '刷新记录'}</span>
+              </Button>
             )}
           </div>
 
@@ -411,6 +432,7 @@ export const TaskDetailView = memo(function TaskDetailView({
             selectedTask.childSessions.length > 0 && (
               <FilterChipGroup
                 label="执行子会话（只读）"
+                className="tb-chips"
                 items={childSessionItems}
               />
             )}
@@ -422,13 +444,13 @@ export const TaskDetailView = memo(function TaskDetailView({
             message={viewedSessionId ? displayedMessagesError : null}
             action={
               viewedSessionId ? (
-                <button
-                  type="button"
-                  className="mini-btn"
+                <Button
+                  variant="secondary"
+                  size="sm"
                   onClick={() => void loadTaskMessages(viewedSessionId)}
                 >
                   重试
-                </button>
+                </Button>
               ) : undefined
             }
           />
@@ -447,14 +469,16 @@ export const TaskDetailView = memo(function TaskDetailView({
                 {displayedTaskMessages.map((msg) => (
                   <div key={msg.id} className="provider-item">
                     <div className="provider-item-head">
-                      <span className="provider-badge">
+                      <Badge variant="secondary">
                         {msg.kind === 'user'
                           ? '指令'
                           : msg.kind === 'assistant'
                             ? '答复'
                             : '提示'}
+                      </Badge>
+                      <span className="ml-auto text-xs text-faint">
+                        {msg.at.slice(11, 16)}
                       </span>
-                      <small className="ml-auto">{msg.at.slice(11, 16)}</small>
                     </div>
                     <p className="session-msg-body">
                       {msg.kind === 'user' ||
@@ -472,12 +496,13 @@ export const TaskDetailView = memo(function TaskDetailView({
         <div className="account-card">
           <div className="account-card-head">
             <h3>
-              <ShieldAlert size={14} aria-hidden="true" /> 需要我决定什么
+              <ShieldAlert className="size-3.5" aria-hidden="true" />{' '}
+              需要我决定什么
             </h3>
             {relevantPendingCards.length > 0 && (
-              <span className="provider-badge ml-auto">
+              <Badge variant="default" className="ml-auto">
                 <AnimatedNumber value={relevantPendingCards.length} /> 项待处理
-              </span>
+              </Badge>
             )}
           </div>
           {relevantPendingCards.length === 0 ? (
@@ -487,19 +512,27 @@ export const TaskDetailView = memo(function TaskDetailView({
               {relevantPendingCards.map((c) => (
                 <div key={c.id} className="provider-item">
                   <div className="provider-item-head">
-                    <strong className="truncate">{c.action}</strong>
-                    <small className="ml-auto">{c.requester}</small>
+                    <strong className="truncate text-sm text-foreground">
+                      {c.action}
+                    </strong>
+                    <span className="ml-auto text-xs text-faint">
+                      {c.requester}
+                    </span>
                   </div>
-                  {c.reason && <small>{c.reason}</small>}
+                  {c.reason && (
+                    <span className="text-xs text-muted-foreground">
+                      {c.reason}
+                    </span>
+                  )}
                   {onFocusPendingCard && (
                     <div className="account-actions">
-                      <button
-                        type="button"
-                        className="mini-btn primary-soft"
+                      <Button
+                        variant="primary"
+                        size="sm"
                         onClick={onFocusPendingCard}
                       >
                         回到主对话处理
-                      </button>
+                      </Button>
                     </div>
                   )}
                 </div>
@@ -511,24 +544,28 @@ export const TaskDetailView = memo(function TaskDetailView({
         <div className="account-card">
           <div className="account-card-head">
             <h3>
-              <FileDiff size={14} aria-hidden="true" /> 改了什么（文件变更）
+              <FileDiff className="size-3.5" aria-hidden="true" />{' '}
+              改了什么（文件变更）
             </h3>
             {cliBridges && (
-              <button
-                type="button"
-                className="mini-btn ml-auto"
+              <Button
+                variant="secondary"
+                size="sm"
+                className="ml-auto"
                 disabled={diffLoading}
                 onClick={() => void loadTaskDiff(diffTarget.conversationId)}
               >
-                <RefreshCw size={12} />{' '}
-                {diffLoading
-                  ? '读取中…'
-                  : diffLoaded
-                    ? '刷新变更'
-                    : diffTarget.taskScoped
-                      ? '查看任务变更'
-                      : '查看工作区变更'}
-              </button>
+                <RefreshCw className="size-3.5" aria-hidden="true" />
+                <span>
+                  {diffLoading
+                    ? '读取中…'
+                    : diffLoaded
+                      ? '刷新变更'
+                      : diffTarget.taskScoped
+                        ? '查看任务变更'
+                        : '查看工作区变更'}
+                </span>
+              </Button>
             )}
           </div>
           <LiveStatusRegion
@@ -537,13 +574,13 @@ export const TaskDetailView = memo(function TaskDetailView({
             dataTone="error"
             message={cliBridges ? diffError : null}
             action={
-              <button
-                type="button"
-                className="mini-btn"
+              <Button
+                variant="secondary"
+                size="sm"
                 onClick={() => void loadTaskDiff(diffTarget.conversationId)}
               >
                 重试
-              </button>
+              </Button>
             }
           />
           <LiveStatusRegion
@@ -554,13 +591,13 @@ export const TaskDetailView = memo(function TaskDetailView({
           />
           {cliBridges && !diffError && hasDiffFiles && sessionDiff && (
             <div className="provider-list">
-              <small>
+              <span className="text-xs text-muted-foreground">
                 {diffTarget.taskScoped
                   ? '任务变更'
                   : '当前主对话工作区累计变更'}
                 ：共 <AnimatedNumber value={sessionDiff.files.length} /> 个文件
                 {sessionDiff.truncated ? '（部分已截断）' : ''}
-              </small>
+              </span>
               {sessionDiff.files.map((file) => (
                 <AgentToolCard
                   key={`task-diff-${file.relativePath}`}
@@ -584,7 +621,11 @@ export const TaskDetailView = memo(function TaskDetailView({
                   wrapName
                   defaultOpen
                 >
-                  {file.truncated && <small>（该文件差异已截断展示）</small>}
+                  {file.truncated && (
+                    <span className="text-xs text-muted-foreground">
+                      （该文件差异已截断展示）
+                    </span>
+                  )}
                 </AgentToolCard>
               ))}
             </div>
@@ -604,7 +645,8 @@ export const TaskDetailView = memo(function TaskDetailView({
           <div className="account-card tell-bunny-card">
             <div className="account-card-head">
               <h3>
-                <MessageSquarePlus size={14} aria-hidden="true" /> 告诉 Bunny
+                <MessageSquarePlus className="size-3.5" aria-hidden="true" />{' '}
+                告诉 Bunny
               </h3>
             </div>
             <p className="account-hint">
@@ -613,7 +655,7 @@ export const TaskDetailView = memo(function TaskDetailView({
             <div className="inline-panel-row">
               <input
                 type="text"
-                className="composer-input"
+                className="tb-input h-7 text-xs"
                 aria-label="告诉 Bunny 关于该任务的补充说明"
                 placeholder="补充要求、调整方向或追问进度…"
                 value={followUpNote}
@@ -625,16 +667,32 @@ export const TaskDetailView = memo(function TaskDetailView({
                   }
                 }}
               />
-              <button
-                type="button"
-                className="mini-btn primary-soft"
+              <Button
+                variant="secondary"
+                size="sm"
                 onClick={handleSubmitTellBunny}
               >
                 填入主对话
-              </button>
+              </Button>
             </div>
           </div>
         )}
+
+        <TechnicalDetails
+          testId={`task-details-${selectedTask.id}`}
+          items={(() => {
+            const items: TechnicalDetailItem[] = [
+              { label: '任务编号', value: selectedTask.id },
+            ];
+            if (selectedTask.sessionId) {
+              items.push({ label: '会话编号', value: selectedTask.sessionId });
+            }
+            if (selectedTask.spaceName) {
+              items.push({ label: '所属空间', value: selectedTask.spaceName });
+            }
+            return items;
+          })()}
+        />
       </div>
     </aside>
   );

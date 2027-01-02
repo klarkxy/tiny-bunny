@@ -37,7 +37,10 @@ import { writeTextAtomic } from '../fs/atomic-write.js';
  *    drafts are strictly excluded from disk and the in-memory search index.
  */
 
-export type PureHistorySearchOptions = HistorySearchOptions;
+export type PureHistorySearchOptions = HistorySearchOptions & {
+  /** Restrict matches to user and reply text, excluding reports and metadata. */
+  readonly chatOnly?: boolean;
+};
 
 export interface PureHistoryStoreOptions {
   readonly dataDir: string;
@@ -1041,17 +1044,6 @@ function compareTimestampKeys(
   return a.raw < b.raw ? -1 : a.raw > b.raw ? 1 : 0;
 }
 
-function compareRecordsNewestFirst(
-  a: IndexedHistoryRecord,
-  b: IndexedHistoryRecord,
-): number {
-  const cmp = compareTimestampKeys(a.tsKey, b.tsKey);
-  if (cmp !== 0) {
-    return -cmp;
-  }
-  return b.seq - a.seq;
-}
-
 function compareRecordsOldestFirst(
   a: IndexedHistoryRecord,
   b: IndexedHistoryRecord,
@@ -1061,6 +1053,76 @@ function compareRecordsOldestFirst(
     return cmp;
   }
   return a.seq - b.seq;
+}
+
+interface CompiledHistorySearchFilter {
+  readonly chatOnly: boolean;
+  readonly tokens: readonly string[];
+  readonly scope: Conversation['kind'] | undefined;
+  readonly source: Conversation | undefined;
+  readonly appId: string | undefined;
+  readonly sessionId: string | undefined;
+  readonly segmentId: string | undefined;
+  readonly projectId: string | undefined;
+  readonly taskId: string | undefined;
+  readonly role: HistoryEntry['role'] | undefined;
+  readonly entryKind: HistoryEntryKind | undefined;
+  readonly terminationReason: HistoryTerminationReason | undefined;
+  readonly sinceKey: TimestampSortKey | undefined;
+  readonly untilKey: TimestampSortKey | undefined;
+  readonly hasArtifacts: boolean | undefined;
+  readonly impossible: boolean;
+}
+
+function compileHistorySearchFilter(
+  query: string,
+  options: PureHistorySearchOptions,
+): CompiledHistorySearchFilter {
+  const sinceFilter = normalizeOptionalId(options.since);
+  const untilFilter = normalizeOptionalId(options.until);
+  let sinceKey: TimestampSortKey | undefined;
+  let untilKey: TimestampSortKey | undefined;
+  let impossible = false;
+
+  if (sinceFilter) {
+    sinceKey = parseTimestampKey(sinceFilter);
+    if (!sinceKey.valid) {
+      impossible = true;
+    }
+  }
+  if (untilFilter) {
+    untilKey = parseTimestampKey(untilFilter);
+    if (!untilKey.valid) {
+      impossible = true;
+    }
+  }
+  if (
+    !impossible &&
+    sinceKey &&
+    untilKey &&
+    compareTimestampKeys(sinceKey, untilKey) > 0
+  ) {
+    impossible = true;
+  }
+
+  return {
+    chatOnly: options.chatOnly === true,
+    tokens: tokenizeHistoryQuery(query),
+    scope: options.scope && options.scope !== 'all' ? options.scope : undefined,
+    source: options.source,
+    appId: normalizeOptionalId(options.appId),
+    sessionId: normalizeOptionalId(options.sessionId),
+    segmentId: normalizeOptionalId(options.segmentId),
+    projectId: normalizeOptionalId(options.projectId),
+    taskId: normalizeOptionalId(options.taskId),
+    role: options.role,
+    entryKind: options.entryKind,
+    terminationReason: options.terminationReason,
+    sinceKey,
+    untilKey,
+    hasArtifacts: options.hasArtifacts,
+    impossible,
+  };
 }
 
 function resolveEffectiveLimit(limit: number | undefined): number {
@@ -1118,14 +1180,18 @@ export class PureHistoryStore {
 
   private insertRecordSorted(record: IndexedHistoryRecord): void {
     const len = this.records.length;
-    const first = this.records[0];
-    if (!first || compareRecordsNewestFirst(record, first) <= 0) {
-      this.records.unshift(record);
+    if (len === 0) {
+      this.records.push(record);
       return;
     }
     const last = this.records[len - 1];
-    if (last && compareRecordsNewestFirst(record, last) >= 0) {
+    if (last && compareRecordsOldestFirst(record, last) >= 0) {
       this.records.push(record);
+      return;
+    }
+    const first = this.records[0];
+    if (first && compareRecordsOldestFirst(record, first) <= 0) {
+      this.records.unshift(record);
       return;
     }
     let lo = 0;
@@ -1133,7 +1199,7 @@ export class PureHistoryStore {
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
       const midRecord = this.records[mid];
-      if (midRecord && compareRecordsNewestFirst(midRecord, record) < 0) {
+      if (midRecord && compareRecordsOldestFirst(midRecord, record) < 0) {
         lo = mid + 1;
       } else {
         hi = mid;
@@ -1256,7 +1322,7 @@ export class PureHistoryStore {
     }
     this.nextSeq = Math.max(this.nextSeq, prevAssignedSeq + 1);
     bumpFileSeqFloor(this.canonicalFilePath, this.nextSeq);
-    loaded.sort(compareRecordsNewestFirst);
+    loaded.sort(compareRecordsOldestFirst);
     this.records = loaded;
     this.seenIds = seen;
   }
@@ -1424,7 +1490,7 @@ export class PureHistoryStore {
 
       const nextFloor = Math.max(this.nextSeq, prevAssignedSeq + 1);
       bumpFileSeqFloor(this.canonicalFilePath, nextFloor);
-      nextRecords.sort(compareRecordsNewestFirst);
+      nextRecords.sort(compareRecordsOldestFirst);
 
       const siblings = livePureHistoryInstances(this.canonicalFilePath);
       if (siblings.length === 0) {
@@ -1456,47 +1522,107 @@ export class PureHistoryStore {
     return this.appendEntries(extracted);
   }
 
+  private resolveScanRange(filter: CompiledHistorySearchFilter): {
+    readonly start: number;
+    readonly end: number;
+  } {
+    const len = this.records.length;
+    if (filter.impossible || len === 0) {
+      return { start: 0, end: -1 };
+    }
+
+    let start = 0;
+    let end = len - 1;
+
+    if (filter.sinceKey) {
+      const sinceKey = filter.sinceKey;
+      let lo = 0;
+      let hi = len;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const midRecord = this.records[mid];
+        if (midRecord && compareTimestampKeys(midRecord.tsKey, sinceKey) < 0) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      start = lo;
+    } else if (filter.untilKey) {
+      // Unparseable timestamps sit at the front of the oldest-first array and cannot satisfy
+      // explicit time-range bounds.
+      let lo = 0;
+      let hi = len;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const midRecord = this.records[mid];
+        if (midRecord && !midRecord.tsKey.valid) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      start = lo;
+    }
+
+    if (filter.untilKey) {
+      const untilKey = filter.untilKey;
+      let lo = start;
+      let hi = len;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const midRecord = this.records[mid];
+        if (midRecord && compareTimestampKeys(midRecord.tsKey, untilKey) <= 0) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      end = lo - 1;
+    }
+
+    return { start, end };
+  }
+
   private matchesFilters(
     record: IndexedHistoryRecord,
-    tokens: readonly string[],
-    options: PureHistorySearchOptions,
+    filter: CompiledHistorySearchFilter,
   ): boolean {
     const entry = record.entry;
-    if (options.scope && options.scope !== 'all') {
-      if (entry.source.kind !== options.scope) return false;
-    }
-    if (options.source && !sameConversation(entry.source, options.source)) {
+    if (filter.scope && entry.source.kind !== filter.scope) {
       return false;
     }
-    const appIdFilter = normalizeOptionalId(options.appId);
-    if (appIdFilter) {
-      if (entry.source.kind !== 'miniapp' || entry.source.appId !== appIdFilter)
-        return false;
-    }
-    const sessionIdFilter = normalizeOptionalId(options.sessionId);
-    if (sessionIdFilter && entry.sessionId !== sessionIdFilter) {
+    if (filter.source && !sameConversation(entry.source, filter.source)) {
       return false;
     }
-    const segmentIdFilter = normalizeOptionalId(options.segmentId);
-    if (segmentIdFilter && entry.segmentId !== segmentIdFilter) {
-      return false;
-    }
-    const projectIdFilter = normalizeOptionalId(options.projectId);
-    if (projectIdFilter) {
-      if (projectIdFilter === UNSCOPED_PROJECT_FILTER) {
-        if (entry.projectId !== undefined) return false;
-      } else if (entry.projectId !== projectIdFilter) {
+    if (filter.appId) {
+      if (
+        entry.source.kind !== 'miniapp' ||
+        entry.source.appId !== filter.appId
+      ) {
         return false;
       }
     }
-    const taskIdFilter = normalizeOptionalId(options.taskId);
-    if (taskIdFilter && entry.taskId !== taskIdFilter) {
+    if (filter.sessionId && entry.sessionId !== filter.sessionId) {
       return false;
     }
-    if (options.role && entry.role !== options.role) {
+    if (filter.segmentId && entry.segmentId !== filter.segmentId) {
       return false;
     }
-    if (options.entryKind) {
+    if (filter.projectId) {
+      if (filter.projectId === UNSCOPED_PROJECT_FILTER) {
+        if (entry.projectId !== undefined) return false;
+      } else if (entry.projectId !== filter.projectId) {
+        return false;
+      }
+    }
+    if (filter.taskId && entry.taskId !== filter.taskId) {
+      return false;
+    }
+    if (filter.role && entry.role !== filter.role) {
+      return false;
+    }
+    if (filter.entryKind) {
       const effectiveKind: HistoryEntryKind =
         entry.entryKind ??
         (entry.role === 'user'
@@ -1504,48 +1630,51 @@ export class PureHistoryStore {
           : entry.terminationReason
             ? 'termination'
             : 'reply');
-      if (effectiveKind !== options.entryKind) {
+      if (effectiveKind !== filter.entryKind) {
         return false;
       }
     }
     if (
-      options.terminationReason &&
-      entry.terminationReason !== options.terminationReason
+      filter.terminationReason &&
+      entry.terminationReason !== filter.terminationReason
     ) {
       return false;
     }
-    const sinceFilter = normalizeOptionalId(options.since);
-    const untilFilter = normalizeOptionalId(options.until);
-    if (sinceFilter || untilFilter) {
+    if (filter.sinceKey || filter.untilKey) {
       // Unparseable record timestamps cannot satisfy explicit time-range bounds.
       if (!record.tsKey.valid) return false;
-      if (sinceFilter) {
-        const sinceKey = parseTimestampKey(sinceFilter);
-        if (
-          !sinceKey.valid ||
-          compareTimestampKeys(record.tsKey, sinceKey) < 0
-        ) {
-          return false;
-        }
+      if (
+        filter.sinceKey &&
+        compareTimestampKeys(record.tsKey, filter.sinceKey) < 0
+      ) {
+        return false;
       }
-      if (untilFilter) {
-        const untilKey = parseTimestampKey(untilFilter);
-        if (
-          !untilKey.valid ||
-          compareTimestampKeys(record.tsKey, untilKey) > 0
-        ) {
-          return false;
-        }
+      if (
+        filter.untilKey &&
+        compareTimestampKeys(record.tsKey, filter.untilKey) > 0
+      ) {
+        return false;
       }
     }
-    if (options.hasArtifacts === true && entry.artifacts.length === 0) {
+    if (filter.hasArtifacts === true && entry.artifacts.length === 0) {
       return false;
     }
-    if (options.hasArtifacts === false && entry.artifacts.length > 0) {
+    if (filter.hasArtifacts === false && entry.artifacts.length > 0) {
       return false;
     }
-    for (const token of tokens) {
-      if (!record.haystack.includes(token)) {
+    if (
+      filter.chatOnly &&
+      entry.role === 'assistant' &&
+      (entry.terminationReason || (entry.entryKind ?? 'reply') !== 'reply')
+    ) {
+      return false;
+    }
+    const haystack =
+      filter.chatOnly && filter.tokens.length
+        ? entry.text.normalize('NFKC').toLowerCase()
+        : record.haystack;
+    for (const token of filter.tokens) {
+      if (!haystack.includes(token)) {
         return false;
       }
     }
@@ -1560,16 +1689,20 @@ export class PureHistoryStore {
     options: PureHistorySearchOptions = {},
   ): HistorySearchPage {
     const limit = resolveEffectiveLimit(options.limit);
-    const tokens = tokenizeHistoryQuery(query);
     const decodedCursor =
       typeof options.cursor === 'string' && options.cursor.trim().length > 0
         ? decodeHistoryCursor(options.cursor.trim())
         : undefined;
+    const filter = compileHistorySearchFilter(query, options);
 
     const matched: IndexedHistoryRecord[] = [];
-    for (const record of this.records) {
-      if (this.matchesFilters(record, tokens, options)) {
-        matched.push(record);
+    if (!filter.impossible) {
+      const { start, end } = this.resolveScanRange(filter);
+      for (let i = end; i >= start; i -= 1) {
+        const record = this.records[i];
+        if (record && this.matchesFilters(record, filter)) {
+          matched.push(record);
+        }
       }
     }
 
@@ -1644,12 +1777,14 @@ export class PureHistoryStore {
     }
     const limit = resolveEffectiveLimit(options.limit);
     if (limit <= 0) return [];
-    const tokens = tokenizeHistoryQuery(query);
+    const filter = compileHistorySearchFilter(query, options);
+    if (filter.impossible) return [];
+    const { start, end } = this.resolveScanRange(filter);
     const results: HistoryEntry[] = [];
-    for (let i = 0; i < this.records.length && results.length < limit; i += 1) {
+    for (let i = end; i >= start && results.length < limit; i -= 1) {
       const record = this.records[i];
       if (!record) continue;
-      if (this.matchesFilters(record, tokens, options)) {
+      if (this.matchesFilters(record, filter)) {
         results.push(cloneHistoryEntry(record.entry));
       }
     }
@@ -1662,12 +1797,21 @@ export class PureHistoryStore {
    */
   locateEntry(
     entryId: string,
-    options: { readonly contextRadius?: number } = {},
+    options: {
+      readonly contextRadius?: number;
+      readonly filter?: Pick<
+        PureHistorySearchOptions,
+        'scope' | 'projectId' | 'chatOnly'
+      >;
+    } = {},
   ): HistoryEntryContext | undefined {
     const trimmedId = entryId.trim();
     if (!trimmedId) return undefined;
     const targetRecord = this.records.find((rec) => rec.entry.id === trimmedId);
     if (!targetRecord) return undefined;
+    const filter =
+      options.filter && compileHistorySearchFilter('', options.filter);
+    if (filter && !this.matchesFilters(targetRecord, filter)) return undefined;
 
     const target = targetRecord.entry;
     const radius =
@@ -1678,19 +1822,20 @@ export class PureHistoryStore {
         : 2;
 
     const targetSessionId = target.sessionId ?? undefined;
-    const sameScopeRecords = this.records
-      .filter((rec) => {
-        const entry = rec.entry;
-        if (!sameConversation(entry.source, target.source)) return false;
-        if ((entry.projectId ?? undefined) !== (target.projectId ?? undefined))
-          return false;
-        const entrySessionId = entry.sessionId ?? undefined;
-        if (targetSessionId !== undefined || entrySessionId !== undefined) {
-          return entrySessionId === targetSessionId;
-        }
-        return entry.segmentId === target.segmentId;
-      })
-      .sort(compareRecordsOldestFirst);
+    const sameScopeRecords = this.records.filter((rec) => {
+      if (filter && !this.matchesFilters(rec, filter)) return false;
+      const entry = rec.entry;
+      if (filter?.chatOnly && entry.segmentId !== target.segmentId)
+        return false;
+      if (!sameConversation(entry.source, target.source)) return false;
+      if ((entry.projectId ?? undefined) !== (target.projectId ?? undefined))
+        return false;
+      const entrySessionId = entry.sessionId ?? undefined;
+      if (targetSessionId !== undefined || entrySessionId !== undefined) {
+        return entrySessionId === targetSessionId;
+      }
+      return entry.segmentId === target.segmentId;
+    });
 
     const targetPos = sameScopeRecords.findIndex(
       (rec) => rec.entry.id === target.id,

@@ -8,6 +8,7 @@ import type {
   LibraryItem,
   MiniApp,
 } from '@tiny-bunny/shared-contract';
+import { Search } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FilterChipGroup,
@@ -17,6 +18,7 @@ import {
 } from '@/AccessiblePrimitives';
 import { SidePanelHeader } from '@/components/blocks';
 import { ConfirmAlertDialog } from '@/components/ConfirmAlertDialog';
+import { SERVICE_NAME } from '@/lib/copy';
 import { useOptionalAppStores } from '@/stores';
 import {
   ArchivedSegmentCard,
@@ -79,6 +81,9 @@ export const HistorySearchView = memo(function HistorySearchView({
 }: HistorySearchViewProps) {
   const appStores = useOptionalAppStores();
   const [query, setQuery] = useState('');
+  const [composition, setComposition] = useState<string | null>(null);
+  const [historyRole, setHistoryRole] =
+    useState<HistorySearchOptions['role']>();
   const [historyScope, setHistoryScope] = useState<HistorySearchScope>('all');
   const [historyArtifactsOnly, setHistoryArtifactsOnly] = useState(false);
   const [historyProjectMode, setHistoryProjectMode] = useState<
@@ -115,12 +120,14 @@ export const HistorySearchView = memo(function HistorySearchView({
   const latestFiltersRef = useRef({
     query,
     scope: historyScope,
+    role: historyRole,
     artifactsOnly: historyArtifactsOnly,
     projectMode: historyProjectMode,
   });
   latestFiltersRef.current = {
     query,
     scope: historyScope,
+    role: historyRole,
     artifactsOnly: historyArtifactsOnly,
     projectMode: historyProjectMode,
   };
@@ -162,17 +169,18 @@ export const HistorySearchView = memo(function HistorySearchView({
       scope: HistorySearchScope,
       artifactsOnly: boolean,
       projectMode: 'current' | 'all',
-      projectIdOverride?: string,
+      role: HistorySearchOptions['role'],
     ): HistorySearchOptions | undefined => {
       const effectiveProjectId =
         projectMode === 'current'
-          ? (projectIdOverride ?? activeProjectIdRef.current ?? '__default__')
+          ? (activeProjectIdRef.current ?? '__default__')
           : undefined;
-      if (scope === 'all' && !artifactsOnly && !effectiveProjectId) {
+      if (scope === 'all' && !role && !artifactsOnly && !effectiveProjectId) {
         return undefined;
       }
       return {
         ...(scope !== 'all' ? { scope } : {}),
+        ...(role ? { role } : {}),
         ...(artifactsOnly ? { hasArtifacts: true } : {}),
         ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
       };
@@ -185,19 +193,28 @@ export const HistorySearchView = memo(function HistorySearchView({
       nextQuery: string,
       scope: HistorySearchScope,
       artifactsOnly: boolean,
-      projectMode: 'current' | 'all' = historyProjectMode,
+      projectMode: 'current' | 'all',
+      role: HistorySearchOptions['role'] | null = latestFiltersRef.current.role,
     ) => {
       lastDispatchedQueryRef.current = nextQuery;
       lastDispatchedFilterDirtyRef.current =
-        scope !== 'all' || artifactsOnly || projectMode !== 'current';
-      const opts = buildHistoryOptions(scope, artifactsOnly, projectMode);
+        scope !== 'all' ||
+        Boolean(role) ||
+        artifactsOnly ||
+        projectMode !== 'current';
+      const opts = buildHistoryOptions(
+        scope,
+        artifactsOnly,
+        projectMode,
+        role ?? undefined,
+      );
       if (onQueryHistoryRef.current) {
         onQueryHistoryRef.current(nextQuery, opts);
       } else {
         onSearchRef.current?.(nextQuery);
       }
     },
-    [buildHistoryOptions, historyProjectMode],
+    [buildHistoryOptions],
   );
 
   useEffect(() => {
@@ -313,7 +330,7 @@ export const HistorySearchView = memo(function HistorySearchView({
       setLocateState({
         status: 'error',
         entryId,
-        message: '当前核心服务不支持历史前后文定位。',
+        message: `当前${SERVICE_NAME}不支持历史前后文定位。`,
       });
       return;
     }
@@ -454,6 +471,26 @@ export const HistorySearchView = memo(function HistorySearchView({
     },
   }));
 
+  const historyRoleItems: FilterChipItem[] = (
+    ['user', 'assistant'] as const
+  ).map((role) => ({
+    id: role,
+    label: role === 'user' ? '我的原话' : '答复',
+    pressed: historyRole === role,
+    onClick: () => {
+      const next = historyRole === role ? null : role;
+      setHistoryRole(next ?? undefined);
+      resetActiveSelection();
+      dispatchHistorySearch(
+        query,
+        historyScope,
+        historyArtifactsOnly,
+        historyProjectMode,
+        next,
+      );
+    },
+  }));
+
   const historyArtifactFilterItems: FilterChipItem[] = [
     {
       id: 'artifacts-only',
@@ -504,6 +541,7 @@ export const HistorySearchView = memo(function HistorySearchView({
           ? `已找到 ${historyPage.totalMatched} 条历史记录`
           : query.trim() ||
               historyScope !== 'all' ||
+              historyRole ||
               historyArtifactsOnly ||
               historyProjectMode === 'current'
             ? '没找到，换个词或切换筛选条件试试。'
@@ -527,6 +565,7 @@ export const HistorySearchView = memo(function HistorySearchView({
     <aside
       ref={asideRef}
       tabIndex={-1}
+      className="tb-side"
       aria-label="找以前的对话"
       data-testid="drawer-history-view"
     >
@@ -537,19 +576,31 @@ export const HistorySearchView = memo(function HistorySearchView({
         onClose={onClose}
         closeLabel="关闭抽屉"
       />
-      <div className="pages history-page">
-        <input
-          ref={searchInputRef}
-          type="search"
-          aria-label="搜索原话和最终答复"
-          placeholder="搜索原话、汇报和最终答复"
-          value={query}
-          onChange={(e) => handleSearchChange(e.target.value)}
-        />
+      <div className="pages flex flex-col gap-3">
+        <label className="tb-search">
+          <Search className="size-4 shrink-0" aria-hidden="true" />
+          <input
+            ref={searchInputRef}
+            type="search"
+            aria-label="搜索原话和最终答复"
+            placeholder="搜索原话、汇报和最终答复"
+            value={composition ?? query}
+            onCompositionStart={(e) => setComposition(e.currentTarget.value)}
+            onCompositionEnd={(e) => {
+              setComposition(null);
+              handleSearchChange(e.currentTarget.value);
+            }}
+            onChange={(e) => {
+              if (composition !== null) setComposition(e.target.value);
+              else handleSearchChange(e.target.value);
+            }}
+          />
+        </label>
 
         {onQueryHistory && (
           <div className="history-filter-groups">
             <FilterChipGroup label="按来源筛选" items={historyScopeItems} />
+            <FilterChipGroup label="按作者筛选" items={historyRoleItems} />
             <FilterChipGroup
               label="按产物筛选"
               items={historyArtifactFilterItems}
@@ -563,8 +614,7 @@ export const HistorySearchView = memo(function HistorySearchView({
 
         <LiveStatusRegion
           politeness="assertive"
-          className="account-hint"
-          style={{ marginTop: 4 }}
+          className="account-hint mt-1"
           message={historyError}
         />
         <LiveStatusRegion
@@ -605,6 +655,7 @@ export const HistorySearchView = memo(function HistorySearchView({
         {onQueryHistory && historyPage ? (
           !historyQueryPending && historyPage.items.length > 0 ? (
             <HistoryEntryList
+              query={query}
               historyPage={historyPage}
               historyProjectMode={historyProjectMode}
               historyLoadingMore={historyLoadingMore}
@@ -640,7 +691,7 @@ export const HistorySearchView = memo(function HistorySearchView({
           ))
         ) : null}
 
-        <p className="account-hint" style={{ marginTop: 12 }}>
+        <p className="account-hint mt-3 text-faint">
           纯净历史仅保留你的原话与最终答复；从纯净历史中隐藏某条记录不会删除本地运行时数据。
         </p>
       </div>

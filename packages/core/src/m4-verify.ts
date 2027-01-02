@@ -13,7 +13,6 @@ import {
 import http from 'node:http';
 import { homedir, userInfo } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   createMiniAppLoopbackAuthStore,
   createMiniAppNodeRuntimeAdapter,
@@ -382,7 +381,7 @@ function stageIsolatedSamplePackage(
 }
 
 function resolveBundledHostRunnerPath(): string {
-  const here = path.dirname(fileURLToPath(import.meta.url));
+  const here = import.meta.dirname;
   const candidates = [
     path.join(here, 'host-runner.js'),
     path.resolve(here, '../../../dist/core/host-runner.js'),
@@ -2804,8 +2803,7 @@ function parseM4VerifyArgs(argv: readonly string[]): M4VerifyOptions {
 
 const isDirectEntry =
   Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]) ===
-    path.resolve(fileURLToPath(import.meta.url));
+  path.resolve(process.argv[1]) === path.resolve(import.meta.filename);
 
 if (isDirectEntry) {
   const cliOptions = parseM4VerifyArgs(process.argv.slice(2));

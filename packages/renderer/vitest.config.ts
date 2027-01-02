@@ -1,4 +1,4 @@
-import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vitest/config';
 
@@ -8,12 +8,13 @@ export default defineConfig({
     alias: [
       {
         find: '@',
-        replacement: fileURLToPath(new URL('./src', import.meta.url)),
+        replacement: path.resolve(import.meta.dirname, './src'),
       },
       {
         find: /^@tiny-bunny\/shared-contract$/,
-        replacement: fileURLToPath(
-          new URL('../shared-contract/src/index.ts', import.meta.url),
+        replacement: path.resolve(
+          import.meta.dirname,
+          '../shared-contract/src/index.ts',
         ),
       },
     ],

@@ -5,7 +5,6 @@ import type {
   Board as BoardData,
   ChatMessage,
   CliSlashCommand,
-  CompactionResult,
   DeliveryMode,
   FolderRef,
   InlineCard,
@@ -22,8 +21,11 @@ import { m } from 'motion/react';
 import { Composer, Feed, Request, type RequestResolution } from '@/Chat';
 import { BtwCard, type BtwCardState } from '@/components/BtwCard';
 import { SwarmStrip } from '@/components/SwarmStrip';
+import { Button } from '@/components/ui/button';
 import { ChatHeader } from '@/features/chat/ChatHeader';
+import type { FirstLaunchAccountIntent } from '@/features/chat/FirstLaunchCard';
 import type { SwarmPanelTab } from '@/features/swarm/swarm-helpers';
+import { COPY_GLOSSARY, SERVICE_NAME } from '@/lib/copy';
 import {
   MOTION_EASE_OUT,
   MOTION_FLOAT_ANIMATE,
@@ -33,7 +35,11 @@ import {
   resolveTransition,
 } from '@/lib/motion';
 import type { ChatStickToBottomHandle } from '@/lib/use-chat-scroll';
-import type { ConversationKey, Route } from '@/stores';
+import {
+  type ConversationKey,
+  type Route,
+  useOptionalAppStores,
+} from '@/stores';
 
 export interface ChatScreenProps {
   readonly app?: MiniApp;
@@ -56,6 +62,7 @@ export interface ChatScreenProps {
   readonly btwCard: BtwCardState | null;
   readonly chatScroll: ChatStickToBottomHandle;
   readonly draft: string;
+  readonly draftSaveWarning?: string;
   readonly hasRealtime: boolean;
   readonly busy: boolean;
   readonly deliveryMode: 'steer' | 'enqueue';
@@ -70,6 +77,9 @@ export interface ChatScreenProps {
   readonly slashCommandsLoading: boolean;
   readonly slashCommandsReady: boolean;
   readonly lifecycleBusy: boolean;
+  readonly firstLaunchUnconfigured?: boolean;
+  readonly onOpenAccountSettings?: (intent?: FirstLaunchAccountIntent) => void;
+  readonly onSelectSuggestion?: (prompt: string) => void;
   readonly onExitMiniApp: () => void;
   readonly onTogglePlugin: (pluginId: string) => void;
   readonly onOpenMiniAppPreview: () => void;
@@ -87,6 +97,11 @@ export interface ChatScreenProps {
   readonly onDismissNoticeAndReturn: (noticeId: string) => void;
   readonly onEnterMiniApp: (app?: MiniApp) => void;
   readonly onOpenTaskFromFeed: (task: Task) => void;
+  readonly onOpenArtifact?: (
+    artifactId: string,
+    mode?: 'miniapp' | 'system' | 'link',
+  ) => Promise<void> | void;
+  readonly onTellBunny?: (text: string) => void;
   readonly onResolveCard: (value: string, payload?: RequestResolution) => void;
   readonly onDismissBtw: () => void;
   readonly onDraftChange: (next: string) => void;
@@ -102,9 +117,6 @@ export interface ChatScreenProps {
   readonly onStopCurrent?: () => void;
   readonly onStopTask?: (taskId: string) => void;
   readonly onStopAll: () => void;
-  readonly onCompact?: (
-    customInstructions?: string,
-  ) => Promise<CompactionResult | undefined>;
   readonly onPrepareTurnOver?: () => Promise<TurnOverConfirmation | undefined>;
   readonly onConfirmTurnOver?: (
     confirmation: TurnOverConfirmation,
@@ -143,6 +155,7 @@ export function ChatScreen({
   btwCard,
   chatScroll,
   draft,
+  draftSaveWarning,
   hasRealtime,
   busy,
   deliveryMode,
@@ -157,6 +170,9 @@ export function ChatScreen({
   slashCommandsLoading,
   slashCommandsReady,
   lifecycleBusy,
+  firstLaunchUnconfigured = false,
+  onOpenAccountSettings,
+  onSelectSuggestion,
   onExitMiniApp,
   onTogglePlugin,
   onOpenMiniAppPreview,
@@ -171,6 +187,8 @@ export function ChatScreen({
   onDismissNoticeAndReturn,
   onEnterMiniApp,
   onOpenTaskFromFeed,
+  onOpenArtifact,
+  onTellBunny,
   onResolveCard,
   onDismissBtw,
   onDraftChange,
@@ -186,7 +204,6 @@ export function ChatScreen({
   onStopCurrent,
   onStopTask,
   onStopAll,
-  onCompact,
   onPrepareTurnOver,
   onConfirmTurnOver,
   onCancelTurnOver,
@@ -195,16 +212,43 @@ export function ChatScreen({
   onExecuteSlashCommand,
   onUnmatchedSlashCommand,
 }: ChatScreenProps) {
+  const stores = useOptionalAppStores();
+  const hasPluginChanges =
+    app &&
+    activePlugins.some(
+      (plugin) => !plugin.own && plugin.active !== plugin.selected,
+    );
+  const hasPendingDecision =
+    Boolean(pendingCard) || swarms.some((s) => s.pendingDecisions > 0);
+  const headerStatus: AgentStatus =
+    firstLaunchUnconfigured && !app && status.state === 'idle'
+      ? { state: 'idle', label: COPY_GLOSSARY.firstLaunchStatusLabel }
+      : status;
+
   return (
     <section className="chat">
       <ChatHeader
         app={app}
-        status={status}
+        status={headerStatus}
+        hasPendingDecision={hasPendingDecision}
         route={route}
         activeTaskCount={activeTaskCount}
         activePlugins={activePlugins}
         onExitMiniApp={onExitMiniApp}
-        onTogglePlugin={onTogglePlugin}
+        onTogglePlugin={(id) => {
+          if (pendingTurnOver) onCancelTurnOver();
+          onTogglePlugin(id);
+        }}
+        pluginChangesBusy={lifecycleBusy}
+        onApplyPlugins={
+          hasPluginChanges &&
+          stores &&
+          hasRealtime &&
+          onPrepareTurnOver &&
+          onConfirmTurnOver
+            ? () => stores.navigation.requestTurnOver(conversationKey)
+            : undefined
+        }
         onOpenMiniAppPreview={onOpenMiniAppPreview}
         onToggleTasks={onToggleTasks}
         onToggleMiniAppList={onToggleMiniAppList}
@@ -216,28 +260,31 @@ export function ChatScreen({
 
       {coreDisconnected && (
         <div className="notice" role="alert">
-          <span>核心服务暂未连接，正在自动重连…</span>
-          <button
-            type="button"
-            className="mini-btn ml-auto"
+          <span>{SERVICE_NAME}暂未连接，正在自动重连…</span>
+          <Button
+            variant="secondary"
+            size="sm"
+            className="ml-auto"
             onClick={onManualResync}
           >
-            <RefreshCw size={12} /> 立即重连
-          </button>
+            <RefreshCw className="size-3" aria-hidden="true" />
+            <span>立即重连</span>
+          </Button>
         </div>
       )}
 
       <SwarmStrip swarms={swarms} onOpenSwarm={onOpenSwarm} />
 
       {app && notice && (
-        <button
-          type="button"
-          className="notice"
+        <Button
+          variant="ghost"
+          className="notice h-auto w-full justify-start rounded-none border-0"
           onClick={() => onDismissNoticeAndReturn(notice.id)}
         >
-          <Rabbit /> {notice.text}
+          <Rabbit className="size-4" aria-hidden="true" />
+          <span>{notice.text}</span>
           <span className="ml-auto">返回 Bunny</span>
-        </button>
+        </Button>
       )}
 
       <div className="feed-wrap">
@@ -255,7 +302,13 @@ export function ChatScreen({
               board={board}
               cards={cards}
               highlightedMessageId={focusedMessageId}
+              firstLaunchUnconfigured={firstLaunchUnconfigured}
+              onOpenAccountSettings={onOpenAccountSettings}
+              onSelectSuggestion={onSelectSuggestion}
               onSelectTask={!app ? onOpenTaskFromFeed : undefined}
+              onOpenArtifact={onOpenArtifact}
+              onOpenDrawer={!app ? onOpenDrawer : undefined}
+              onTellBunny={onTellBunny}
             />
             <MotionPresence initial={false}>
               {pendingCard && (
@@ -281,6 +334,7 @@ export function ChatScreen({
               <m.button
                 type="button"
                 className="jump-to-bottom"
+                title="回到底部"
                 aria-label="回到底部"
                 initial={MOTION_FLOAT_INITIAL}
                 animate={MOTION_FLOAT_ANIMATE}
@@ -289,7 +343,7 @@ export function ChatScreen({
                 onClick={() => chatScroll.scrollToBottom('smooth')}
               >
                 <ArrowDown size={14} aria-hidden="true" />
-                <span>回到底部</span>
+                <span className="sr-only">回到底部</span>
               </m.button>
             </div>
           )}
@@ -306,6 +360,14 @@ export function ChatScreen({
         )}
       </MotionPresence>
 
+      {draftSaveWarning && (
+        <p
+          role="status"
+          className="mx-auto w-full max-w-3xl px-4 text-xs text-warning"
+        >
+          {draftSaveWarning}
+        </p>
+      )}
       <Composer
         key={`composer-${conversationKey}`}
         conversationKey={conversationKey}
@@ -331,9 +393,12 @@ export function ChatScreen({
         onStopCurrent={hasRealtime ? onStopCurrent : undefined}
         onStopTask={hasRealtime ? onStopTask : undefined}
         onStopAll={onStopAll}
-        onCompact={hasRealtime ? onCompact : undefined}
+        onOpenHistory={onOpenHistory}
+        onOpenModelSettings={onOpenAccountSettings}
         activeSegmentId={activeSegmentId}
-        turnOverConfirmation={pendingTurnOver}
+        turnOverConfirmation={
+          !app || hasPluginChanges ? pendingTurnOver : undefined
+        }
         onPrepareTurnOver={hasRealtime ? onPrepareTurnOver : undefined}
         onConfirmTurnOver={hasRealtime ? onConfirmTurnOver : undefined}
         onCancelTurnOver={onCancelTurnOver}
@@ -346,6 +411,7 @@ export function ChatScreen({
         onExecuteSlashCommand={onExecuteSlashCommand}
         onUnmatchedSlashCommand={onUnmatchedSlashCommand}
         lifecycleBusyExternal={lifecycleBusy}
+        firstLaunchUnconfigured={firstLaunchUnconfigured}
       />
     </section>
   );

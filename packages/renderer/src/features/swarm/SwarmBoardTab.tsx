@@ -8,6 +8,7 @@ import { MarkdownReply } from '@/components/MarkdownReply';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { SERVICE_NAME } from '@/lib/copy';
 import { formatShortTime, MESSAGE_KIND_LABELS } from './swarm-helpers';
 
 export interface SwarmBoardTabProps {
@@ -61,8 +62,12 @@ export function SwarmBoardTab({
         )}
       </div>
 
-      <ScrollArea className="max-h-[340px] rounded-[11px] border border-border bg-background p-2.5">
-        <div data-slot="swarm-board-timeline" className="flex flex-col gap-2.5">
+      <ScrollArea
+        viewportRole="region"
+        viewportAriaLabel="蜂群留言板消息流"
+        className="max-h-80 rounded-md border border-border bg-background p-3"
+      >
+        <div data-slot="swarm-board-timeline" className="flex flex-col gap-2">
           {messages.length === 0 ? (
             <p className="text-xs text-muted-foreground">留言板暂无消息。</p>
           ) : (
@@ -70,7 +75,7 @@ export function SwarmBoardTab({
               <article
                 key={msg.id}
                 data-message-seq={msg.seq}
-                className="flex flex-col gap-1 rounded-[9px] border border-border bg-card p-2.5 text-xs"
+                className="flex flex-col gap-1 rounded-sm border border-border bg-card p-2.5 text-xs"
               >
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Badge variant="outline" className="font-mono">
@@ -78,7 +83,7 @@ export function SwarmBoardTab({
                   </Badge>
                   <strong className="text-foreground">
                     {msg.authorType === 'user'
-                      ? '你 (user)'
+                      ? '你'
                       : msg.authorType === 'system'
                         ? '系统'
                         : `@${msg.author}`}
@@ -91,11 +96,11 @@ export function SwarmBoardTab({
                       @{target}
                     </Badge>
                   ))}
-                  <span className="ml-auto text-[11px] text-muted-foreground">
+                  <span className="ml-auto text-xs text-faint">
                     {formatShortTime(msg.createdAt)}
                   </span>
                 </div>
-                <MarkdownReply text={msg.body} className="text-[13px]" />
+                <MarkdownReply text={msg.body} className="text-sm" />
               </article>
             ))
           )}
@@ -105,14 +110,12 @@ export function SwarmBoardTab({
       {canPost && (
         <div
           data-slot="swarm-board-composer"
-          className="flex flex-col gap-1.5 rounded-[11px] border border-border bg-background p-2.5"
+          className="flex flex-col gap-1.5 rounded-md border border-border bg-background p-3"
         >
           <div className="flex flex-wrap items-center gap-1">
-            <span className="text-[11px] text-muted-foreground">
-              快捷提及：
-            </span>
+            <span className="text-xs text-faint">快捷提及：</span>
             <Button
-              size="xs"
+              size="sm"
               variant="ghost"
               onClick={() => onInsertMention('coordinator')}
             >
@@ -123,7 +126,7 @@ export function SwarmBoardTab({
               .map((mem) => (
                 <Button
                   key={mem.id}
-                  size="xs"
+                  size="sm"
                   variant="ghost"
                   onClick={() => onInsertMention(mem.name)}
                 >
@@ -135,7 +138,7 @@ export function SwarmBoardTab({
             rows={2}
             aria-label="发送蜂群指导消息"
             placeholder="输入给 @coordinator 或指定成员的指导…"
-            className="rounded-[8px] border border-border bg-card p-2 text-xs text-foreground"
+            className="tb-textarea text-xs"
             value={draft}
             onChange={(e) => onDraftChange(e.target.value)}
             onKeyDown={(e) => {
@@ -150,16 +153,16 @@ export function SwarmBoardTab({
             }}
           />
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] text-muted-foreground">
-              发言身份由 Core 严格绑定为用户
+            <span className="text-xs text-faint">
+              发言身份由{SERVICE_NAME}严格绑定为你本人
             </span>
             <Button
-              size="xs"
-              variant="default"
+              size="sm"
+              variant="primary"
               disabled={postingMessage || !draft.trim()}
               onClick={onPost}
             >
-              <Send className="size-3" aria-hidden="true" />
+              <Send className="size-3.5" aria-hidden="true" />
               <span>{postingMessage ? '发送中…' : '发送到留言板'}</span>
             </Button>
           </div>

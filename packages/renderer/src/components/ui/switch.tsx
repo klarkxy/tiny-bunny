@@ -29,7 +29,7 @@ export function Switch({
         data-state={isChecked ? 'checked' : 'unchecked'}
         disabled={disabled}
         className={cn(
-          'peer inline-flex h-5 min-h-0 w-9 shrink-0 items-center justify-start rounded-full border border-border p-0.5',
+          'peer inline-flex h-[24px] min-h-[24px] w-[42px] min-w-[42px] shrink-0 items-center justify-start rounded-full border border-control-border p-[2px] data-[state=checked]:border-primary data-[state=checked]:bg-primary data-[state=unchecked]:bg-control-track',
           className,
         )}
         onClick={() => {
@@ -48,14 +48,14 @@ export function Switch({
       disabled={disabled}
       onCheckedChange={onCheckedChange}
       className={cn(
-        'peer inline-flex h-5 min-h-0 w-9 shrink-0 items-center justify-start rounded-full border border-border p-0.5 transition-colors outline-none hover:bg-secondary data-[state=checked]:border-primary data-[state=checked]:bg-primary data-[state=checked]:hover:bg-primary/90 data-[state=unchecked]:bg-secondary disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2',
+        'peer inline-flex h-[24px] min-h-[24px] w-[42px] min-w-[42px] shrink-0 items-center justify-start rounded-full border border-control-border p-[2px] transition-colors outline-none data-[state=checked]:border-primary data-[state=checked]:bg-primary data-[state=checked]:hover:bg-primary/90 data-[state=unchecked]:bg-control-track data-[state=unchecked]:hover:bg-control-track/90 disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring focus-visible:outline-offset-2',
         className,
       )}
       {...props}
     >
       <SwitchPrimitive.Thumb
         data-slot="switch-thumb"
-        className="pointer-events-none block size-3.5 rounded-full bg-card shadow-xs ring-0 transition-transform data-[state=checked]:translate-x-4 data-[state=unchecked]:translate-x-0"
+        className="pointer-events-none block size-[18px] rounded-full bg-card shadow-xs ring-0 transition-transform data-[state=checked]:translate-x-[18px] data-[state=unchecked]:translate-x-0"
       />
     </SwitchPrimitive.Root>
   );

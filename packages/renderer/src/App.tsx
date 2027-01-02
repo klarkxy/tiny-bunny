@@ -2,6 +2,7 @@ import type {
   AgentStatus,
   BunnyBridge,
   ChatMessage,
+  ConversationDraft,
   ConversationId,
   PluginSelection,
   QueuedMessage,
@@ -30,6 +31,7 @@ import {
 } from '@/features/chat/useTurnOverAndCompact';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { MotionRoot } from '@/lib/motion';
+import { paletteStyle } from '@/lib/palette';
 import { useChatStickToBottom } from '@/lib/use-chat-scroll';
 import { ChatScreen } from '@/screens/ChatScreen';
 import { DrawerScreen } from '@/screens/DrawerScreen';
@@ -72,10 +74,12 @@ function BridgeUnavailableView() {
   return (
     <main data-theme="system">
       <section className="bridge-error-shell" role="alert">
-        <span className="avatar">
-          <Rabbit size={23} />
+        <span className="tb-app-avatar">
+          <Rabbit className="size-5" aria-hidden="true" />
         </span>
-        <strong className="brand">Tiny Bunny</strong>
+        <strong className="text-xl font-semibold text-foreground">
+          Tiny Bunny
+        </strong>
         <p>
           未检测到桌面运行桥接（<code>window.tinyBunny</code>）。请通过 Tiny
           Bunny Electron 桌面端启动应用，而非直接在普通浏览器打开静态页面。
@@ -91,6 +95,7 @@ function LiveApp() {
   const stores = useAppStores();
 
   const liveShell = useShellStore((s) => s.shell);
+  const snapshotLoaded = useShellStore((s) => s.snapshotLoaded);
   const coreDisconnected = useShellStore((s) => s.coreDisconnected);
   const route = useNavigationStore((s) => s.route);
   const overlay = useNavigationStore((s) => s.overlay);
@@ -337,7 +342,6 @@ function LiveApp() {
     activeSegmentId,
     navigationGuard,
     getCurrentConversationMeta,
-    handleCompact: turnOverAndCompact.handleCompact,
     refreshSnapshotFromCore: shellActions.refreshSnapshotFromCore,
     handleOpenUsage: shellActions.handleOpenUsage,
     handleOpenBoard: shellActions.handleOpenBoard,
@@ -385,12 +389,6 @@ function LiveApp() {
     },
     [liveBridge, stores, shellActions],
   );
-
-  const handleTriggerTurnOverFromPalette = useCallback(() => {
-    const { key: targetKey } = getCurrentConversationMeta();
-    stores.navigation.closePanel();
-    stores.navigation.requestTurnOver(targetKey);
-  }, [stores, getCurrentConversationMeta]);
 
   const handleChangeThemeFromPalette = useCallback(
     (nextTheme: SettingsData['preferences']['theme']) => {
@@ -464,6 +462,38 @@ function LiveApp() {
     stores.navigation.setOverlay('palette');
     slashAndBtw.loadSlashCommands();
   }, [stores, slashAndBtw.loadSlashCommands]);
+
+  const hasRunnableModel = useMemo(
+    () =>
+      liveShell.settings.models.providers.some(
+        (p) => p.keyConfigured && p.models.length > 0,
+      ),
+    [liveShell.settings.models.providers],
+  );
+  const firstLaunchUnconfigured =
+    snapshotLoaded && !coreDisconnected && !app && !hasRunnableModel;
+
+  const handleOpenAccountSettings = useCallback(() => {
+    navigationGuard.invalidate();
+    stores.navigation.openSettings('account');
+  }, [navigationGuard, stores]);
+
+  const handleSelectSuggestion = useCallback(
+    (prompt: string) => {
+      const existingDraft = stores.conversation.getConversation('bunny').draft;
+      if (existingDraft.trim().length > 0 && existingDraft !== prompt) {
+        stores.conversation.setPendingDraftReplace({
+          conversationKey: 'bunny',
+          existingDraft,
+          nextDraft: prompt,
+        });
+        return;
+      }
+      stores.conversation.setDraft('bunny', prompt);
+      stores.navigation.requestComposerFocus('bunny');
+    },
+    [stores],
+  );
 
   const handleOpenSettingsDefault = useCallback(() => {
     stores.navigation.openSettings();
@@ -604,7 +634,21 @@ function LiveApp() {
       <TooltipProvider delayDuration={300}>
         <main
           data-theme={activeTheme}
-          className={`${layoutMode === 'desk' ? 'desk' : layoutMode === 'expanded' ? 'expanded' : ''} ${preview ? 'peek' : ''}`}
+          data-palette={
+            liveShell.settings.preferences.palette?.preset ?? 'slate'
+          }
+          style={paletteStyle(liveShell.settings.preferences.palette)}
+          className={[
+            layoutMode === 'desk'
+              ? 'desk'
+              : layoutMode === 'expanded'
+                ? 'expanded'
+                : '',
+            route.kind === 'settings' ? 'with-settings' : '',
+            preview ? 'peek' : '',
+          ]
+            .filter(Boolean)
+            .join(' ')}
         >
           <ChatScreen
             app={app}
@@ -627,6 +671,7 @@ function LiveApp() {
             btwCard={btwCard}
             chatScroll={chatScroll}
             draft={convLocal.draft}
+            draftSaveWarning={convLocal.draftSaveWarning}
             hasRealtime={hasRealtime}
             busy={busy}
             deliveryMode={convLocal.deliveryMode}
@@ -641,6 +686,9 @@ function LiveApp() {
             slashCommandsLoading={slashAndBtw.slashCommandsLoading}
             slashCommandsReady={slashAndBtw.slashCommandsReady}
             lifecycleBusy={convLocal.lifecycleBusy}
+            firstLaunchUnconfigured={firstLaunchUnconfigured}
+            onOpenAccountSettings={handleOpenAccountSettings}
+            onSelectSuggestion={handleSelectSuggestion}
             onExitMiniApp={handleExitMiniApp}
             onTogglePlugin={composerAndCards.togglePlugin}
             onOpenMiniAppPreview={handleOpenMiniAppPreview}
@@ -655,6 +703,12 @@ function LiveApp() {
             onDismissNoticeAndReturn={handleDismissNoticeAndReturn}
             onEnterMiniApp={shellActions.enter}
             onOpenTaskFromFeed={shellActions.handleOpenTaskFromFeed}
+            onOpenArtifact={
+              liveBridge.openArtifact
+                ? shellActions.handleOpenArtifact
+                : undefined
+            }
+            onTellBunny={composerAndCards.handleTellBunny}
             onResolveCard={composerAndCards.handleResolveCard}
             onDismissBtw={slashAndBtw.handleDismissBtw}
             onDraftChange={composerAndCards.handleDraftChange}
@@ -670,7 +724,6 @@ function LiveApp() {
             onStopCurrent={composerAndCards.handleStopCurrent}
             onStopTask={composerAndCards.handleStopTask}
             onStopAll={composerAndCards.handleStopAll}
-            onCompact={turnOverAndCompact.handleCompact}
             onPrepareTurnOver={turnOverAndCompact.handlePrepareTurnOver}
             onConfirmTurnOver={turnOverAndCompact.handleConfirmTurnOver}
             onCancelTurnOver={turnOverAndCompact.handleCancelTurnOver}
@@ -695,7 +748,6 @@ function LiveApp() {
             activeApp={app}
             activeTheme={activeTheme}
             busy={busy}
-            lifecycleBusy={convLocal.lifecycleBusy}
             hasRunningTasks={runningTasks.length > 0}
             onExecuteSlashCommand={
               slashAndBtw.handleExecuteSlashCommandFromPalette
@@ -710,14 +762,6 @@ function LiveApp() {
             onOpenSettings={() => shellActions.handleOpenSettings()}
             onEnterMiniApp={shellActions.enter}
             onChangeTheme={handleChangeThemeFromPalette}
-            onCompact={
-              hasRealtime
-                ? () => void turnOverAndCompact.handleCompact()
-                : undefined
-            }
-            onTurnOver={
-              hasRealtime ? handleTriggerTurnOverFromPalette : undefined
-            }
             onChooseAndGrantFolder={() =>
               void shellActions.handleChooseAndGrantFolder()
             }
@@ -752,7 +796,11 @@ function LiveApp() {
   );
 }
 
-export function App() {
+export function App({
+  initialDrafts,
+}: {
+  initialDrafts?: readonly ConversationDraft[];
+} = {}) {
   const liveBridge = useMemo(
     () => (typeof window !== 'undefined' ? window.tinyBunny : undefined),
     [],
@@ -763,7 +811,7 @@ export function App() {
   );
   const storesRef = useRef<AppStores | null>(null);
   if (!storesRef.current) {
-    storesRef.current = createAppStores();
+    storesRef.current = createAppStores(liveBridge?.drafts, initialDrafts);
   }
   const stores = storesRef.current;
 

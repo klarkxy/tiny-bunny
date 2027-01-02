@@ -1,4 +1,4 @@
-import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 import tailwind from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
@@ -10,25 +10,26 @@ export default defineConfig({
     alias: [
       {
         find: '@',
-        replacement: fileURLToPath(new URL('./src', import.meta.url)),
+        replacement: path.resolve(import.meta.dirname, './src'),
       },
       {
         find: /^@tiny-bunny\/shared-contract$/,
-        replacement: fileURLToPath(
-          new URL('../shared-contract/src/index.ts', import.meta.url),
+        replacement: path.resolve(
+          import.meta.dirname,
+          '../shared-contract/src/index.ts',
         ),
       },
     ],
   },
   build: {
-    outDir: fileURLToPath(new URL('../../dist/renderer', import.meta.url)),
+    outDir: path.resolve(import.meta.dirname, '../../dist/renderer'),
     emptyOutDir: true,
   },
   server: {
     fs: {
       allow: [
-        fileURLToPath(new URL('./', import.meta.url)),
-        fileURLToPath(new URL('../shared-contract/src', import.meta.url)),
+        import.meta.dirname,
+        path.resolve(import.meta.dirname, '../shared-contract/src'),
       ],
     },
   },

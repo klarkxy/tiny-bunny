@@ -7,5 +7,12 @@ export { App };
 const rootEl =
   typeof document !== 'undefined' ? document.getElementById('root') : null;
 if (rootEl) {
-  createRoot(rootEl).render(<App />);
+  const root = createRoot(rootEl);
+  const drafts = window.tinyBunny?.drafts;
+  if (drafts) {
+    void drafts.load().then(
+      (entries) => root.render(<App initialDrafts={entries} />),
+      () => root.render(<App />),
+    );
+  } else root.render(<App />);
 }

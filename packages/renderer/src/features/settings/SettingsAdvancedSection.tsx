@@ -9,6 +9,7 @@ import type {
 import { useEffect, useId, useState } from 'react';
 import { CliExtensionsPanel } from '@/CliExtensionsPanel';
 import { CliSecurityPanel } from '@/CliSecurityPanel';
+import { Button } from '@/components/ui/button';
 import {
   type WorkersBridgeSlice,
   WorkersConfigPanel,
@@ -107,22 +108,16 @@ export function SettingsAdvancedSection({
 
   return (
     <section data-testid="settings-section-advanced">
-      <h3>高级</h3>
-      <p className="account-hint" style={{ marginTop: 4 }}>
-        权限与沙箱、工作器与并发配额（含保留工作树清理）及工作区技能管理。
-      </p>
+      <h4 className="sr-only">高级</h4>
 
       {(cliSecurity || hasWorkersBridge || cliExtensions) && (
-        <div
-          className="delivery-switch"
-          role="tablist"
-          aria-label="高级设置分组"
-          style={{ marginTop: 10, marginBottom: 10 }}
-        >
+        <div className="tb-seg mb-4" role="tablist" aria-label="高级设置分组">
           {cliSecurity && (
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="sm"
               role="tab"
+              className="tb-seg-btn"
               aria-selected={effectiveTab === 'security'}
               data-testid="advanced-tab-security"
               onClick={() => setSubTab('security')}
@@ -131,12 +126,14 @@ export function SettingsAdvancedSection({
                 <MotionSwitchPill layoutId={`${advancedTabsPillId}-pill`} />
               )}
               <span className="motion-switch-label">权限与沙箱</span>
-            </button>
+            </Button>
           )}
           {hasWorkersBridge && (
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="sm"
               role="tab"
+              className="tb-seg-btn"
               aria-selected={effectiveTab === 'workers'}
               data-testid="advanced-tab-workers"
               onClick={() => setSubTab('workers')}
@@ -144,13 +141,15 @@ export function SettingsAdvancedSection({
               {effectiveTab === 'workers' && (
                 <MotionSwitchPill layoutId={`${advancedTabsPillId}-pill`} />
               )}
-              <span className="motion-switch-label">工作器与并发</span>
-            </button>
+              <span className="motion-switch-label">同时运行与助手</span>
+            </Button>
           )}
           {cliExtensions && (
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="sm"
               role="tab"
+              className="tb-seg-btn"
               aria-selected={effectiveTab === 'skills'}
               data-testid="advanced-tab-skills"
               onClick={() => setSubTab('skills')}
@@ -159,7 +158,7 @@ export function SettingsAdvancedSection({
                 <MotionSwitchPill layoutId={`${advancedTabsPillId}-pill`} />
               )}
               <span className="motion-switch-label">技能</span>
-            </button>
+            </Button>
           )}
         </div>
       )}

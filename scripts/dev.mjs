@@ -46,7 +46,7 @@ export const USAGE_TEXT = [
   '  -h, --help            Show this usage message',
 ].join('\n');
 
-const root = fileURLToPath(new URL('../', import.meta.url));
+const root = path.resolve(import.meta.dirname, '..');
 const rendererDir = path.join(root, 'packages/renderer');
 
 function parsePortValue(rawValue) {

@@ -36,9 +36,11 @@ import { resolveIsolatedDataDir } from './data-dir.js';
 import { verifyAtomicWrite } from './fs/atomic-write-verify.js';
 import {
   extractPureHistoryEntries,
+  InvalidHistoryCursorError,
   PureHistoryStore,
   sanitizeHistoryEntry,
 } from './history/index.js';
+import type { LocalRuntimeHostToolContributor } from './runtime-host.js';
 import { renameWithRetry } from './server/event-log.js';
 import {
   CoreEventLog,
@@ -54,6 +56,228 @@ import {
   TinyBunnyCoreEngine,
 } from './server/index.js';
 import { HttpError } from './server/validation.js';
+
+async function verifyOwnChatAfterReset(engine: TinyBunnyCoreEngine) {
+  await engine.waitForIdle();
+  const internal = engine as unknown as {
+    bunnyMainSessionId?: string;
+    bunnyAgentName?: string;
+    state: { bunnySegmentProjectId?: string | null };
+    createComposedHostToolContributor(): LocalRuntimeHostToolContributor;
+  };
+  const contribute = internal.createComposedHostToolContributor();
+  const root = {
+    sessionId: 'owner',
+    agentName: 'bunny',
+    turnId: 'recall',
+    workspaceDir: process.cwd(),
+  };
+  const findTool = async (context: typeof root) =>
+    (await contribute(context)).find(
+      (tool) => tool.def.name === 'read_own_chat',
+    );
+  assert.equal(await findTool(root), undefined);
+  internal.bunnyMainSessionId = root.sessionId;
+  internal.bunnyAgentName = root.agentName;
+  assert.equal(await findTool({ ...root, sessionId: 'worker' }), undefined);
+  assert.equal(await findTool({ ...root, agentName: 'worker' }), undefined);
+  const tool = await findTool(root);
+  assert.ok(tool?.def.ptcDirectOnly);
+  const call = (input: Record<string, unknown>, sessionId = root.sessionId) =>
+    tool.impl.execute(
+      { sessionId, turnId: root.turnId, toolCallId: 'read' } as never,
+      input,
+    );
+  assert.equal((await call({}, 'worker')).isError, true);
+  assert.equal((await call({ projectId: 'other' })).isError, true);
+  assert.equal((await call({ limit: 99 })).isError, true);
+  assert.equal((await call({ cursor: '!bad' })).isError, true);
+  assert.doesNotMatch(
+    JSON.stringify(engine.getSnapshot().state.bunny.messages),
+    /KeepThisContextOnFailure|ArchiveOnly/,
+  );
+  assert.match(
+    (await call({ query: 'KeepThisContextOnFailure' })).text,
+    /bunny-seg-1/,
+  );
+
+  const user: HistoryEntry = {
+    id: 'archived-user',
+    segmentId: 'prior',
+    at: '2025-01-01T00:00:00Z',
+    source: { kind: 'bunny' },
+    role: 'user',
+    text: 'ArchiveOnly question',
+    artifacts: [],
+  };
+  const reply: HistoryEntry = {
+    ...user,
+    id: 'archived-reply',
+    role: 'assistant',
+    phase: 'final',
+    text: `ArchiveOnly ${'x'.repeat(4100)} END_OF_REPLY`,
+    at: '2025-01-01T00:00:02Z',
+  };
+  await engine.history.appendEntries([
+    user,
+    reply,
+    {
+      ...user,
+      id: 'mini',
+      source: { kind: 'miniapp', appId: 'draftapp' },
+      text: 'ArchiveOnly PRIVATE',
+    },
+    { ...user, id: 'foreign', projectId: 'other', text: 'ArchiveOnly PRIVATE' },
+    {
+      ...reply,
+      id: 'report',
+      entryKind: 'report',
+      text: 'ArchiveOnly PRIVATE',
+      at: '2025-01-01T00:00:01Z',
+    },
+  ]);
+  const query = 'ArchiveOnly';
+  const first = JSON.parse((await call({ query, limit: 1 })).text);
+  assert.equal(first.totalMatched, 2);
+  const originals = JSON.parse((await call({ query, role: 'user' })).text);
+  assert.equal(originals.totalMatched, 1);
+  assert.equal(originals.items[0].id, user.id);
+  assert.equal((await call({ query, role: 'tool' })).isError, true);
+  const tail = JSON.parse(
+    (await call({ query: 'END_OF_REPLY', role: 'assistant' })).text,
+  );
+  assert.match(tail.items[0].text, /END_OF_REPLY/);
+  assert.ok(tail.items[0].offset > 0);
+  assert.equal(first.items[0].id, reply.id);
+  assert.equal(first.items[0].text.length, 512);
+  assert.ok(first.nextCursor);
+  const next = JSON.parse(
+    (await call({ query, cursor: first.nextCursor })).text,
+  );
+  assert.deepEqual(
+    next.items.map((item: { id: string }) => item.id),
+    [user.id],
+  );
+  const around = reply.id;
+  const context = JSON.parse((await call({ around, radius: 1 })).text);
+  assert.equal(context.before[0].id, user.id);
+  assert.equal(context.entry.nextOffset, 4096);
+  assert.doesNotMatch(
+    JSON.stringify(context),
+    /PRIVATE|END_OF_REPLY|artifacts/,
+  );
+  assert.match(
+    (await call({ around, offset: context.entry.nextOffset })).text,
+    /END_OF_REPLY/,
+  );
+  for (const id of ['mini', 'foreign', 'report']) {
+    assert.equal((await call({ around: id })).isError, true);
+  }
+  internal.state.bunnySegmentProjectId = 'other';
+  assert.equal((await call({ around })).isError, true);
+  assert.match((await call({ query })).text, /PRIVATE/);
+  internal.state.bunnySegmentProjectId = null;
+  assert.equal(await engine.deleteHistoryEntry(around), 1);
+  assert.equal((await call({ around })).isError, true);
+  assert.doesNotMatch((await call({ query })).text, /archived-reply|PRIVATE/);
+  const original = `${'ﬃ'.repeat(600)}ＡＢＣ${'y'.repeat(800)}`;
+  await engine.history.appendEntries([
+    { ...user, id: 'normalized-match', text: original },
+  ]);
+  const normalized = JSON.parse((await call({ query: 'ABC' })).text);
+  const hit = normalized.items.find(
+    (item: HistoryEntry) => item.id === 'normalized-match',
+  );
+  assert.match(hit.text, /ＡＢＣ/);
+  assert.equal(hit.text, original.slice(hit.offset, hit.nextOffset));
+  internal.bunnyMainSessionId = 'rotated';
+  assert.equal((await call({ query })).isError, true);
+}
+
+async function verifySessionRecovery(root: string) {
+  const dataDir = path.join(root, 'session-recovery');
+  mkdirSync(dataDir, { recursive: true });
+  const file = path.join(dataDir, 'state.json');
+  const backups = () =>
+    readdirSync(dataDir).filter((name) => name.startsWith('state.corrupt-'));
+  const open = () =>
+    startCoreServer({ dataDir, runtimeMode: 'offline', writeIpcFile: false });
+  const truncated = '{"schemaVersion":1,"bunny":';
+  writeFileSync(file, truncated);
+  const fresh = await open();
+  try {
+    const copies = backups();
+    assert.equal(copies.length, 1);
+    const [backup] = copies;
+    assert.ok(backup);
+    assert.equal(readFileSync(path.join(dataDir, backup), 'utf8'), truncated);
+    const messages = fresh.engine.getSnapshot().state.bunny.messages;
+    assert.ok(
+      messages.some(
+        (m) => m.kind === 'notice' && m.text.includes('找以前的对话'),
+      ),
+    );
+  } finally {
+    await fresh.close();
+  }
+  const message = {
+    id: 'kept',
+    at: '2026-01-01T00:00:00Z',
+    kind: 'user',
+    text: 'kept original',
+    attachments: [],
+    folders: [],
+  };
+  const detail = {
+    source: { kind: 'miniapp', appId: 'notes' },
+    sessionId: 'notes-session',
+    segmentId: 'notes-1',
+    plugins: [],
+    status: { state: 'idle', label: '我在' },
+    messages: [null, { ...message, id: 'notes-message' }],
+  };
+  const partial = JSON.stringify({
+    schemaVersion: 1,
+    bunny: {
+      segmentId: 'bunny-seg-2',
+      messages: [message, null, { ...message, text: 45 }],
+    },
+    details: { notes: detail, broken: null },
+    mode: { kind: 'miniapp', appId: 'broken' },
+    board: { tasks: [null] },
+    queues: { bunny: { revisionSeq: 1, messages: [null] } },
+    sessionMessages: { broken: [null] },
+  });
+  writeFileSync(file, partial);
+  for (let n = 0; n < 2; n++) {
+    const server = await open();
+    try {
+      const state = server.engine.getSnapshot().state;
+      assert.equal(state.mode.kind, 'bunny');
+      assert.deepEqual(
+        state.bunny.messages.filter((m) => m.kind === 'user'),
+        [message],
+      );
+      assert.equal(
+        state.bunny.messages.filter((m) => m.kind === 'notice').length,
+        1,
+      );
+      assert.deepEqual(
+        state.details.notes?.messages.map((m) => m.id),
+        ['notes-message'],
+      );
+      assert.equal(state.details.broken, undefined);
+      assert.equal(backups().length, 2);
+      assert.ok(
+        backups().some(
+          (name) => readFileSync(path.join(dataDir, name), 'utf8') === partial,
+        ),
+      );
+    } finally {
+      await server.close();
+    }
+  }
+}
 
 interface RawHttpResult {
   readonly status: number;
@@ -294,6 +518,10 @@ export async function runM1ServerVerify(
     });
 
     // 1. ipc.json atomic write & structure
+    await verifySessionRecovery(dataDir);
+    pass(
+      'Corrupt session quarantine, intact message recovery and clean restart',
+    );
     verifyAtomicWrite(dataDir);
     pass(
       'Shared atomic text/JSON writer (parent mkdir, 0o600 mode, EPERM/EBUSY/EACCES retry, failure .tmp cleanup) verified',
@@ -482,6 +710,43 @@ export async function runM1ServerVerify(
       }),
     });
     assert.equal(badGrantRelativePath.status, 400);
+
+    assert.equal(snap.state.settings.preferences.palette, undefined);
+    const customPalette = {
+      preset: 'custom',
+      accent: '#aBCdef',
+      background: '#012345',
+    };
+    const putPalette = (palette: unknown) =>
+      rawHttpRequest({
+        port: server1.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ kind: 'preferences', preferences: { palette } }),
+      });
+    for (const invalid of [
+      null,
+      { ...customPalette, preset: 'unknown' },
+      { ...customPalette, accent: '#abc' },
+      { ...customPalette, background: '#12345678' },
+      { ...customPalette, background: 'tomato' },
+      { ...customPalette, extra: true },
+    ]) {
+      assert.equal((await putPalette(invalid)).status, 400);
+    }
+    assert.equal((await putPalette(customPalette)).status, 200);
+    const forestPalette = { ...customPalette, preset: 'forest' };
+    const forestResponse = await putPalette({
+      ...forestPalette,
+      accent: '#000000',
+      background: '#ffffff',
+    });
+    assert.equal(forestResponse.status, 200);
+    assert.deepEqual(forestResponse.json<Settings>().preferences, {
+      ...snap.state.settings.preferences,
+      palette: forestPalette,
+    });
 
     const okPrefs = await rawHttpRequest({
       port: server1.port,
@@ -1057,6 +1322,10 @@ export async function runM1ServerVerify(
     );
     assert.equal(snapAfterRestart.state.bunny.segmentId, segmentBeforeRestart);
     assert.equal(snapAfterRestart.state.settings.preferences.theme, 'dark');
+    assert.deepEqual(
+      snapAfterRestart.state.settings.preferences.palette,
+      forestPalette,
+    );
     assert.equal(snapAfterRestart.state.settings.preferences.telemetry, false);
     assert.ok(
       snapAfterRestart.state.settings.files.folders.some(
@@ -2176,6 +2445,199 @@ export async function runM1ServerVerify(
         .map((e) => e.id),
       ['subms-late'],
       'Sub-millisecond since filter must exclude earlier sub-millisecond entries',
+    );
+    assert.deepEqual(
+      subMsStore
+        .search('', { until: '2026-04-03T08:00:00.123500Z' })
+        .map((e) => e.id),
+      ['subms-early'],
+      'Sub-millisecond until filter must exclude later sub-millisecond entries',
+    );
+    assert.deepEqual(
+      subMsStore
+        .search('', {
+          since: '2026-04-03T08:00:00.123100Z',
+          until: '2026-04-03T08:00:00.123100Z',
+        })
+        .map((e) => e.id),
+      ['subms-early'],
+      'Exact sub-millisecond since/until bounds must match inclusive boundary entry',
+    );
+    assert.deepEqual(
+      subMsStore
+        .search('', {
+          since: '2026-04-03T08:00:00.123500Z',
+          until: '2026-04-03T08:00:00.123900Z',
+        })
+        .map((e) => e.id),
+      ['subms-late'],
+      'Sub-millisecond since/until window must include exact upper bound entry',
+    );
+    assert.deepEqual(
+      subMsStore.search('', {
+        since: '2026-04-03T08:00:00.123200Z',
+        until: '2026-04-03T08:00:00.123800Z',
+      }),
+      [],
+      'Sub-millisecond window between entries must return empty array',
+    );
+
+    // Invalid since/until bounds and reversed since > until windows with valid & invalid cursors
+    const validIsoCursor = Buffer.from(
+      JSON.stringify({
+        at: '2026-04-03T08:00:00.123900Z',
+        id: 'missing-anchor',
+        seq: 0,
+      }),
+      'utf8',
+    ).toString('base64url');
+    const nonIsoMissingCursor = Buffer.from(
+      JSON.stringify({
+        at: 'not-a-timestamp',
+        id: 'missing-anchor',
+        seq: 0,
+      }),
+      'utf8',
+    ).toString('base64url');
+    for (const impossibleOpts of [
+      { since: 'invalid-date' },
+      { until: 'invalid-date' },
+      {
+        since: '2026-04-03T08:00:00.123900Z',
+        until: '2026-04-03T08:00:00.123100Z',
+      },
+    ]) {
+      assert.deepEqual(
+        subMsStore.search('', impossibleOpts),
+        [],
+        'Impossible date filter must return empty array from search',
+      );
+      const emptyPage = subMsStore.searchPage('', impossibleOpts);
+      assert.deepEqual(emptyPage, {
+        items: [],
+        hasMore: false,
+        totalMatched: 0,
+      });
+      const emptyWithValidCursor = subMsStore.searchPage('', {
+        ...impossibleOpts,
+        cursor: validIsoCursor,
+      });
+      assert.deepEqual(emptyWithValidCursor, {
+        items: [],
+        hasMore: false,
+        totalMatched: 0,
+      });
+      assert.throws(
+        () =>
+          subMsStore.searchPage('', {
+            ...impossibleOpts,
+            cursor: '!!!malformed-cursor!!!',
+          }),
+        InvalidHistoryCursorError,
+        'Malformed cursor must still throw InvalidHistoryCursorError on impossible date filters',
+      );
+      assert.throws(
+        () =>
+          subMsStore.searchPage('', {
+            ...impossibleOpts,
+            cursor: nonIsoMissingCursor,
+          }),
+        InvalidHistoryCursorError,
+        'Missing non-ISO cursor anchor must still throw InvalidHistoryCursorError on impossible date filters',
+      );
+    }
+
+    // Identical-timestamp chronological appends preserve newest-first seq ordering, pagination & locateEntry
+    const sameTsDir = path.join(dataDir, 'hist-same-ts');
+    const sameTsStore = new PureHistoryStore({ dataDir: sameTsDir });
+    const sharedAt = '2026-04-03T10:00:00.000Z';
+    await sameTsStore.appendEntries([
+      {
+        id: 'same-ts-1',
+        at: sharedAt,
+        source: { kind: 'bunny' },
+        segmentId: 'seg-same-ts',
+        role: 'user',
+        text: 'same timestamp 1',
+        artifacts: [],
+      },
+      {
+        id: 'same-ts-2',
+        at: sharedAt,
+        source: { kind: 'bunny' },
+        segmentId: 'seg-same-ts',
+        role: 'assistant',
+        phase: 'final',
+        text: 'same timestamp 2',
+        artifacts: [],
+      },
+    ]);
+    await sameTsStore.appendEntries([
+      {
+        id: 'same-ts-3',
+        at: sharedAt,
+        source: { kind: 'bunny' },
+        segmentId: 'seg-same-ts',
+        role: 'user',
+        text: 'same timestamp 3',
+        artifacts: [],
+      },
+      {
+        id: 'same-ts-4',
+        at: sharedAt,
+        source: { kind: 'bunny' },
+        segmentId: 'seg-same-ts',
+        role: 'assistant',
+        phase: 'final',
+        text: 'same timestamp 4',
+        artifacts: [],
+      },
+    ]);
+    assert.deepEqual(
+      sameTsStore.listAll().map((e) => e.id),
+      ['same-ts-4', 'same-ts-3', 'same-ts-2', 'same-ts-1'],
+      'Identical-timestamp chronological appends must sort newest-first by monotonic seq',
+    );
+    const sameTsPage1 = sameTsStore.searchPage('', {
+      limit: 2,
+      since: sharedAt,
+      until: sharedAt,
+    });
+    assert.deepEqual(
+      sameTsPage1.items.map((e) => e.id),
+      ['same-ts-4', 'same-ts-3'],
+    );
+    assert.equal(sameTsPage1.totalMatched, 4);
+    assert.equal(sameTsPage1.hasMore, true);
+    assert.ok(sameTsPage1.nextCursor);
+    const sameTsPage2 = sameTsStore.searchPage('', {
+      limit: 2,
+      since: sharedAt,
+      until: sharedAt,
+      cursor: sameTsPage1.nextCursor,
+    });
+    assert.deepEqual(
+      sameTsPage2.items.map((e) => e.id),
+      ['same-ts-2', 'same-ts-1'],
+    );
+    assert.equal(sameTsPage2.hasMore, false);
+    const locatedSameTs = sameTsStore.locateEntry('same-ts-2', {
+      contextRadius: 2,
+    });
+    assert.deepEqual(
+      locatedSameTs?.before.map((e) => e.id),
+      ['same-ts-1'],
+      'locateEntry before slice must remain oldest-first for identical timestamps',
+    );
+    assert.deepEqual(
+      locatedSameTs?.after.map((e) => e.id),
+      ['same-ts-3', 'same-ts-4'],
+      'locateEntry after slice must remain oldest-first for identical timestamps',
+    );
+    assert.deepEqual(
+      new PureHistoryStore({ dataDir: sameTsDir }).listAll().map((e) => e.id),
+      ['same-ts-4', 'same-ts-3', 'same-ts-2', 'same-ts-1'],
+      'Identical-timestamp seq ordering must survive disk reload',
     );
 
     // 12b-2e: Symmetric locateEntry scope matching (no cross-session leakage for legacy entries)
@@ -4646,6 +5108,10 @@ export async function runM1ServerVerify(
         evts.some(
           (e) => e.type === 'segment.changed' && e.segmentId === 'bunny-seg-2',
         ),
+      );
+      await verifyOwnChatAfterReset(p0LifecycleServer.engine);
+      pass(
+        'read_own_chat archive recall after reset, pagination, isolation and deletion verified',
       );
       pass(
         'P0 compaction vs confirmed turn-over (bunny_user_reset, receipt TTL & failure rollback preserving draft/queue) verified',

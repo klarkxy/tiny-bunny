@@ -7,6 +7,7 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import type { HistoryLocateResult } from '../features/drawer/history-types';
 import { createLatestRequestGuard } from '../hooks/useLatestRequest';
+import { formatUserFacingError, SERVICE_NAME } from '../lib/copy';
 import { createExternalStore, type ExternalStore } from './create-store';
 import type { ShellStore } from './shell-store';
 
@@ -248,15 +249,17 @@ export function createHistoryStore(): HistoryStore {
         store.setState((prev) => ({
           ...prev,
           loadingMore: false,
-          error:
-            err instanceof Error ? err.message : '加载更多历史失败，请稍后重试',
+          error: formatUserFacingError(err, '加载更多历史失败，请稍后重试'),
         }));
       }
     },
 
     async locate(bridge, entryId) {
       if (!bridge.locateHistoryEntry) {
-        return { status: 'error', message: '当前核心服务不支持历史前后文定位' };
+        return {
+          status: 'error',
+          message: `当前${SERVICE_NAME}不支持历史前后文定位`,
+        };
       }
       try {
         const ctx = await bridge.locateHistoryEntry(entryId, 2);
@@ -267,15 +270,14 @@ export function createHistoryStore(): HistoryStore {
       } catch (err) {
         return {
           status: 'error',
-          message:
-            err instanceof Error ? err.message : '加载历史前后文失败，请重试',
+          message: formatUserFacingError(err, '加载历史前后文失败，请重试'),
         };
       }
     },
 
     async hideEntry(bridge, shellStore, entryId) {
       if (!bridge.deleteHistoryEntry) {
-        throw new Error('当前核心服务不支持从纯净历史中隐藏条目');
+        throw new Error(`当前${SERVICE_NAME}不支持从纯净历史中隐藏条目`);
       }
       const res = await bridge.deleteHistoryEntry(entryId);
       await refresh(

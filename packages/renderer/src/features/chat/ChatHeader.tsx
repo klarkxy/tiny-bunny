@@ -12,10 +12,10 @@ import {
   Ellipsis,
   History,
   LayoutGrid,
-  Rabbit,
   Settings2,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -25,20 +25,49 @@ import {
 } from '@/components/ui/dropdown-menu';
 import {
   Popover,
+  PopoverClose,
   PopoverContent,
   PopoverTrigger,
 } from '@/components/ui/popover';
 import { Switch } from '@/components/ui/switch';
+import { formatShortcut } from '@/lib/platform';
 import type { Route } from '@/stores';
+
+export type BunnyMood = 'idle' | 'busy' | 'waiting' | 'background' | 'failed';
+
+export function deriveBunnyMood(
+  status: AgentStatus,
+  hasPendingDecision = false,
+): BunnyMood {
+  if (hasPendingDecision || status.state === 'waiting') return 'waiting';
+  if (status.state === 'working') return 'busy';
+  if (status.state === 'background' || status.state === 'failed')
+    return status.state;
+  return 'idle';
+}
+
+export function BunnyAvatar({ mood }: { readonly mood: BunnyMood }) {
+  return (
+    <span
+      className="tb-bunny-avatar"
+      data-testid="bunny-avatar"
+      data-mood={mood}
+      aria-hidden="true"
+    />
+  );
+}
 
 export interface ChatHeaderProps {
   readonly app?: MiniApp;
   readonly status: AgentStatus;
+  readonly hasPendingDecision?: boolean;
   readonly route: Route;
   readonly activeTaskCount: number;
   readonly activePlugins: readonly PluginSelection[];
   readonly onExitMiniApp: () => void;
   readonly onTogglePlugin: (pluginId: string) => void;
+  readonly onApplyPlugins?: () => void;
+  readonly pluginChangesBusy?: boolean;
   readonly onOpenMiniAppPreview: () => void;
   readonly onToggleTasks: () => void;
   readonly onToggleMiniAppList: () => void;
@@ -51,11 +80,14 @@ export interface ChatHeaderProps {
 export function ChatHeader({
   app,
   status,
+  hasPendingDecision = false,
   route,
   activeTaskCount,
   activePlugins,
   onExitMiniApp,
   onTogglePlugin,
+  onApplyPlugins,
+  pluginChangesBusy = false,
   onOpenMiniAppPreview,
   onToggleTasks,
   onToggleMiniAppList,
@@ -64,45 +96,53 @@ export function ChatHeader({
   onOpenPalette,
   onOpenSettings,
 }: ChatHeaderProps) {
+  const mood = deriveBunnyMood(status, hasPendingDecision);
+
   if (app) {
     return (
-      <header>
-        <button
-          type="button"
+      <header className="tb-topbar" data-mood={mood}>
+        <Button
+          variant="ghost"
+          size="icon"
           className="back"
           title="回到 Bunny"
           aria-label="回到 Bunny"
           onClick={onExitMiniApp}
         >
-          <ArrowLeft />
-        </button>
-        <strong className="truncate">{app.name}</strong>
-        <span className="pill">{status.label}</span>
-        <div className="ml-auto">
+          <ArrowLeft className="size-4" aria-hidden="true" />
+        </Button>
+        <div className="tb-who-text">
+          <strong className="tb-who-title truncate">{app.name}</strong>
+          <span className="tb-who-status" role="status">
+            {status.label}
+          </span>
+        </div>
+        <div className="ml-auto flex items-center gap-1">
           <Popover>
             <PopoverTrigger asChild>
-              <button
-                type="button"
-                className="bar-btn"
+              <Button
+                variant="ghost"
+                size="icon"
                 title="管理当前小程序的临时插件"
                 aria-label="临时插件"
               >
-                <Blocks /> 插件
-              </button>
+                <Blocks className="size-4" aria-hidden="true" />
+                <span className="sr-only">插件</span>
+              </Button>
             </PopoverTrigger>
             <PopoverContent align="end" side="bottom" className="w-60">
               <div className="flex flex-col gap-2">
                 <div className="flex flex-col gap-0.5">
-                  <strong className="text-[13px]">临时插件</strong>
-                  <p className="text-xs text-muted-foreground">
-                    换段生效，可在输入框更多操作中点击「翻篇」开始新段。
+                  <strong className="text-sm text-foreground">临时插件</strong>
+                  <p className="m-0 text-xs text-muted-foreground">
+                    应用更改会开始新对话，之前的对话仍可在历史中查看。
                   </p>
                 </div>
                 <div className="flex flex-col gap-2">
                   {activePlugins.map((p) => (
                     <div
                       key={p.id}
-                      className="flex items-center justify-between gap-2 text-[13px]"
+                      className="flex items-center justify-between gap-2 text-sm"
                     >
                       <label
                         htmlFor={`plugin-switch-${p.id}`}
@@ -120,50 +160,70 @@ export function ChatHeader({
                       <Switch
                         id={`plugin-switch-${p.id}`}
                         checked={p.selected}
-                        disabled={p.own}
+                        disabled={p.own || pluginChangesBusy}
                         aria-label={`切换插件 ${p.name}`}
                         onCheckedChange={() => onTogglePlugin(p.id)}
                       />
                     </div>
                   ))}
                 </div>
+                {onApplyPlugins && (
+                  <PopoverClose asChild>
+                    <Button
+                      size="sm"
+                      data-testid="apply-plugin-changes"
+                      disabled={pluginChangesBusy}
+                      onClick={onApplyPlugins}
+                    >
+                      应用插件更改
+                    </Button>
+                  </PopoverClose>
+                )}
               </div>
             </PopoverContent>
           </Popover>
+          <Button
+            variant="secondary"
+            size="sm"
+            className="mobile hidden max-[756px]:inline-flex"
+            onClick={onOpenMiniAppPreview}
+          >
+            预览
+          </Button>
         </div>
-        <button type="button" className="mobile" onClick={onOpenMiniAppPreview}>
-          预览
-        </button>
       </header>
     );
   }
 
   const tasksActive = route.kind === 'tasks';
   const miniAppActive = route.kind === 'miniapp';
-  const shortcutLabel =
-    typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform)
-      ? '⌘K'
-      : 'Ctrl+K';
+  const shortcutLabel = formatShortcut('K');
 
   return (
-    <header>
-      <span className="avatar">
-        <Rabbit size={23} />
-      </span>
-      <strong className="brand">Bunny</strong>
-      <span className="pill">{status.label}</span>
+    <header className="tb-topbar" data-mood={mood}>
+      <div className="tb-who">
+        <BunnyAvatar mood={mood} />
+        <div className="tb-who-text">
+          <strong className="tb-who-title">Bunny</strong>
+          <span className="tb-who-status" role="status">
+            {status.label}
+          </span>
+        </div>
+      </div>
+
       <nav className="ml-auto flex items-center gap-0.5" aria-label="主导航">
-        <button
-          type="button"
-          className="topbar-nav-btn"
+        <Button
+          variant="ghost"
+          size="icon"
+          className="topbar-nav-btn min-w-8 w-auto gap-1 px-2 aria-[pressed=true]:bg-accent aria-[pressed=true]:text-primary"
           title="任务"
           aria-label="任务"
           aria-pressed={tasksActive}
           data-testid="nav-tasks"
           onClick={onToggleTasks}
         >
-          <CheckSquare size={15} aria-hidden="true" />
-          <span>任务</span>
+          <CheckSquare className="size-4" aria-hidden="true" />
+          <span className="sr-only">任务</span>
           {activeTaskCount > 0 && (
             <span
               className="topbar-count"
@@ -173,52 +233,54 @@ export function ChatHeader({
               {activeTaskCount}
             </span>
           )}
-        </button>
+        </Button>
 
-        <button
-          type="button"
-          className="topbar-nav-btn"
+        <Button
+          variant="ghost"
+          size="icon"
+          className="topbar-nav-btn aria-[pressed=true]:bg-accent aria-[pressed=true]:text-primary"
           title="小程序"
           aria-label="小程序"
           aria-pressed={miniAppActive}
           data-testid="nav-miniapp"
           onClick={onToggleMiniAppList}
         >
-          <LayoutGrid size={15} aria-hidden="true" />
-          <span>小程序</span>
-        </button>
+          <LayoutGrid className="size-4" aria-hidden="true" />
+          <span className="sr-only">小程序</span>
+        </Button>
 
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="icon"
               className="topbar-nav-btn"
               title="更多"
               aria-label="更多"
               data-testid="nav-more"
             >
-              <Ellipsis size={16} aria-hidden="true" />
-            </button>
+              <Ellipsis className="size-4" aria-hidden="true" />
+            </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent side="bottom" align="end" className="w-52">
             <DropdownMenuItem data-testid="menu-drawer" onSelect={onOpenDrawer}>
-              <Archive size={14} aria-hidden="true" />
+              <Archive className="size-3.5" aria-hidden="true" />
               <span>抽屉</span>
             </DropdownMenuItem>
             <DropdownMenuItem
               data-testid="menu-history"
               onSelect={onOpenHistory}
             >
-              <History size={14} aria-hidden="true" />
+              <History className="size-3.5" aria-hidden="true" />
               <span>找以前的对话</span>
             </DropdownMenuItem>
             <DropdownMenuItem
               data-testid="menu-palette"
               onSelect={onOpenPalette}
             >
-              <CommandIcon size={14} aria-hidden="true" />
+              <CommandIcon className="size-3.5" aria-hidden="true" />
               <span>命令面板</span>
-              <span className="ml-auto text-[11px] text-muted-foreground">
+              <span className="ml-auto font-mono text-xs text-faint">
                 {shortcutLabel}
               </span>
             </DropdownMenuItem>
@@ -227,7 +289,7 @@ export function ChatHeader({
               data-testid="menu-settings"
               onSelect={onOpenSettings}
             >
-              <Settings2 size={14} aria-hidden="true" />
+              <Settings2 className="size-3.5" aria-hidden="true" />
               <span>设置</span>
             </DropdownMenuItem>
           </DropdownMenuContent>

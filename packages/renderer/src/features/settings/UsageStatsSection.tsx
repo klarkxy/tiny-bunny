@@ -6,8 +6,11 @@ import type {
 import { RefreshCw, X } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { AnimatedNumber, NumberFlowGroup } from '@/components/AnimatedNumber';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { useCliChatBridge } from '@/context/BridgeContext';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { formatUserFacingError, SERVICE_NAME } from '@/lib/copy';
 
 const RATE_FORMAT = {
   minimumFractionDigits: 1,
@@ -58,7 +61,7 @@ export function UsageStatsSection({
   const loadUsage = useCallback(async () => {
     if (!cliChat) {
       setUsage(null);
-      setUsageError('当前未连接到核心服务，无法读取实时用量。');
+      setUsageError(`当前未连接到${SERVICE_NAME}，无法读取实时用量。`);
       return;
     }
     const token = usageRequest.next();
@@ -71,7 +74,7 @@ export function UsageStatsSection({
       setUsageError(null);
     } catch (err) {
       if (!token.isCurrent()) return;
-      const msg = err instanceof Error ? err.message : '读取用量失败';
+      const msg = formatUserFacingError(err, '读取用量失败');
       setUsageError(msg);
       setBanner({ ok: false, text: msg });
       onNotify?.(msg);
@@ -91,48 +94,48 @@ export function UsageStatsSection({
       {banner && (
         <div
           className="account-banner"
-          style={{ marginBottom: 10 }}
           role="status"
           data-tone={banner.ok ? 'ok' : 'error'}
         >
           <span>{banner.text}</span>
-          <button
-            type="button"
-            className="icon-xs"
+          <Button
+            variant="ghost"
+            size="icon-xs"
             aria-label="关闭提示"
             onClick={() => setBanner(null)}
           >
-            <X size={12} />
-          </button>
+            <X className="size-3.5" aria-hidden="true" />
+          </Button>
         </div>
       )}
 
-      <div className="setting-action" style={{ marginTop: 0 }}>
-        <strong className="text-[13px]">当前对话用量统计</strong>
-        <button
-          type="button"
-          className="mini-btn ml-auto"
+      <div className="tb-section-label">
+        <span>当前对话用量统计</span>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="ml-auto"
           disabled={usageLoading || !cliChat}
           onClick={() => void loadUsage()}
         >
-          <RefreshCw size={13} />
-          {usageLoading ? '刷新中…' : '刷新'}
-        </button>
+          <RefreshCw className="size-3.5" aria-hidden="true" />
+          <span>{usageLoading ? '刷新中…' : '刷新'}</span>
+        </Button>
       </div>
 
       {usageError ? (
-        <div className="account-card">
+        <div className="tb-card">
           <p className="account-hint">{usageError}</p>
           {cliChat && (
             <div className="account-actions">
-              <button
-                type="button"
-                className="mini-btn"
+              <Button
+                variant="secondary"
+                size="sm"
                 disabled={usageLoading}
                 onClick={() => void loadUsage()}
               >
                 重试
-              </button>
+              </Button>
             </div>
           )}
         </div>
@@ -188,24 +191,24 @@ export function UsageStatsSection({
           </div>
 
           {usage.quota && (
-            <div className="account-card">
+            <div className="tb-card">
               <div className="account-card-head">
                 <strong>剩余额度</strong>
-                <span className="ml-auto">
+                <span className="ml-auto text-sm font-medium text-foreground">
                   <AnimatedNumber value={usage.quota.remaining} />{' '}
                   {usage.quota.unit}
                 </span>
               </div>
               {usage.quota.resetsAt && (
-                <small>
+                <span className="text-xs text-muted-foreground">
                   重置时间：
                   {usage.quota.resetsAt.slice(0, 16).replace('T', ' ')}
-                </small>
+                </span>
               )}
             </div>
           )}
 
-          <div className="account-card">
+          <div className="tb-card">
             <div className="account-card-head">
               <strong>分模型明细</strong>
             </div>
@@ -219,12 +222,14 @@ export function UsageStatsSection({
                     className="provider-item"
                   >
                     <div className="provider-item-head">
-                      <strong className="truncate">{row.modelId}</strong>
-                      <small className="provider-badge ml-auto">
+                      <strong className="truncate text-sm text-foreground">
+                        {row.modelId}
+                      </strong>
+                      <Badge variant="secondary" className="ml-auto">
                         {row.providerId}
-                      </small>
+                      </Badge>
                     </div>
-                    <small>
+                    <span className="text-xs text-muted-foreground">
                       输入 <AnimatedNumber value={row.inputTokens} /> · 输出{' '}
                       <AnimatedNumber value={row.outputTokens} />
                       {row.cacheReadTokens !== undefined && (
@@ -235,7 +240,7 @@ export function UsageStatsSection({
                         </>
                       )}
                       {' · '}费用 {renderCostUsd(row.costUsd)}
-                    </small>
+                    </span>
                   </div>
                 ))}
               </div>

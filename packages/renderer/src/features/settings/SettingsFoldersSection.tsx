@@ -4,9 +4,12 @@ import type {
   SettingsChange,
   Settings as SettingsData,
 } from '@tiny-bunny/shared-contract';
-import { FolderPlus } from 'lucide-react';
+import { Folder, FolderPlus } from 'lucide-react';
 import { useState } from 'react';
+import { SettingRow } from '@/components/blocks';
 import { ConfirmAlertDialog } from '@/components/ConfirmAlertDialog';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 
 export interface SettingsFoldersSectionProps {
   readonly folders: readonly FolderGrant[];
@@ -83,85 +86,101 @@ export function SettingsFoldersSection({
 
   return (
     <section data-testid="settings-section-folders">
-      <div className="setting-action" style={{ marginTop: 0 }}>
-        <h3>文件夹访问</h3>
+      <div className="mb-1 flex items-center gap-2">
+        <h4 className="tb-page-title mb-0">文件夹访问</h4>
         {onChooseAndGrantFolder && (
-          <button
-            type="button"
-            className="mini-btn primary-soft ml-auto"
+          <Button
+            variant="secondary"
+            size="sm"
+            className="ml-auto"
             disabled={folderBusy}
             onClick={() => void handleGrantFolder()}
           >
-            <FolderPlus size={13} /> 授权文件夹
-          </button>
+            <FolderPlus className="size-3.5" aria-hidden="true" />
+            <span>授权文件夹</span>
+          </Button>
         )}
       </div>
+      <p className="tb-page-lead">
+        {folders.length === 0
+          ? '还没有授权文件夹。'
+          : 'Bunny 只能访问已授权的文件夹。'}
+        将文件夹拖入输入框即可授权。
+      </p>
 
-      {folders.length === 0 ? (
-        <p className="account-hint" style={{ marginTop: 6 }}>
-          还没有已授权的文件夹，可点击右上角按钮或直接将目录拖入输入框授权。
-        </p>
-      ) : (
-        <div className="provider-list" style={{ marginTop: 8 }}>
+      {folders.length > 0 && (
+        <div className="tb-rows">
           {folders.map((grant) => {
             const shortTag = grant.folder.id
               .replace(/^folder-/u, '')
               .slice(0, 6);
             return (
-              <div className="provider-item" key={grant.folder.id}>
-                <div className="provider-item-head">
-                  <strong className="truncate">
-                    @{grant.folder.name} · {shortTag}
-                  </strong>
-                  <span className="provider-badge">
-                    {grant.access === 'read-write' ? '读写' : '只读'}
+              <SettingRow
+                key={grant.folder.id}
+                leading={<Folder className="size-4" aria-hidden="true" />}
+                label={
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      className="truncate"
+                      title={`@${grant.folder.name} · ${shortTag}`}
+                    >
+                      @{grant.folder.name} · {shortTag}
+                    </span>
+                    <Badge
+                      variant={
+                        grant.access === 'read-write' ? 'warning' : 'secondary'
+                      }
+                    >
+                      {grant.access === 'read-write' ? '读写' : '只读'}
+                    </Badge>
                   </span>
-                  <small className="ml-auto">
-                    {grant.grantedAt.slice(0, 10)}
-                  </small>
-                </div>
-                <div className="account-actions">
-                  {onUpdateFolderAccess &&
-                    (grant.access === 'read' ? (
-                      <button
-                        type="button"
-                        className="mini-btn"
-                        disabled={folderBusy}
-                        onClick={() =>
-                          setConfirmUpgradeFolderId(grant.folder.id)
-                        }
-                      >
-                        升级为读写
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="mini-btn"
-                        disabled={folderBusy}
-                        onClick={() =>
-                          void handleChangeFolderAccess(grant, 'read')
-                        }
-                      >
-                        改为只读
-                      </button>
-                    ))}
-                  <button
-                    type="button"
-                    className="mini-btn ml-auto"
-                    disabled={folderBusy}
-                    onClick={() => void handleRevokeFolder(grant.folder.id)}
-                  >
-                    撤销
-                  </button>
-                </div>
-              </div>
+                }
+                description={`授权于 ${grant.grantedAt.slice(0, 10)}`}
+                control={
+                  <div className="flex items-center gap-1">
+                    {onUpdateFolderAccess &&
+                      (grant.access === 'read' ? (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={folderBusy}
+                          onClick={() =>
+                            setConfirmUpgradeFolderId(grant.folder.id)
+                          }
+                        >
+                          升级为读写
+                        </Button>
+                      ) : (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={folderBusy}
+                          onClick={() =>
+                            void handleChangeFolderAccess(grant, 'read')
+                          }
+                        >
+                          改为只读
+                        </Button>
+                      ))}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                      disabled={folderBusy}
+                      onClick={() => void handleRevokeFolder(grant.folder.id)}
+                    >
+                      撤销
+                    </Button>
+                  </div>
+                }
+              />
             );
           })}
         </div>
       )}
 
-      <p className="account-hint" style={{ marginTop: 8 }}>
-        已生效的权限模式与系统级沙箱保护保持运行，如需微调规则请前往左侧「高级」。
+      <p className="account-hint mt-3 text-faint">
+        权限模式和沙箱规则可在「高级」中调整。
       </p>
 
       <ConfirmAlertDialog

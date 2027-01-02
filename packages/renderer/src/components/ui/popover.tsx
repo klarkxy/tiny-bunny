@@ -2,7 +2,7 @@ import { Popover as PopoverPrimitive } from 'radix-ui';
 import {
   type ComponentProps,
   type ComponentPropsWithoutRef,
-  type ElementRef,
+  type ComponentRef,
   forwardRef,
 } from 'react';
 import { cn } from '@/lib/utils';
@@ -16,7 +16,7 @@ export function Popover(props: ComponentProps<typeof PopoverPrimitive.Root>) {
 }
 
 export const PopoverTrigger = forwardRef<
-  ElementRef<typeof PopoverPrimitive.Trigger>,
+  ComponentRef<typeof PopoverPrimitive.Trigger>,
   ComponentPropsWithoutRef<typeof PopoverPrimitive.Trigger>
 >(function PopoverTrigger(props, ref) {
   return (
@@ -29,7 +29,7 @@ export const PopoverTrigger = forwardRef<
 });
 
 export const PopoverAnchor = forwardRef<
-  ElementRef<typeof PopoverPrimitive.Anchor>,
+  ComponentRef<typeof PopoverPrimitive.Anchor>,
   ComponentPropsWithoutRef<typeof PopoverPrimitive.Anchor>
 >(function PopoverAnchor(props, ref) {
   return (
@@ -38,7 +38,7 @@ export const PopoverAnchor = forwardRef<
 });
 
 export const PopoverClose = forwardRef<
-  ElementRef<typeof PopoverPrimitive.Close>,
+  ComponentRef<typeof PopoverPrimitive.Close>,
   ComponentPropsWithoutRef<typeof PopoverPrimitive.Close>
 >(function PopoverClose(props, ref) {
   return (
@@ -47,7 +47,7 @@ export const PopoverClose = forwardRef<
 });
 
 export const PopoverContent = forwardRef<
-  ElementRef<typeof PopoverPrimitive.Content>,
+  ComponentRef<typeof PopoverPrimitive.Content>,
   ComponentPropsWithoutRef<typeof PopoverPrimitive.Content> & {
     readonly container?: HTMLElement | null;
   }
@@ -73,7 +73,7 @@ export const PopoverContent = forwardRef<
         collisionPadding={collisionPadding}
         collisionBoundary={toCollisionBoundary(resolvedContainer)}
         className={cn(
-          'pointer-events-auto z-50 w-64 max-w-[calc(100vw-24px)] rounded-[14px] border border-border bg-popover p-3.5 text-popover-foreground shadow-[0_10px_34px_#3013221c] outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-1 data-[side=top]:slide-in-from-bottom-1',
+          'pointer-events-auto z-50 w-64 max-w-[calc(100vw-24px)] rounded-md border border-border bg-popover p-3.5 text-popover-foreground shadow-lg outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-1 data-[side=top]:slide-in-from-bottom-1',
           className,
         )}
         {...props}

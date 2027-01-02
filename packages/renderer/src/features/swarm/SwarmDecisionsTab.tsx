@@ -7,6 +7,7 @@ import {
   AgentConfirmationCard,
   type AgentConfirmationResolution,
 } from '@/components/agent/AgentConfirmationCard';
+import { TechnicalDetails } from '@/components/blocks';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { MotionPresence } from '@/lib/motion';
@@ -72,24 +73,34 @@ export function SwarmDecisionsTab({
                 data-member-scope-id={decisionRecord.swarmMeta.memberId}
                 className="flex flex-col gap-1.5"
               >
-                <div className="flex flex-wrap items-center gap-1 text-[11px]">
-                  <Badge variant="outline">
-                    蜂群 {decisionRecord.swarmMeta.swarmId}
-                  </Badge>
+                <div className="flex flex-wrap items-center gap-1 text-xs">
+                  <Badge variant="outline">{activeSwarm.title}</Badge>
                   <Badge variant="default">
-                    成员 @{decisionRecord.swarmMeta.memberName}
-                  </Badge>
-                  <Badge variant="secondary" className="font-mono">
-                    {decisionRecord.swarmMeta.memberId}
+                    来自 @{decisionRecord.swarmMeta.memberName}
                   </Badge>
                 </div>
                 <AgentConfirmationCard
                   card={toSwarmPermissionCard(decisionRecord)}
+                  riskHint={decisionRecord.toolName}
                   allowAlwaysSupported={false}
                   submitting={resolvingDecisionId === decisionRecord.id}
                   resolve={(label, payload) =>
                     onResolve(decisionRecord, label, payload)
                   }
+                />
+                <TechnicalDetails
+                  testId={`decision-details-${decisionRecord.id}`}
+                  items={[
+                    {
+                      label: '蜂群编号',
+                      value: decisionRecord.swarmMeta.swarmId,
+                    },
+                    {
+                      label: '成员编号',
+                      value: decisionRecord.swarmMeta.memberId,
+                    },
+                    { label: '工具', value: decisionRecord.toolName },
+                  ]}
                 />
               </div>
             ))}
@@ -99,13 +110,13 @@ export function SwarmDecisionsTab({
 
       {resolvedDecisions.length > 0 && (
         <div className="flex flex-col gap-1.5 border-t border-border pt-2">
-          <span className="text-[11px] font-medium text-muted-foreground">
+          <span className="text-xs font-medium text-faint">
             已处理审批记录（{resolvedDecisions.length}）
           </span>
           {resolvedDecisions.map((item) => (
             <div
               key={item.id}
-              className="flex flex-col gap-1 rounded-[9px] border border-border bg-background px-2.5 py-2 text-xs"
+              className="flex flex-col gap-1 rounded-sm border border-border bg-background px-2.5 py-2 text-xs"
             >
               <div className="flex flex-wrap items-center gap-1.5">
                 <strong className="text-foreground">@{item.memberName}</strong>
@@ -123,7 +134,7 @@ export function SwarmDecisionsTab({
                   {DECISION_STATE_LABELS[item.state]}
                 </Badge>
               </div>
-              <code className="break-all whitespace-pre-wrap font-mono text-[11px] text-muted-foreground">
+              <code className="break-all whitespace-pre-wrap font-mono text-xs text-muted-foreground">
                 {item.target}
               </code>
             </div>

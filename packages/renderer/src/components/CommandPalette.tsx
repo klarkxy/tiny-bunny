@@ -12,7 +12,6 @@ import {
   History,
   LayoutGrid,
   MessageSquare,
-  Minimize2,
   Monitor,
   Moon,
   PanelRight,
@@ -37,6 +36,7 @@ import {
   CommandShortcut,
 } from '@/components/ui/command';
 import { shouldPrefillSlashCommand } from '@/lib/btw';
+import { formatShortcut } from '@/lib/platform';
 import { normalizeCommandName } from '@/SlashMenu';
 
 type ThemeMode = Settings['preferences']['theme'];
@@ -56,7 +56,6 @@ export interface CommandPaletteProps {
   readonly activeApp?: MiniApp;
   readonly activeTheme: ThemeMode;
   readonly busy?: boolean;
-  readonly lifecycleBusy?: boolean;
   readonly hasRunningTasks?: boolean;
   readonly onExecuteSlashCommand?: (
     command: CliSlashCommand,
@@ -72,8 +71,6 @@ export interface CommandPaletteProps {
   readonly onOpenSettings: () => void;
   readonly onEnterMiniApp: (app: MiniApp) => void;
   readonly onChangeTheme: (theme: ThemeMode) => void;
-  readonly onCompact?: () => void;
-  readonly onTurnOver?: () => void;
   readonly onChooseAndGrantFolder?: () => void;
   readonly onPickAttachments?: () => void;
   readonly onStopCurrent?: () => void;
@@ -97,7 +94,6 @@ export function CommandPalette({
   activeApp,
   activeTheme,
   busy = false,
-  lifecycleBusy = false,
   hasRunningTasks = false,
   onExecuteSlashCommand,
   onPrefillSlashCommand,
@@ -110,8 +106,6 @@ export function CommandPalette({
   onOpenSettings,
   onEnterMiniApp,
   onChangeTheme,
-  onCompact,
-  onTurnOver,
   onChooseAndGrantFolder,
   onPickAttachments,
   onStopCurrent,
@@ -155,6 +149,8 @@ export function CommandPalette({
     void onExecuteSlashCommand?.(cmd, '');
   };
 
+  const paletteShortcut = formatShortcut('K');
+
   return (
     <CommandDialog
       open={open}
@@ -164,9 +160,11 @@ export function CommandPalette({
       }}
       container={container}
       title="全局命令面板"
-      description="搜索快捷命令、切换视图、主题或执行工作区操作"
+      description={`搜索快捷命令、切换视图、主题或执行工作区操作（${paletteShortcut}）`}
     >
-      <CommandInput placeholder="搜索 /命令、看板、设置、主题或操作…" />
+      <CommandInput
+        placeholder={`搜索 /命令、看板、设置、主题或操作…（${paletteShortcut}）`}
+      />
       <CommandList>
         <CommandEmpty>
           {slashCommandsLoading ? '正在加载命令目录…' : '没有匹配的命令或操作'}
@@ -198,7 +196,7 @@ export function CommandPalette({
                   <Terminal aria-hidden="true" />
                   <div className="flex min-w-0 flex-1 flex-col">
                     <span className="truncate font-medium">{displayName}</span>
-                    <span className="truncate text-[11px] text-muted-foreground">
+                    <span className="truncate text-xs text-muted-foreground">
                       {unavailable && cmd.unavailableReason
                         ? `暂不可用：${cmd.unavailableReason}`
                         : cmd.description}
@@ -260,11 +258,13 @@ export function CommandPalette({
           )}
           {onOpenWorkers && (
             <CommandItem
-              value="nav:workers 工作器 并发配额 外部适配器 workers concurrency adapters"
+              value="nav:workers 同时运行 外部助手 工作器 并发配额 外部适配器 workers concurrency adapters"
               keywords={[
                 'workers',
                 'concurrency',
                 'adapters',
+                '同时运行',
+                '外部助手',
                 '工作器',
                 '并发',
                 '适配器',
@@ -272,7 +272,7 @@ export function CommandPalette({
               onSelect={() => runAndClose(onOpenWorkers)}
             >
               <Sliders aria-hidden="true" />
-              <span>工作器与 8 维并发</span>
+              <span>同时运行与外部助手</span>
             </CommandItem>
           )}
           <CommandItem
@@ -342,30 +342,6 @@ export function CommandPalette({
         <CommandSeparator />
 
         <CommandGroup heading="会话与工作区操作">
-          {onCompact && (
-            <CommandItem
-              value="action:compact 压缩上下文 compact"
-              keywords={['compact', '压缩', '上下文']}
-              disabled={lifecycleBusy}
-              onSelect={() => runAndClose(onCompact)}
-            >
-              <Minimize2 aria-hidden="true" />
-              <span>
-                {lifecycleBusy ? '压缩/翻篇进行中…' : '压缩当前上下文'}
-              </span>
-            </CommandItem>
-          )}
-          {onTurnOver && (
-            <CommandItem
-              value="action:turnover 翻篇归档 新的一页 turnover"
-              keywords={['turnover', '翻篇', '归档', '新页']}
-              disabled={lifecycleBusy}
-              onSelect={() => runAndClose(onTurnOver)}
-            >
-              <BookOpen aria-hidden="true" />
-              <span>翻篇归档（开启新的一页）</span>
-            </CommandItem>
-          )}
           {onChooseAndGrantFolder && (
             <CommandItem
               value="action:folder 授权文件夹 工作区 folder grant"
@@ -424,7 +400,7 @@ export function CommandPalette({
                   <div className="flex min-w-0 flex-1 flex-col">
                     <span className="truncate font-medium">{item.name}</span>
                     {item.purpose && (
-                      <span className="truncate text-[11px] text-muted-foreground">
+                      <span className="truncate text-xs text-muted-foreground">
                         {item.purpose}
                       </span>
                     )}
