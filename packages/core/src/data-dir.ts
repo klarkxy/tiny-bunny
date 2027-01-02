@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
+import { realpath as realpathAsync } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -31,6 +32,18 @@ export function canonicalizeExistingRealPath(inputPath: string): string {
     }
     return stripWindowsExtendedPrefix(realpathSync(cleaned));
   }
+}
+
+/**
+ * Async counterpart to `canonicalizeExistingRealPath`.
+ * `fs/promises.realpath` delegates to libuv native realpath (which expands Windows 8.3
+ * short paths), so we only need consistent `\\?\` / `\\?\UNC\` prefix stripping on input and output.
+ */
+export async function canonicalizeExistingRealPathAsync(
+  inputPath: string,
+): Promise<string> {
+  const cleaned = stripWindowsExtendedPrefix(inputPath);
+  return stripWindowsExtendedPrefix(await realpathAsync(cleaned));
 }
 
 export function canonicalizePathWithExistingAncestor(

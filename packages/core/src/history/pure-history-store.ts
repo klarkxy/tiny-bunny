@@ -37,7 +37,10 @@ import { writeTextAtomic } from '../fs/atomic-write.js';
  *    drafts are strictly excluded from disk and the in-memory search index.
  */
 
-export type PureHistorySearchOptions = HistorySearchOptions;
+export type PureHistorySearchOptions = HistorySearchOptions & {
+  /** Restrict matches to user and reply text, excluding reports and metadata. */
+  readonly chatOnly?: boolean;
+};
 
 export interface PureHistoryStoreOptions {
   readonly dataDir: string;
@@ -1053,6 +1056,7 @@ function compareRecordsOldestFirst(
 }
 
 interface CompiledHistorySearchFilter {
+  readonly chatOnly: boolean;
   readonly tokens: readonly string[];
   readonly scope: Conversation['kind'] | undefined;
   readonly source: Conversation | undefined;
@@ -1102,6 +1106,7 @@ function compileHistorySearchFilter(
   }
 
   return {
+    chatOnly: options.chatOnly === true,
     tokens: tokenizeHistoryQuery(query),
     scope: options.scope && options.scope !== 'all' ? options.scope : undefined,
     source: options.source,
@@ -1657,8 +1662,19 @@ export class PureHistoryStore {
     if (filter.hasArtifacts === false && entry.artifacts.length > 0) {
       return false;
     }
+    if (
+      filter.chatOnly &&
+      entry.role === 'assistant' &&
+      (entry.terminationReason || (entry.entryKind ?? 'reply') !== 'reply')
+    ) {
+      return false;
+    }
+    const haystack =
+      filter.chatOnly && filter.tokens.length
+        ? entry.text.normalize('NFKC').toLowerCase()
+        : record.haystack;
     for (const token of filter.tokens) {
-      if (!record.haystack.includes(token)) {
+      if (!haystack.includes(token)) {
         return false;
       }
     }
@@ -1781,12 +1797,21 @@ export class PureHistoryStore {
    */
   locateEntry(
     entryId: string,
-    options: { readonly contextRadius?: number } = {},
+    options: {
+      readonly contextRadius?: number;
+      readonly filter?: Pick<
+        PureHistorySearchOptions,
+        'scope' | 'projectId' | 'chatOnly'
+      >;
+    } = {},
   ): HistoryEntryContext | undefined {
     const trimmedId = entryId.trim();
     if (!trimmedId) return undefined;
     const targetRecord = this.records.find((rec) => rec.entry.id === trimmedId);
     if (!targetRecord) return undefined;
+    const filter =
+      options.filter && compileHistorySearchFilter('', options.filter);
+    if (filter && !this.matchesFilters(targetRecord, filter)) return undefined;
 
     const target = targetRecord.entry;
     const radius =
@@ -1798,7 +1823,10 @@ export class PureHistoryStore {
 
     const targetSessionId = target.sessionId ?? undefined;
     const sameScopeRecords = this.records.filter((rec) => {
+      if (filter && !this.matchesFilters(rec, filter)) return false;
       const entry = rec.entry;
+      if (filter?.chatOnly && entry.segmentId !== target.segmentId)
+        return false;
       if (!sameConversation(entry.source, target.source)) return false;
       if ((entry.projectId ?? undefined) !== (target.projectId ?? undefined))
         return false;

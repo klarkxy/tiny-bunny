@@ -25,6 +25,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import {
   Popover,
+  PopoverClose,
   PopoverContent,
   PopoverTrigger,
 } from '@/components/ui/popover';
@@ -32,7 +33,7 @@ import { Switch } from '@/components/ui/switch';
 import { formatShortcut } from '@/lib/platform';
 import type { Route } from '@/stores';
 
-export type BunnyMood = 'idle' | 'busy' | 'waiting';
+export type BunnyMood = 'idle' | 'busy' | 'waiting' | 'background' | 'failed';
 
 export function deriveBunnyMood(
   status: AgentStatus,
@@ -40,6 +41,8 @@ export function deriveBunnyMood(
 ): BunnyMood {
   if (hasPendingDecision || status.state === 'waiting') return 'waiting';
   if (status.state === 'working') return 'busy';
+  if (status.state === 'background' || status.state === 'failed')
+    return status.state;
   return 'idle';
 }
 
@@ -50,42 +53,7 @@ export function BunnyAvatar({ mood }: { readonly mood: BunnyMood }) {
       data-testid="bunny-avatar"
       data-mood={mood}
       aria-hidden="true"
-    >
-      <svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
-        <path
-          className="tb-bunny-ear-l"
-          d="M12.5 14C10.5 8 10.5 3.5 13 2c2.2 1.6 2.5 7 1.8 12z"
-          fill="var(--bubble)"
-          stroke="var(--rose)"
-          strokeWidth="1.4"
-          strokeLinejoin="round"
-        />
-        <path
-          className="tb-bunny-ear-r"
-          d="M23.5 14c2-6 2-10.5-.5-12-2.2 1.6-2.5 7-1.8 12z"
-          fill="var(--bubble)"
-          stroke="var(--rose)"
-          strokeWidth="1.4"
-          strokeLinejoin="round"
-        />
-        <circle
-          cx="18"
-          cy="22"
-          r="11"
-          fill="var(--bubble)"
-          stroke="var(--rose)"
-          strokeWidth="1.4"
-        />
-        <circle cx="14.2" cy="21" r="1.4" fill="var(--ink)" />
-        <circle cx="21.8" cy="21" r="1.4" fill="var(--ink)" />
-        <path
-          d="M16.7 23.6c.5.7 2.1.7 2.6 0"
-          stroke="var(--rose)"
-          strokeWidth="1.4"
-          strokeLinecap="round"
-        />
-      </svg>
-    </span>
+    />
   );
 }
 
@@ -98,6 +66,8 @@ export interface ChatHeaderProps {
   readonly activePlugins: readonly PluginSelection[];
   readonly onExitMiniApp: () => void;
   readonly onTogglePlugin: (pluginId: string) => void;
+  readonly onApplyPlugins?: () => void;
+  readonly pluginChangesBusy?: boolean;
   readonly onOpenMiniAppPreview: () => void;
   readonly onToggleTasks: () => void;
   readonly onToggleMiniAppList: () => void;
@@ -116,6 +86,8 @@ export function ChatHeader({
   activePlugins,
   onExitMiniApp,
   onTogglePlugin,
+  onApplyPlugins,
+  pluginChangesBusy = false,
   onOpenMiniAppPreview,
   onToggleTasks,
   onToggleMiniAppList,
@@ -150,12 +122,12 @@ export function ChatHeader({
             <PopoverTrigger asChild>
               <Button
                 variant="ghost"
-                size="sm"
+                size="icon"
                 title="管理当前小程序的临时插件"
                 aria-label="临时插件"
               >
-                <Blocks className="size-3.5" aria-hidden="true" />
-                <span>插件</span>
+                <Blocks className="size-4" aria-hidden="true" />
+                <span className="sr-only">插件</span>
               </Button>
             </PopoverTrigger>
             <PopoverContent align="end" side="bottom" className="w-60">
@@ -163,7 +135,7 @@ export function ChatHeader({
                 <div className="flex flex-col gap-0.5">
                   <strong className="text-sm text-foreground">临时插件</strong>
                   <p className="m-0 text-xs text-muted-foreground">
-                    换段生效，可在输入框更多操作中点击「翻篇」开始新段。
+                    应用更改会开始新对话，之前的对话仍可在历史中查看。
                   </p>
                 </div>
                 <div className="flex flex-col gap-2">
@@ -188,13 +160,25 @@ export function ChatHeader({
                       <Switch
                         id={`plugin-switch-${p.id}`}
                         checked={p.selected}
-                        disabled={p.own}
+                        disabled={p.own || pluginChangesBusy}
                         aria-label={`切换插件 ${p.name}`}
                         onCheckedChange={() => onTogglePlugin(p.id)}
                       />
                     </div>
                   ))}
                 </div>
+                {onApplyPlugins && (
+                  <PopoverClose asChild>
+                    <Button
+                      size="sm"
+                      data-testid="apply-plugin-changes"
+                      disabled={pluginChangesBusy}
+                      onClick={onApplyPlugins}
+                    >
+                      应用插件更改
+                    </Button>
+                  </PopoverClose>
+                )}
               </div>
             </PopoverContent>
           </Popover>
@@ -230,8 +214,8 @@ export function ChatHeader({
       <nav className="ml-auto flex items-center gap-0.5" aria-label="主导航">
         <Button
           variant="ghost"
-          size="default"
-          className="topbar-nav-btn px-2.5 aria-[pressed=true]:bg-accent aria-[pressed=true]:font-semibold aria-[pressed=true]:text-primary"
+          size="icon"
+          className="topbar-nav-btn min-w-8 w-auto gap-1 px-2 aria-[pressed=true]:bg-accent aria-[pressed=true]:text-primary"
           title="任务"
           aria-label="任务"
           aria-pressed={tasksActive}
@@ -239,7 +223,7 @@ export function ChatHeader({
           onClick={onToggleTasks}
         >
           <CheckSquare className="size-4" aria-hidden="true" />
-          <span>任务</span>
+          <span className="sr-only">任务</span>
           {activeTaskCount > 0 && (
             <span
               className="topbar-count"
@@ -253,8 +237,8 @@ export function ChatHeader({
 
         <Button
           variant="ghost"
-          size="default"
-          className="topbar-nav-btn px-2.5 aria-[pressed=true]:bg-accent aria-[pressed=true]:font-semibold aria-[pressed=true]:text-primary"
+          size="icon"
+          className="topbar-nav-btn aria-[pressed=true]:bg-accent aria-[pressed=true]:text-primary"
           title="小程序"
           aria-label="小程序"
           aria-pressed={miniAppActive}
@@ -262,7 +246,7 @@ export function ChatHeader({
           onClick={onToggleMiniAppList}
         >
           <LayoutGrid className="size-4" aria-hidden="true" />
-          <span>小程序</span>
+          <span className="sr-only">小程序</span>
         </Button>
 
         <DropdownMenu>

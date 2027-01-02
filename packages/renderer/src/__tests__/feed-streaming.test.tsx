@@ -18,6 +18,7 @@ import { Composer, Feed, FeedRow } from '../Chat';
 import { App } from '../main';
 import { Board, MiniAppSurface, Settings } from '../Panels';
 import { TasksScreen } from '../screens/TasksScreen';
+import * as appStores from '../stores';
 import { applyCoreEvents, createCoreEventBatcher } from '../streaming-events';
 
 // Minimal DOM shim sufficient for React 18 createRoot() + reconciliation tests without external DOM packages.
@@ -1316,38 +1317,19 @@ describe('200-message feed streaming regression', () => {
     } as unknown as BunnyBridge;
     win.tinyBunny = mockBridge;
 
+    const stores = appStores.createAppStores();
+    const createStores = vi
+      .spyOn(appStores, 'createAppStores')
+      .mockReturnValueOnce(stores);
     const root = createRoot(container as unknown as Element);
     await act(async () => {
       root.render(<App />);
       await Promise.resolve();
       await Promise.resolve();
     });
-
-    // Trigger prepareTurnOver via Composer "更多对话操作" menu -> "翻篇，开始新一段"
-    const moreBtn = findElements(
-      container,
-      (el) =>
-        el.tagName === 'BUTTON' &&
-        el.getAttribute('data-testid') === 'composer-more-btn',
-    )[0];
-    expect(moreBtn).toBeDefined();
+    createStores.mockRestore();
     await act(async () => {
-      moreBtn?.dispatchEvent({
-        type: 'pointerdown',
-        bubbles: true,
-        button: 0,
-        ctrlKey: false,
-      });
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    const turnOverBtn = findElements(
-      container,
-      (el) => el.getAttribute('data-testid') === 'composer-action-turnover',
-    )[0];
-    expect(turnOverBtn).toBeDefined();
-    await act(async () => {
-      turnOverBtn?.click();
+      stores.navigation.requestTurnOver('bunny');
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -1367,7 +1349,8 @@ describe('200-message feed streaming regression', () => {
 
     const confirmBtn = findElements(
       container,
-      (el) => el.tagName === 'BUTTON' && el.textContent.includes('确认翻篇'),
+      (el) =>
+        el.tagName === 'BUTTON' && el.textContent.includes('确认开始新对话'),
     )[0];
     expect(confirmBtn).toBeDefined();
     await act(async () => {
@@ -1467,44 +1450,27 @@ describe('200-message feed streaming regression', () => {
     >;
     win.tinyBunny = mockBridge;
 
+    const stores = appStores.createAppStores();
+    const createStores = vi
+      .spyOn(appStores, 'createAppStores')
+      .mockReturnValueOnce(stores);
     const root = createRoot(container as unknown as Element);
     await act(async () => {
       root.render(<App />);
       await Promise.resolve();
       await Promise.resolve();
     });
-
-    const moreBtn = findElements(
-      container,
-      (el) =>
-        el.tagName === 'BUTTON' &&
-        el.getAttribute('data-testid') === 'composer-more-btn',
-    )[0];
-    expect(moreBtn).toBeDefined();
+    createStores.mockRestore();
     await act(async () => {
-      moreBtn?.dispatchEvent({
-        type: 'pointerdown',
-        bubbles: true,
-        button: 0,
-        ctrlKey: false,
-      });
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    const turnOverBtn = findElements(
-      container,
-      (el) => el.getAttribute('data-testid') === 'composer-action-turnover',
-    )[0];
-    expect(turnOverBtn).toBeDefined();
-    await act(async () => {
-      turnOverBtn?.click();
+      stores.navigation.requestTurnOver('bunny');
       await Promise.resolve();
       await Promise.resolve();
     });
 
     const confirmBtn = findElements(
       container,
-      (el) => el.tagName === 'BUTTON' && el.textContent.includes('确认翻篇'),
+      (el) =>
+        el.tagName === 'BUTTON' && el.textContent.includes('确认开始新对话'),
     )[0];
     expect(confirmBtn).toBeDefined();
     await act(async () => {

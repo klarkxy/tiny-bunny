@@ -2216,6 +2216,10 @@ export async function runP1AccountVerify(
       );
       // 424abf869603 + ec7c8cd39420: CLI provider sharing bare name `openai` stays visible in getSettings() & grantFolder()
       const settingsWithBuiltinCollision = saveOnlyServer.engine.getSettings();
+      assert.deepEqual(settingsWithBuiltinCollision.models.fallbackModel, {
+        providerId: 'custom_provider:openai',
+        modelId: 'cli-only-model-x',
+      });
       assert.ok(
         settingsWithBuiltinCollision.models.providers.some(
           (p) =>

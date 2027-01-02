@@ -2,6 +2,7 @@ import type {
   AgentStatus,
   BunnyBridge,
   ChatMessage,
+  ConversationDraft,
   ConversationId,
   PluginSelection,
   QueuedMessage,
@@ -30,6 +31,7 @@ import {
 } from '@/features/chat/useTurnOverAndCompact';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { MotionRoot } from '@/lib/motion';
+import { paletteStyle } from '@/lib/palette';
 import { useChatStickToBottom } from '@/lib/use-chat-scroll';
 import { ChatScreen } from '@/screens/ChatScreen';
 import { DrawerScreen } from '@/screens/DrawerScreen';
@@ -340,7 +342,6 @@ function LiveApp() {
     activeSegmentId,
     navigationGuard,
     getCurrentConversationMeta,
-    handleCompact: turnOverAndCompact.handleCompact,
     refreshSnapshotFromCore: shellActions.refreshSnapshotFromCore,
     handleOpenUsage: shellActions.handleOpenUsage,
     handleOpenBoard: shellActions.handleOpenBoard,
@@ -388,12 +389,6 @@ function LiveApp() {
     },
     [liveBridge, stores, shellActions],
   );
-
-  const handleTriggerTurnOverFromPalette = useCallback(() => {
-    const { key: targetKey } = getCurrentConversationMeta();
-    stores.navigation.closePanel();
-    stores.navigation.requestTurnOver(targetKey);
-  }, [stores, getCurrentConversationMeta]);
 
   const handleChangeThemeFromPalette = useCallback(
     (nextTheme: SettingsData['preferences']['theme']) => {
@@ -639,6 +634,10 @@ function LiveApp() {
       <TooltipProvider delayDuration={300}>
         <main
           data-theme={activeTheme}
+          data-palette={
+            liveShell.settings.preferences.palette?.preset ?? 'slate'
+          }
+          style={paletteStyle(liveShell.settings.preferences.palette)}
           className={[
             layoutMode === 'desk'
               ? 'desk'
@@ -672,6 +671,7 @@ function LiveApp() {
             btwCard={btwCard}
             chatScroll={chatScroll}
             draft={convLocal.draft}
+            draftSaveWarning={convLocal.draftSaveWarning}
             hasRealtime={hasRealtime}
             busy={busy}
             deliveryMode={convLocal.deliveryMode}
@@ -724,7 +724,6 @@ function LiveApp() {
             onStopCurrent={composerAndCards.handleStopCurrent}
             onStopTask={composerAndCards.handleStopTask}
             onStopAll={composerAndCards.handleStopAll}
-            onCompact={turnOverAndCompact.handleCompact}
             onPrepareTurnOver={turnOverAndCompact.handlePrepareTurnOver}
             onConfirmTurnOver={turnOverAndCompact.handleConfirmTurnOver}
             onCancelTurnOver={turnOverAndCompact.handleCancelTurnOver}
@@ -749,7 +748,6 @@ function LiveApp() {
             activeApp={app}
             activeTheme={activeTheme}
             busy={busy}
-            lifecycleBusy={convLocal.lifecycleBusy}
             hasRunningTasks={runningTasks.length > 0}
             onExecuteSlashCommand={
               slashAndBtw.handleExecuteSlashCommandFromPalette
@@ -764,14 +762,6 @@ function LiveApp() {
             onOpenSettings={() => shellActions.handleOpenSettings()}
             onEnterMiniApp={shellActions.enter}
             onChangeTheme={handleChangeThemeFromPalette}
-            onCompact={
-              hasRealtime
-                ? () => void turnOverAndCompact.handleCompact()
-                : undefined
-            }
-            onTurnOver={
-              hasRealtime ? handleTriggerTurnOverFromPalette : undefined
-            }
             onChooseAndGrantFolder={() =>
               void shellActions.handleChooseAndGrantFolder()
             }
@@ -806,7 +796,11 @@ function LiveApp() {
   );
 }
 
-export function App() {
+export function App({
+  initialDrafts,
+}: {
+  initialDrafts?: readonly ConversationDraft[];
+} = {}) {
   const liveBridge = useMemo(
     () => (typeof window !== 'undefined' ? window.tinyBunny : undefined),
     [],
@@ -817,7 +811,7 @@ export function App() {
   );
   const storesRef = useRef<AppStores | null>(null);
   if (!storesRef.current) {
-    storesRef.current = createAppStores();
+    storesRef.current = createAppStores(liveBridge?.drafts, initialDrafts);
   }
   const stores = storesRef.current;
 

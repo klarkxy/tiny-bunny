@@ -473,17 +473,20 @@ export async function probeExternalCommand(
   const effectiveEnv = resolveEffectiveProcessEnv(options.env);
   const authInfo = inferProbeAuthStatus(options.backendId, effectiveEnv);
 
+  const buildAbortedProbe = (executable?: string): ExternalWorkerProbe => ({
+    backendId: options.backendId,
+    available: false,
+    healthy: false,
+    authStatus: authInfo.authStatus,
+    supportsDynamicModel: options.supportsDynamicModel,
+    supportsEffort: options.supportsEffort,
+    reason: 'External adapter probe was aborted.',
+    checkedAt,
+    ...(executable ? { resolvedExecutable: executable } : {}),
+  });
+
   if (options.signal?.aborted) {
-    return {
-      backendId: options.backendId,
-      available: false,
-      healthy: false,
-      authStatus: authInfo.authStatus,
-      supportsDynamicModel: options.supportsDynamicModel,
-      supportsEffort: options.supportsEffort,
-      reason: 'External adapter probe was aborted.',
-      checkedAt,
-    };
+    return buildAbortedProbe();
   }
 
   let resolvedExecutable: string | undefined;
@@ -571,15 +574,25 @@ export async function probeExternalCommand(
     };
   }
 
+  if (options.signal?.aborted) {
+    return buildAbortedProbe(resolvedExecutable);
+  }
+
   let version: string | undefined;
   const probeRunId = `probe-${options.backendId.replace(/[^a-z0-9_-]/giu, '-')}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const stdoutRing = new BoundedByteRingBuffer(8 * 1024);
   const timeoutMs = DEFAULT_PROBE_VERSION_TIMEOUT_MS;
   let handle: ManagedProcessHandle | undefined;
+  let cancelPromise: Promise<unknown> | undefined;
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const cancelHandle = (reason: string): Promise<unknown> | undefined => {
+    if (!handle) return undefined;
+    cancelPromise ??= handle.cancel(reason).catch(() => undefined);
+    return cancelPromise;
+  };
   const onAbort = () => {
-    void handle?.cancel('probe_aborted');
+    void cancelHandle('probe_aborted');
   };
   options.signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -597,6 +610,11 @@ export async function probeExternalCommand(
       onStdout: (chunk) => stdoutRing.append(chunk),
     });
 
+    if (options.signal?.aborted) {
+      await cancelHandle('probe_aborted');
+      return buildAbortedProbe(resolvedExecutable);
+    }
+
     const exit = await Promise.race([
       handle.exit,
       new Promise<null>((resolve) => {
@@ -608,8 +626,13 @@ export async function probeExternalCommand(
       }),
     ]);
 
+    if (options.signal?.aborted) {
+      await cancelHandle('probe_aborted');
+      return buildAbortedProbe(resolvedExecutable);
+    }
+
     if (timedOut || exit === null) {
-      await handle.cancel('probe_timeout').catch(() => undefined);
+      await cancelHandle('probe_timeout');
       return {
         backendId: options.backendId,
         available: true,
@@ -652,6 +675,10 @@ export async function probeExternalCommand(
       };
     }
   } catch (error) {
+    if (options.signal?.aborted) {
+      await cancelHandle('probe_aborted');
+      return buildAbortedProbe(resolvedExecutable);
+    }
     return {
       backendId: options.backendId,
       available: false,

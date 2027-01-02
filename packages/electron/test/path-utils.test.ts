@@ -10,13 +10,31 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it, mock } from 'node:test';
-
+import { MainLocalPluginSelectionStore } from '../src/local-plugin-selection-store.ts';
 import {
   canonicalizeExistingRealPath,
   canonicalizePathWithExistingAncestor,
   isSameOrSubpath,
   stripWindowsExtendedPrefix,
 } from '../src/path-utils.ts';
+
+const DIR_LINK_TYPE = process.platform === 'win32' ? 'junction' : 'dir';
+
+function tryCreateFileSymlink(target: string, linkPath: string): boolean {
+  try {
+    symlinkSync(target, linkPath, 'file');
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (
+      process.platform === 'win32' &&
+      (code === 'EPERM' || code === 'EACCES')
+    ) {
+      return false;
+    }
+    throw err;
+  }
+}
 
 function createErrnoError(
   code: string,
@@ -99,7 +117,7 @@ describe('Electron native realpath helpers and local plugin validation', () => {
     writeFileSync(filePath, 'ok\n', 'utf8');
 
     const shortAlias = path.join(canonicalRoot, 'RUNNER~1');
-    symlinkSync(longDir, shortAlias, 'dir');
+    symlinkSync(longDir, shortAlias, DIR_LINK_TYPE);
 
     assert.equal(
       canonicalizeExistingRealPath(path.join(shortAlias, 'sample.txt')),
@@ -145,7 +163,7 @@ describe('Electron native realpath helpers and local plugin validation', () => {
     const longDir = path.join(canonicalRoot, 'RunnerAdmin');
     mkdirSync(longDir, { recursive: true });
     const shortAlias = path.join(canonicalRoot, 'RUNNER~1');
-    symlinkSync(longDir, shortAlias, 'dir');
+    symlinkSync(longDir, shortAlias, DIR_LINK_TYPE);
 
     assert.equal(
       canonicalizePathWithExistingAncestor(
@@ -163,18 +181,7 @@ describe('Electron native realpath helpers and local plugin validation', () => {
     );
   });
 
-  it('MainLocalPluginSelectionStore canonicalizes short/long plugin paths identically and blocks private/symlink escapes', async () => {
-    mock.module('electron', {
-      namedExports: {
-        BrowserWindow: class {},
-        session: {},
-        shell: {},
-      },
-    });
-    const { MainLocalPluginSelectionStore } = await import(
-      '../src/mcp-config-prompt.ts'
-    );
-
+  it('MainLocalPluginSelectionStore canonicalizes short/long plugin paths identically and blocks private/symlink escapes', (t) => {
     const root = mkdtempSync(path.join(tmpdir(), 'tb-electron-plugin-sel-'));
     cleanupDirs.push(root);
     const canonicalRoot = canonicalizeExistingRealPath(root);
@@ -191,7 +198,7 @@ describe('Electron native realpath helpers and local plugin validation', () => {
     );
 
     const shortAlias = path.join(canonicalRoot, 'RUNNER~1');
-    symlinkSync(longDir, shortAlias, 'dir');
+    symlinkSync(longDir, shortAlias, DIR_LINK_TYPE);
 
     const store = new MainLocalPluginSelectionStore();
     const longSel = store.registerSelectedDirectory(
@@ -224,26 +231,51 @@ describe('Electron native realpath helpers and local plugin validation', () => {
       /不能导入核心数据目录内的路径/,
     );
 
-    // Direct symlink plugin directory must be rejected.
+    // Direct symlink/junction plugin directory must be rejected.
     const symlinkPluginDir = path.join(canonicalRoot, 'linked-plugin');
-    symlinkSync(validPluginDir, symlinkPluginDir, 'dir');
+    symlinkSync(validPluginDir, symlinkPluginDir, DIR_LINK_TYPE);
     assert.throws(
       () => store.registerSelectedDirectory(symlinkPluginDir, coreDataDir),
       /不支持直接导入符号链接目录/,
     );
 
-    // Escaping symlink manifest must be rejected (treated as missing valid manifest).
-    const escapingManifestPlugin = path.join(longDir, 'escape-manifest-plugin');
-    mkdirSync(escapingManifestPlugin, { recursive: true });
+    // Escaping manifest via directory junction (.minimax-plugin -> outside dir) must be rejected
+    // (works without elevated symlink privileges on Windows).
+    const escapingJunctionPlugin = path.join(
+      longDir,
+      'escape-junction-manifest-plugin',
+    );
+    mkdirSync(escapingJunctionPlugin, { recursive: true });
     symlinkSync(
-      path.join(validPluginDir, 'plugin.json'),
-      path.join(escapingManifestPlugin, 'plugin.json'),
+      validPluginDir,
+      path.join(escapingJunctionPlugin, '.minimax-plugin'),
+      DIR_LINK_TYPE,
     );
     assert.throws(
       () =>
-        store.registerSelectedDirectory(escapingManifestPlugin, coreDataDir),
+        store.registerSelectedDirectory(escapingJunctionPlugin, coreDataDir),
       /缺少有效的插件清单文件/,
     );
+
+    // Escaping file symlink manifest must be rejected when file symlinks are permitted.
+    const escapingManifestPlugin = path.join(longDir, 'escape-manifest-plugin');
+    mkdirSync(escapingManifestPlugin, { recursive: true });
+    if (
+      tryCreateFileSymlink(
+        path.join(validPluginDir, 'plugin.json'),
+        path.join(escapingManifestPlugin, 'plugin.json'),
+      )
+    ) {
+      assert.throws(
+        () =>
+          store.registerSelectedDirectory(escapingManifestPlugin, coreDataDir),
+        /缺少有效的插件清单文件/,
+      );
+    } else {
+      t.diagnostic(
+        'Skipped file-symlink manifest escape check on unprivileged Windows (EPERM/EACCES); directory-junction escape verified.',
+      );
+    }
 
     // Simulated 8.3 path expanding inside ~/.minimax must be rejected.
     const minimaxAliasPlugin = path.join(canonicalRoot, 'MINIMA~1-plugin');

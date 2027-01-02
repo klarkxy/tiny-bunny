@@ -136,7 +136,7 @@ pnpm run verify:m3-core
 pnpm run verify:m4-core
 ```
 
-3. Run full static + runtime Electron production isolation checks, build Electron verify entrypoints, and run `verify:electron-h5` with `TINY_BUNNY_DATA_DIR` set to a **fresh disposable directory** (on Linux headless environments, wrap Electron commands with `xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24"`).
+3. Run full static + runtime Electron production isolation checks, build Electron verify entrypoints once, and run `verify:electron-h5:prebuilt` with `TINY_BUNNY_DATA_DIR` set to a **fresh disposable directory** (on Linux headless environments, wrap Electron commands with `xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24"`).
 
    > **Linux / Ubuntu 24.04 sandbox prerequisite:** Electron's Chromium sandbox requires unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=0`). In ephemeral CI runners (`.github/workflows/ci.yml`), CI relaxes this sysctl for the job before launching runtime Electron checks. On restricted local Ubuntu 24.04 hosts, do **not** permanently weaken host security policies; if Electron exits during sandbox initialization before reaching argument validation, run the checks in a dedicated container/VM or grant an AppArmor profile scoped to the Electron binary.
 
@@ -146,14 +146,14 @@ xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm run verify
 pnpm run build:electron:verify
 
 H5_DATA_DIR="$(mktemp -d /tmp/tiny-bunny-h5-XXXXXX)"
-TINY_BUNNY_DATA_DIR="$H5_DATA_DIR" xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm run verify:electron-h5
+TINY_BUNNY_DATA_DIR="$H5_DATA_DIR" xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm run verify:electron-h5:prebuilt
 rm -rf "$H5_DATA_DIR"
 ```
 
-4. Unset `TINY_BUNNY_DATA_DIR` and run the M3 and M4 Electron shell suites serially (use a `1920x1080x24` virtual screen on Linux so `repo-xray`'s `1360x900` pop-out window is not clamped):
+4. Unset `TINY_BUNNY_DATA_DIR` and run the M3 and M4 Electron shell suites serially using the prebuilt bundles from step 3 (use a `1920x1080x24` virtual screen on Linux so `repo-xray`'s `1360x900` pop-out window is not clamped). The `:prebuilt` scripts require `pnpm run build:electron:verify` to have been run first; for standalone local runs, the base `verify:electron-h5`, `verify:m3-shell`, and `verify:m4-shell` scripts build their target on demand:
 
 ```sh
 unset MINIMAX_DATA_DIR TINY_BUNNY_DATA_DIR MINIMAX_API_KEY
-xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm run verify:m3-shell
-xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm run verify:m4-shell
+xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm run verify:m3-shell:prebuilt
+xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm run verify:m4-shell:prebuilt
 ```

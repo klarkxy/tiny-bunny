@@ -2,7 +2,7 @@ import { Tooltip as TooltipPrimitive } from 'radix-ui';
 import {
   type ComponentProps,
   type ComponentPropsWithoutRef,
-  type ElementRef,
+  type ComponentRef,
   forwardRef,
 } from 'react';
 import { cn } from '@/lib/utils';
@@ -55,7 +55,7 @@ export function Tooltip({
 }
 
 export const TooltipTrigger = forwardRef<
-  ElementRef<typeof TooltipPrimitive.Trigger>,
+  ComponentRef<typeof TooltipPrimitive.Trigger>,
   ComponentPropsWithoutRef<typeof TooltipPrimitive.Trigger>
 >(function TooltipTrigger({ children, asChild, ...props }, ref) {
   if (!canMountRadixTooltip()) {
@@ -81,7 +81,7 @@ export const TooltipTrigger = forwardRef<
 });
 
 export const TooltipContent = forwardRef<
-  ElementRef<typeof TooltipPrimitive.Content>,
+  ComponentRef<typeof TooltipPrimitive.Content>,
   ComponentPropsWithoutRef<typeof TooltipPrimitive.Content> & {
     readonly container?: PortalTarget;
   }

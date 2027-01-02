@@ -71,7 +71,7 @@ const MIN_HEIGHT = 560;
 const RESIZE_DURATION_MS = 160;
 const RESIZE_STEPS = 10;
 
-const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+const moduleDir = import.meta.dirname;
 
 export interface ShellTraySummary {
   readonly created: boolean;

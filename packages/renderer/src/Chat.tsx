@@ -3,7 +3,6 @@ import type {
   Board,
   ChatMessage,
   CliSlashCommand,
-  CompactionResult,
   DeliveryMode,
   FolderRef,
   InlineCard,
@@ -16,15 +15,14 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import {
   ArrowUp,
-  BookOpen,
   Check,
   ChevronRight,
-  Ellipsis,
+  Cpu,
   FileText,
   Film,
   Folder,
+  History,
   Image,
-  Minimize2,
   Paperclip,
   Square,
   X,
@@ -458,9 +456,8 @@ export interface ComposerProps {
   onStopCurrent?: () => void;
   onStopTask?: (taskId: string) => void;
   onStopAll?: () => void;
-  onCompact?: (
-    customInstructions?: string,
-  ) => Promise<CompactionResult | undefined> | undefined;
+  onOpenHistory?: () => void;
+  onOpenModelSettings?: () => void;
   activeSegmentId?: string;
   turnOverConfirmation?: TurnOverConfirmation;
   onPrepareTurnOver?: () => Promise<TurnOverConfirmation | undefined>;
@@ -511,7 +508,8 @@ export const Composer = memo(function Composer({
   onStopCurrent,
   onStopTask,
   onStopAll,
-  onCompact,
+  onOpenHistory,
+  onOpenModelSettings,
   activeSegmentId,
   turnOverConfirmation,
   onPrepareTurnOver,
@@ -533,11 +531,7 @@ export const Composer = memo(function Composer({
   const [stopMenuOpen, setStopMenuOpen] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
-  const [inlinePanel, setInlinePanel] = useState<'compact' | 'turnover' | null>(
-    null,
-  );
-  const [compactNote, setCompactNote] = useState('');
-  const [compacting, setCompacting] = useState(false);
+  const [inlinePanel, setInlinePanel] = useState<'turnover' | null>(null);
   const [preparingTurnOver, setPreparingTurnOver] = useState(false);
   const [turningOver, setTurningOver] = useState(false);
   const deliverySwitchId = useId();
@@ -545,13 +539,6 @@ export const Composer = memo(function Composer({
   const files = useRef<HTMLInputElement>(null);
   const footerRef = useRef<HTMLElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const compactInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (inlinePanel === 'compact') {
-      compactInputRef.current?.focus();
-    }
-  }, [inlinePanel]);
   const panelOpGuard = useLatestRequest();
   const onCancelTurnOverRef = useRef(onCancelTurnOver);
   onCancelTurnOverRef.current = onCancelTurnOver;
@@ -596,7 +583,7 @@ export const Composer = memo(function Composer({
     (busy || runningTasks.length > 0) &&
     Boolean(onStopCurrent || onStopTask || onStopAll);
   const lifecycleBusy =
-    compacting || preparingTurnOver || turningOver || lifecycleBusyExternal;
+    preparingTurnOver || turningOver || lifecycleBusyExternal;
 
   const validTurnOverConfirmation =
     turnOverConfirmation &&
@@ -679,40 +666,13 @@ export const Composer = memo(function Composer({
     setInlinePanel(null);
   }
 
-  function toggleCompactPanel() {
-    if (lifecycleBusy) return;
-    panelOpGuard.invalidate();
-    if (inlinePanel === 'turnover') {
-      onCancelTurnOver?.();
-    }
-    setInlinePanel((prev) => (prev === 'compact' ? null : 'compact'));
-  }
-
-  async function submitCompact() {
-    if (!onCompact || lifecycleBusy) return;
-    const token = panelOpGuard.next();
-    setCompacting(true);
-    try {
-      await onCompact(compactNote.trim() || undefined);
-      if (token.isCurrent()) {
-        setCompactNote('');
-        setInlinePanel(null);
-      }
-    } finally {
-      setCompacting(false);
-    }
-  }
-
   async function openTurnOverConfirm() {
     if (!onConfirmTurnOver || !onPrepareTurnOver) {
       flip?.();
       return;
     }
     if (lifecycleBusy) return;
-    if (inlinePanel === 'turnover') {
-      closeInlinePanel();
-      return;
-    }
+    if (inlinePanel === 'turnover') return;
     const token = panelOpGuard.next();
     setPreparingTurnOver(true);
     try {
@@ -880,7 +840,7 @@ export const Composer = memo(function Composer({
                   <Button
                     variant="ghost"
                     size="icon-xs"
-                    className="size-5 min-h-5 rounded-full"
+                    className="rounded-full"
                     aria-label={`移除附件 ${att.name}`}
                     onClick={() => onRemoveAttachment(att.id)}
                   >
@@ -901,7 +861,7 @@ export const Composer = memo(function Composer({
                   <Button
                     variant="ghost"
                     size="icon-xs"
-                    className="size-5 min-h-5 rounded-full"
+                    className="rounded-full"
                     aria-label={`移除文件夹 ${folder.name}`}
                     onClick={() => onRemoveFolder(folder.id)}
                   >
@@ -914,55 +874,6 @@ export const Composer = memo(function Composer({
         )}
 
         <MotionPresence initial={false}>
-          {inlinePanel === 'compact' && (
-            <m.div
-              key="inline-compact"
-              className="inline-panel"
-              initial={MOTION_PANEL_INITIAL}
-              animate={MOTION_PANEL_ANIMATE}
-              exit={MOTION_PANEL_EXIT}
-              transition={resolveTransition(MOTION_EASE_OUT)}
-            >
-              <p>压缩上下文会整理较早记录，并保留工具执行脉络。</p>
-              <div className="inline-panel-row">
-                <input
-                  ref={compactInputRef}
-                  type="text"
-                  className="tb-input h-7 text-xs"
-                  aria-label="压缩保留说明"
-                  placeholder="可选：留一句希望保留的重点…"
-                  value={compactNote}
-                  disabled={lifecycleBusy}
-                  onChange={(e) => setCompactNote(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      void submitCompact();
-                    } else if (e.key === 'Escape' && !lifecycleBusy) {
-                      closeInlinePanel();
-                    }
-                  }}
-                />
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={lifecycleBusy}
-                  onClick={closeInlinePanel}
-                >
-                  取消
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={lifecycleBusy}
-                  onClick={() => void submitCompact()}
-                >
-                  {compacting ? '压缩中…' : '开始压缩'}
-                </Button>
-              </div>
-            </m.div>
-          )}
-
           {inlinePanel === 'turnover' && validTurnOverConfirmation && (
             <m.div
               key="inline-turnover"
@@ -972,7 +883,10 @@ export const Composer = memo(function Composer({
               exit={MOTION_PANEL_EXIT}
               transition={resolveTransition(MOTION_EASE_OUT)}
             >
-              <p>翻篇归档只保留你的原话和最终答复，并开启新的一页。</p>
+              <p>
+                {detail ? '应用插件更改会开始新对话。' : '即将开始新对话。'}
+                你仍可在「找以前的对话」中查看原话和最终答复。
+              </p>
               <div className="inline-panel-row justify-end">
                 <Button
                   variant="secondary"
@@ -988,7 +902,7 @@ export const Composer = memo(function Composer({
                   disabled={lifecycleBusy}
                   onClick={() => void submitTurnOver()}
                 >
-                  {turningOver ? '翻篇中…' : '确认翻篇'}
+                  {turningOver ? '正在开始新对话…' : '确认开始新对话'}
                 </Button>
               </div>
             </m.div>
@@ -1016,7 +930,14 @@ export const Composer = memo(function Composer({
             change(e.target.value);
           }}
           onKeyDown={(e) => {
-            if (slashMenuOpen && !e.nativeEvent.isComposing) {
+            // Some IMEs clear isComposing on the keydown that accepts a candidate.
+            if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)
+              return;
+            if (e.key === 'Enter' && e.repeat && !e.shiftKey) {
+              e.preventDefault();
+              return;
+            }
+            if (slashMenuOpen) {
               if (e.key === 'ArrowDown' && filteredSlashCommands.length > 0) {
                 e.preventDefault();
                 setSlashIndex(
@@ -1059,11 +980,7 @@ export const Composer = memo(function Composer({
                 }
               }
             }
-            if (
-              e.key === 'Enter' &&
-              !e.shiftKey &&
-              !e.nativeEvent.isComposing
-            ) {
+            if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
               triggerSend();
             }
@@ -1085,55 +1002,41 @@ export const Composer = memo(function Composer({
           )}
           <Button
             variant="ghost"
-            size="sm"
+            size="icon-sm"
             title="添加附件"
             aria-label="添加附件"
             onClick={() =>
               onPickAttachments ? onPickAttachments() : files.current?.click()
             }
           >
-            <Paperclip className="size-3.5" aria-hidden="true" />
-            <span className="bar-label">附件</span>
+            <Paperclip className="size-4" aria-hidden="true" />
+            <span className="bar-label sr-only">附件</span>
           </Button>
 
-          {(onCompact || onPrepareTurnOver || flip) && (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  title="更多对话操作（压缩上下文 / 翻篇）"
-                  aria-label="更多对话操作"
-                  data-testid="composer-more-btn"
-                  disabled={lifecycleBusy}
-                >
-                  <Ellipsis className="size-4" aria-hidden="true" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent side="top" align="start" className="w-56">
-                <DropdownMenuLabel>对话太长时</DropdownMenuLabel>
-                {onCompact && (
-                  <DropdownMenuItem
-                    data-testid="composer-action-compact"
-                    disabled={lifecycleBusy}
-                    onSelect={toggleCompactPanel}
-                  >
-                    <Minimize2 className="size-3.5" aria-hidden="true" />
-                    <span>压缩上下文</span>
-                  </DropdownMenuItem>
-                )}
-                {(onPrepareTurnOver || flip) && (
-                  <DropdownMenuItem
-                    data-testid="composer-action-turnover"
-                    disabled={lifecycleBusy}
-                    onSelect={() => void openTurnOverConfirm()}
-                  >
-                    <BookOpen className="size-3.5" aria-hidden="true" />
-                    <span>翻篇，开始新一段</span>
-                  </DropdownMenuItem>
-                )}
-              </DropdownMenuContent>
-            </DropdownMenu>
+          {onOpenModelSettings && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              title="选择模型"
+              aria-label="选择模型"
+              data-testid="composer-model-btn"
+              onClick={() => onOpenModelSettings()}
+            >
+              <Cpu className="size-4" aria-hidden="true" />
+            </Button>
+          )}
+
+          {onOpenHistory && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              title="找以前的对话"
+              aria-label="找以前的对话"
+              data-testid="composer-history-btn"
+              onClick={onOpenHistory}
+            >
+              <History className="size-4" aria-hidden="true" />
+            </Button>
           )}
 
           <div className="composer-bar-right">

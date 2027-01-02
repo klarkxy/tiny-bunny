@@ -8,6 +8,8 @@ export interface BunnyShellBridge {
 }
 
 export const IPC_CHANNELS = {
+  draftsLoad: 'tiny-bunny:drafts:load',
+  draftsSave: 'tiny-bunny:drafts:save',
   getSnapshot: 'tiny-bunny:get-snapshot',
   stopAll: 'tiny-bunny:stop-all',
   replyPermission: 'tiny-bunny:reply-permission',

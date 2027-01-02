@@ -1,4 +1,12 @@
-import { KeyRound, LogIn, Plus } from 'lucide-react';
+import {
+  AudioLines,
+  Columns2,
+  FilePenLine,
+  KeyRound,
+  LogIn,
+  type LucideIcon,
+  Plus,
+} from 'lucide-react';
 import { Button } from '@/components/ui/button';
 
 export type FirstLaunchAccountIntent = 'login' | 'api-key' | 'custom-provider';
@@ -21,6 +29,7 @@ export function FirstLaunchCard({
       data-testid="first-launch-card"
       aria-label="首次启动引导"
     >
+      <div className="tb-bunny-welcome" aria-hidden="true" />
       <h2 className="tb-welcome-title">先给 Bunny 接上一个模型</h2>
       <p className="tb-welcome-text">
         接好之后就能直接把活交给它。账号和密钥只保存在这台电脑上。
@@ -88,21 +97,25 @@ export function FirstLaunchCard({
 
 const EMPTY_CHAT_SUGGESTIONS: readonly {
   readonly id: string;
+  readonly icon: LucideIcon;
   readonly label: string;
   readonly prompt: string;
 }[] = [
   {
     id: 'meeting-notes',
+    icon: AudioLines,
     label: '整理会议纪要',
     prompt: '帮我把这份会议录音整理成纪要',
   },
   {
     id: 'compare-quotes',
+    icon: Columns2,
     label: '对比几份报价',
     prompt: '对比一下这三份报价',
   },
   {
     id: 'rewrite-readme',
+    icon: FilePenLine,
     label: '改写 README',
     prompt: '把这个仓库的 README 改得更好读',
   },
@@ -125,6 +138,7 @@ export function EmptyChatWelcome({
       data-testid="empty-chat-welcome"
       aria-label="新对话引导"
     >
+      <div className="tb-bunny-welcome" aria-hidden="true" />
       <h2 className="tb-empty-hello-title">新的一页</h2>
       <p className="tb-empty-hello-sub">说说想做的事，或者把文件拖进来。</p>
       {onSelectSuggestion && (
@@ -132,12 +146,14 @@ export function EmptyChatWelcome({
           {EMPTY_CHAT_SUGGESTIONS.map((item) => (
             <Button
               key={item.id}
-              variant="secondary"
+              variant="ghost"
               size="sm"
-              className="tb-empty-suggest-chip rounded-full font-normal text-muted-foreground hover:text-foreground"
+              title={item.prompt}
+              className="tb-empty-suggest-chip font-normal"
               data-testid={`empty-suggest-${item.id}`}
               onClick={() => onSelectSuggestion(item.prompt)}
             >
+              <item.icon className="size-3.5" aria-hidden="true" />
               {item.label}
             </Button>
           ))}

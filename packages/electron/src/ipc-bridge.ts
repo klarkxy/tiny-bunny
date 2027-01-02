@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
-import type {
-  CorePluginInstallInput,
-  CoreProviderSecretDraft,
-  CoreSkillPreviewInput,
+import {
+  type CorePluginInstallInput,
+  type CoreProviderSecretDraft,
+  type CoreSkillPreviewInput,
+  isColorPalette,
 } from '@tiny-bunny/core-contract';
 
 import type {
@@ -86,6 +87,7 @@ import {
   type IpcMainEvent,
   type IpcMainInvokeEvent,
   ipcMain,
+  safeStorage,
   session,
   shell,
 } from 'electron';
@@ -101,6 +103,7 @@ import {
   type CredentialEditTarget,
   MainCredentialManager,
 } from './credential-prompt.js';
+import { createDraftStore } from './draft-store.js';
 import {
   MainHookConfigManager,
   toCoreHookDefinitionInput,
@@ -134,9 +137,7 @@ export interface IpcBridgeOptions {
   readonly miniAppViewManager?: MiniAppViewManager;
   readonly getMainWindow: () => BrowserWindow | null;
   readonly onLayoutModeChange?: (mode: ShellLayoutMode) => void;
-  readonly onPreferencesChange?: (
-    preferences: Pick<Settings['preferences'], 'theme' | 'keepInTray'>,
-  ) => void;
+  readonly onPreferencesChange?: (preferences: Settings['preferences']) => void;
   /** Override for `TINY_BUNNY_ADVANCED_IPC=1` gating of unmounted IPC handlers. */
   readonly advancedIpcEnabled?: boolean;
 }
@@ -2098,9 +2099,24 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
     return contentsMap;
   };
 
+  const drafts = createDraftStore(coreManager.dataDir, safeStorage);
   const invokeHandlers: Array<
     [string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown]
   > = [
+    [
+      IPC_CHANNELS.draftsLoad,
+      (event) => {
+        assertTrustedSender(event);
+        return drafts.load();
+      },
+    ],
+    [
+      IPC_CHANNELS.draftsSave,
+      (event, entry) => {
+        assertTrustedSender(event);
+        return drafts.save(entry);
+      },
+    ],
     [
       IPC_CHANNELS.getSnapshot,
       (event) => {
@@ -2395,6 +2411,13 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           throw new Error('Invalid settings change payload.');
         }
         const change = rawChange as SettingsChange;
+        if (
+          change.kind === 'preferences' &&
+          change.preferences?.palette !== undefined &&
+          !isColorPalette(change.preferences.palette)
+        ) {
+          throw new Error('Invalid preferences.palette.');
+        }
         if (change.kind === 'grant-folder') {
           const folderId = change.folder?.id;
           const canonicalPath = folderId
@@ -2473,12 +2496,15 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
     ],
     [
       IPC_CHANNELS.realtimeSend,
-      (event, conversationId, input) => {
+      async (event, conversationId, input) => {
         assertTrustedSender(event);
-        return coreManager.sendConversationMessage(
-          assertNonEmptyString(conversationId, 'conversationId'),
+        const id = assertNonEmptyString(conversationId, 'conversationId');
+        const result = await coreManager.sendConversationMessage(
+          id,
           assertSendConversationInput(input),
         );
+        drafts.admit(id, result.requestId);
+        return result;
       },
     ],
     [
@@ -4408,6 +4434,7 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
   ipcMain.on(IPC_CHANNELS.shellLayoutMode, onLayoutMode);
 
   return () => {
+    drafts.dispose();
     for (const [channel] of activeInvokeHandlers) {
       ipcMain.removeHandler(channel);
     }

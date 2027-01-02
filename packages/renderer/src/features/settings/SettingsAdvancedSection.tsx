@@ -108,8 +108,7 @@ export function SettingsAdvancedSection({
 
   return (
     <section data-testid="settings-section-advanced">
-      <h4 className="tb-page-title">高级</h4>
-      <p className="tb-page-lead">一般不需要改。改之前先确认你知道它的作用。</p>
+      <h4 className="sr-only">高级</h4>
 
       {(cliSecurity || hasWorkersBridge || cliExtensions) && (
         <div className="tb-seg mb-4" role="tablist" aria-label="高级设置分组">

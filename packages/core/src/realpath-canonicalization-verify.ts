@@ -5,13 +5,35 @@ import path from 'node:path';
 
 import {
   canonicalizeExistingRealPath,
+  canonicalizeExistingRealPathAsync,
   canonicalizePathWithExistingAncestor,
   stripWindowsExtendedPrefix,
 } from './data-dir.js';
-import { verifyLocalFileBoundary } from './server/artifact-catalog.js';
+import {
+  verifyLocalFileBoundary,
+  verifyLocalFileBoundaryAsync,
+} from './server/artifact-catalog.js';
 import { AttachmentRegistry } from './server/attachment-registry.js';
 import { CliExtensionsService } from './server/cli-extensions-service.js';
 import { HttpError } from './server/validation.js';
+
+const DIR_LINK_TYPE = process.platform === 'win32' ? 'junction' : 'dir';
+
+function tryCreateFileSymlink(target: string, linkPath: string): boolean {
+  try {
+    symlinkSync(target, linkPath, 'file');
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (
+      process.platform === 'win32' &&
+      (code === 'EPERM' || code === 'EACCES')
+    ) {
+      return false;
+    }
+    throw err;
+  }
+}
 
 function createErrnoError(
   code: string,
@@ -116,7 +138,7 @@ export async function verifyRealpathCanonicalization(
   writeFileSync(reportFile, 'hello-artifact\n', 'utf8');
 
   const shortProfileAlias = path.join(canonicalRoot, 'RUNNER~1');
-  symlinkSync(longProfileDir, shortProfileAlias, 'dir');
+  symlinkSync(longProfileDir, shortProfileAlias, DIR_LINK_TYPE);
 
   assert.equal(
     canonicalizeExistingRealPath(
@@ -124,8 +146,14 @@ export async function verifyRealpathCanonicalization(
     ),
     reportFile,
   );
+  assert.equal(
+    await canonicalizeExistingRealPathAsync(
+      path.join(shortProfileAlias, 'workspace', 'report.txt'),
+    ),
+    reportFile,
+  );
 
-  // Missing path must throw ENOENT directly.
+  // Missing path must throw ENOENT directly (sync & async).
   assert.throws(
     () =>
       canonicalizeExistingRealPath(
@@ -133,10 +161,21 @@ export async function verifyRealpathCanonicalization(
       ),
     (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ENOENT',
   );
+  await assert.rejects(
+    () =>
+      canonicalizeExistingRealPathAsync(
+        path.join(workspaceDir, 'does-not-exist.txt'),
+      ),
+    (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ENOENT',
+  );
 
-  // File used as directory must throw ENOTDIR directly.
+  // File used as directory must throw ENOTDIR directly (sync & async).
   assert.throws(
     () => canonicalizeExistingRealPath(path.join(reportFile, 'child.txt')),
+    (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ENOTDIR',
+  );
+  await assert.rejects(
+    () => canonicalizeExistingRealPathAsync(path.join(reportFile, 'child.txt')),
     (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ENOTDIR',
   );
 
@@ -186,21 +225,75 @@ export async function verifyRealpathCanonicalization(
   assert.equal(shortCheck.resolvedPath, longCheck.resolvedPath);
   assert.equal(shortCheck.resolvedPath, reportFile);
 
-  // Symlink escape inside authorized workspace must fail closed.
-  const outsideDir = path.join(canonicalRoot, 'outside-secret');
-  mkdirSync(outsideDir, { recursive: true });
-  const secretFile = path.join(outsideDir, 'secret.txt');
-  writeFileSync(secretFile, 'top-secret\n', 'utf8');
-  const escapingLink = path.join(workspaceDir, 'escape.txt');
-  symlinkSync(secretFile, escapingLink);
-
-  const escapeCheck = verifyLocalFileBoundary(
-    escapingLink,
+  const longCheckAsync = await verifyLocalFileBoundaryAsync(
+    reportFile,
     workspaceDir,
     [workspaceDir],
     workspaceAliases,
   );
-  assert.equal(escapeCheck.fileStatus, 'unavailable');
+  const shortCheckAsync = await verifyLocalFileBoundaryAsync(
+    path.join(shortWorkspaceDir, 'report.txt'),
+    shortWorkspaceDir,
+    [workspaceDir],
+    workspaceAliases,
+  );
+  assert.equal(longCheckAsync.fileStatus, 'available');
+  assert.equal(shortCheckAsync.fileStatus, 'available');
+  assert.equal(shortCheckAsync.resolvedPath, longCheckAsync.resolvedPath);
+  assert.equal(shortCheckAsync.resolvedPath, reportFile);
+
+  // Directory-junction/symlink escape inside authorized workspace must fail closed (sync & async).
+  const outsideDir = path.join(canonicalRoot, 'outside-secret');
+  mkdirSync(outsideDir, { recursive: true });
+  const secretFile = path.join(outsideDir, 'secret.txt');
+  writeFileSync(secretFile, 'top-secret\n', 'utf8');
+
+  const escapingDirLink = path.join(workspaceDir, 'escape-dir');
+  symlinkSync(outsideDir, escapingDirLink, DIR_LINK_TYPE);
+  const escapingDirFile = path.join(escapingDirLink, 'secret.txt');
+  assert.equal(
+    verifyLocalFileBoundary(
+      escapingDirFile,
+      workspaceDir,
+      [workspaceDir],
+      workspaceAliases,
+    ).fileStatus,
+    'unavailable',
+  );
+  assert.equal(
+    (
+      await verifyLocalFileBoundaryAsync(
+        escapingDirFile,
+        workspaceDir,
+        [workspaceDir],
+        workspaceAliases,
+      )
+    ).fileStatus,
+    'unavailable',
+  );
+
+  // File symlink escape inside authorized workspace must fail closed when file symlinks are permitted.
+  const escapingLink = path.join(workspaceDir, 'escape.txt');
+  if (tryCreateFileSymlink(secretFile, escapingLink)) {
+    const escapeCheck = verifyLocalFileBoundary(
+      escapingLink,
+      workspaceDir,
+      [workspaceDir],
+      workspaceAliases,
+    );
+    assert.equal(escapeCheck.fileStatus, 'unavailable');
+    const escapeCheckAsync = await verifyLocalFileBoundaryAsync(
+      escapingLink,
+      workspaceDir,
+      [workspaceDir],
+      workspaceAliases,
+    );
+    assert.equal(escapeCheckAsync.fileStatus, 'unavailable');
+  } else {
+    console.log(
+      '[realpath-verify] Skipping file-symlink artifact escape check on unprivileged Windows (EPERM/EACCES); directory-junction escape verified.',
+    );
+  }
 
   // 4. AttachmentRegistry: short-path and long-path inputs inside managed workspace canonicalize
   // identically and deduplicate, while private paths and symlink escapes are rejected.
@@ -242,12 +335,12 @@ export async function verifyRealpathCanonicalization(
       err.code === 'FORBIDDEN_PATH',
   );
 
-  // Symlink inside managed workspace pointing to dataDir/ipc.json must be rejected.
-  const managedEscapeLink = path.join(managedWs, 'ipc-link.txt');
-  symlinkSync(privateIpcFile, managedEscapeLink);
+  // Directory junction inside managed workspace pointing to dataDir must be rejected.
+  const managedEscapeDir = path.join(managedWs, 'escape-data');
+  symlinkSync(dataDir, managedEscapeDir, DIR_LINK_TYPE);
   assert.throws(
     () =>
-      registry.registerArtifactFile(managedEscapeLink, {
+      registry.registerArtifactFile(path.join(managedEscapeDir, 'ipc.json'), {
         allowedManagedWorkspaceDir: managedWs,
       }),
     (err: unknown) =>
@@ -255,6 +348,25 @@ export async function verifyRealpathCanonicalization(
       err.status === 400 &&
       err.code === 'FORBIDDEN_PATH',
   );
+
+  // File symlink inside managed workspace pointing to dataDir/ipc.json must be rejected when permitted.
+  const managedEscapeLink = path.join(managedWs, 'ipc-link.txt');
+  if (tryCreateFileSymlink(privateIpcFile, managedEscapeLink)) {
+    assert.throws(
+      () =>
+        registry.registerArtifactFile(managedEscapeLink, {
+          allowedManagedWorkspaceDir: managedWs,
+        }),
+      (err: unknown) =>
+        err instanceof HttpError &&
+        err.status === 400 &&
+        err.code === 'FORBIDDEN_PATH',
+    );
+  } else {
+    console.log(
+      '[realpath-verify] Skipping file-symlink attachment escape check on unprivileged Windows (EPERM/EACCES); directory-junction escape verified.',
+    );
+  }
 
   // Missing file must still report ATTACHMENT_NOT_FOUND (ENOENT preserved).
   assert.throws(

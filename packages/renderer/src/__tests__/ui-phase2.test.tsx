@@ -1810,6 +1810,62 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
     });
   });
 
+  it.each(['正在输入', '/usage'])(
+    'leaves IME Enter to the input method and submits %s once on plain Enter',
+    (value) => {
+      const root = createRoot(container as unknown as Element);
+      const send = vi.fn();
+      const execute = vi.fn();
+      act(() => {
+        root.render(
+          <MotionRoot>
+            <Composer
+              value={value}
+              change={() => {}}
+              send={send}
+              detail={false}
+              slashCommands={[
+                {
+                  id: 'builtin:usage',
+                  name: 'usage',
+                  aliases: [],
+                  source: 'builtin',
+                  description: '查看用量',
+                  availability: 'available',
+                },
+              ]}
+              onExecuteSlashCommand={execute}
+            />
+          </MotionRoot>,
+        );
+      });
+      const field = must(
+        findElements(container, (el) => el.tagName === 'TEXTAREA')[0],
+        'composer input',
+      );
+      const enter = (flags: Partial<KeyboardEvent> = {}) =>
+        field.dispatchEvent({
+          type: 'keydown',
+          key: 'Enter',
+          bubbles: true,
+          cancelable: true,
+          ...flags,
+        });
+      act(() => {
+        expect(enter({ isComposing: true })).toBe(true);
+        expect(enter({ isComposing: false, keyCode: 229 })).toBe(true);
+        expect(enter({ shiftKey: true })).toBe(true);
+        expect(enter({ repeat: true })).toBe(false);
+        expect(send).not.toHaveBeenCalled();
+        expect(execute).not.toHaveBeenCalled();
+        expect(enter()).toBe(false);
+      });
+      expect(send).toHaveBeenCalledTimes(value.startsWith('/') ? 0 : 1);
+      expect(execute).toHaveBeenCalledTimes(value.startsWith('/') ? 1 : 0);
+      act(() => root.unmount());
+    },
+  );
+
   it('toggles CommandPalette via Ctrl+K/Cmd+K in desk rail, filters with cmdk keyboard navigation, and preserves local:btw vs skill:btw scoping', () => {
     const portalLayer = doc.createElement('div');
     portalLayer.className = 'tb-portal-layer';

@@ -1,9 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-const root = fileURLToPath(new URL('../', import.meta.url));
+const root = path.resolve(import.meta.dirname, '..');
 const submoduleRelPath = 'vendor/minimax-code';
 const submoduleDir = path.join(root, submoduleRelPath);
 const patchesDir = path.join(root, 'patches/upstream');
