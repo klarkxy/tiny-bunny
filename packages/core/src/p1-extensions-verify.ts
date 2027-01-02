@@ -1956,6 +1956,15 @@ async function runP1ExtensionsVerify(
             ),
           (err: unknown) => err === preAbortReason,
         );
+        await assert.rejects(
+          () =>
+            defaultRemoteSkillDnsLookup(
+              'fcode.example.org',
+              null,
+              preAbortedController.signal,
+            ),
+          (err: unknown) => err === preAbortReason,
+        );
 
         // In-flight abort on defaultRemoteSkillDnsLookup must reject immediately
         // and clean up both the timeout timer and the abort event listener.

@@ -476,7 +476,9 @@ export async function defaultRemoteSkillDnsLookup(
       ? timeoutMsOrSignal
       : REMOTE_SKILL_DNS_TIMEOUT_MS;
   const effectiveSignal =
-    typeof timeoutMsOrSignal === 'number' ? signal : timeoutMsOrSignal;
+    typeof timeoutMsOrSignal === 'number'
+      ? signal
+      : (timeoutMsOrSignal ?? signal);
 
   throwIfAborted(effectiveSignal);
 
