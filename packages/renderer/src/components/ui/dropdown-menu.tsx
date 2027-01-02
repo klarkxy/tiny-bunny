@@ -3,7 +3,7 @@ import { DropdownMenu as DropdownMenuPrimitive } from 'radix-ui';
 import {
   type ComponentProps,
   type ComponentPropsWithoutRef,
-  type ElementRef,
+  type ComponentRef,
   forwardRef,
 } from 'react';
 import { cn } from '@/lib/utils';
@@ -33,7 +33,7 @@ export function DropdownMenuPortal({
 }
 
 export const DropdownMenuTrigger = forwardRef<
-  ElementRef<typeof DropdownMenuPrimitive.Trigger>,
+  ComponentRef<typeof DropdownMenuPrimitive.Trigger>,
   ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Trigger>
 >(function DropdownMenuTrigger(props, ref) {
   return (
@@ -46,7 +46,7 @@ export const DropdownMenuTrigger = forwardRef<
 });
 
 export const DropdownMenuContent = forwardRef<
-  ElementRef<typeof DropdownMenuPrimitive.Content>,
+  ComponentRef<typeof DropdownMenuPrimitive.Content>,
   ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Content> & {
     readonly container?: HTMLElement | null;
   }

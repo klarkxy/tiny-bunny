@@ -12,10 +12,9 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { resolveElectronBinary } from './lib/electron-binary.mjs';
 
-const repoRoot = fileURLToPath(new URL('../', import.meta.url));
+const repoRoot = path.resolve(import.meta.dirname, '..');
 
 function resolveGitShortSha() {
   try {

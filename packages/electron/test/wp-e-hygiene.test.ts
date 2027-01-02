@@ -15,7 +15,6 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
 
 import {
   ADVANCED_IPC_CHANNELS,
@@ -369,7 +368,7 @@ describe('WP-E Electron hygiene (dataDir, two-step turn-over compat, IPC gating,
 
   it('WP-E1: dynamically rejects app repo root and Git repos for Core dataDir, and resolves TINY_BUNNY_DEV_DATA_DIR without hardcoded H:\\ paths', () => {
     // App repo root resolved from this checkout (works in main repo OR any worktree on any OS).
-    const testDir = path.dirname(fileURLToPath(import.meta.url));
+    const testDir = import.meta.dirname;
     const appRepoRoot = path.resolve(testDir, '../../..');
     assert.throws(
       () => assertSafeElectronDataDir(path.join(appRepoRoot, 'some-data')),

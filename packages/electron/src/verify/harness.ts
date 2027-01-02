@@ -1,7 +1,6 @@
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { app, type BrowserWindow, type WebContents } from 'electron';
 
@@ -16,7 +15,7 @@ import {
   type ElectronShellController,
 } from '../shell-runtime.js';
 
-const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+const moduleDir = import.meta.dirname;
 
 const ONLINE_PROVIDER_ENV_KEYS = new Set([
   'MINIMAX_API_KEY',

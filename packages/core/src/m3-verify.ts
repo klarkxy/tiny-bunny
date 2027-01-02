@@ -15,7 +15,6 @@ import http from 'node:http';
 import net from 'node:net';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   canonicalizePluginRoot,
   createMiniAppLoopbackAuthStore,
@@ -653,7 +652,7 @@ function stageIsolatedSamplePackage(
 }
 
 function resolveBundledHostRunnerPath(): string {
-  const here = path.dirname(fileURLToPath(import.meta.url));
+  const here = import.meta.dirname;
   const candidates = [
     path.join(here, 'host-runner.js'),
     path.resolve(here, '../../../dist/core/host-runner.js'),
@@ -2324,8 +2323,7 @@ function parseM3VerifyArgs(argv: readonly string[]): M3VerifyOptions {
 
 const isDirectEntry =
   Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]) ===
-    path.resolve(fileURLToPath(import.meta.url));
+  path.resolve(process.argv[1]) === path.resolve(import.meta.filename);
 
 if (isDirectEntry) {
   const cliOptions = parseM3VerifyArgs(process.argv.slice(2));

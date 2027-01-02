@@ -11,7 +11,7 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import type {
   ExternalBackendId,
   ExternalWorkerTargetSpec,
@@ -141,7 +141,7 @@ function resolveAcpSdkModuleUrl(): string {
       'node_modules/@agentclientprotocol/sdk/dist/v1/stable/acp.js',
     ),
     path.resolve(
-      path.dirname(fileURLToPath(import.meta.url)),
+      import.meta.dirname,
       '../../node_modules/@agentclientprotocol/sdk/dist/v1/stable/acp.js',
     ),
   ];
