@@ -466,81 +466,134 @@ class DnsLookupTimeoutError extends Error {
   }
 }
 
-export async function defaultRemoteSkillDnsLookup(
+type NodeDnsLookupAllCallback = (
   hostname: string,
-  timeoutMsOrSignal: number | AbortSignal | null = REMOTE_SKILL_DNS_TIMEOUT_MS,
-  signal?: AbortSignal | null,
-): Promise<readonly ResolvedSkillHostAddress[]> {
-  const timeoutMs =
-    typeof timeoutMsOrSignal === 'number'
-      ? timeoutMsOrSignal
-      : REMOTE_SKILL_DNS_TIMEOUT_MS;
-  const effectiveSignal =
-    typeof timeoutMsOrSignal === 'number'
-      ? signal
-      : (timeoutMsOrSignal ?? signal);
+  options: { all: true; verbatim: true },
+  callback: (
+    err: NodeJS.ErrnoException | null,
+    addresses: readonly { address: string; family: number }[],
+  ) => void,
+) => void;
 
-  throwIfAborted(effectiveSignal);
+export interface RemoteSkillDnsLookupDeps {
+  readonly lookup?: NodeDnsLookupAllCallback;
+  readonly setTimeout?: typeof globalThis.setTimeout;
+  readonly clearTimeout?: typeof globalThis.clearTimeout;
+}
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onAbort: (() => void) | undefined;
+export interface DefaultRemoteSkillDnsLookup {
+  (
+    hostname: string,
+    signal?: AbortSignal | null,
+  ): Promise<readonly ResolvedSkillHostAddress[]>;
+  (
+    hostname: string,
+    timeoutMs?: number,
+    signal?: AbortSignal | null,
+  ): Promise<readonly ResolvedSkillHostAddress[]>;
+}
 
-  try {
-    return await new Promise<readonly ResolvedSkillHostAddress[]>(
-      (resolve, reject) => {
-        let settled = false;
-        const finish = (fn: () => void): void => {
-          if (settled) return;
-          settled = true;
-          fn();
-        };
+export function createDefaultRemoteSkillDnsLookup(
+  deps: RemoteSkillDnsLookupDeps = {},
+): DefaultRemoteSkillDnsLookup {
+  const lookupImpl: NodeDnsLookupAllCallback =
+    deps.lookup ?? (dnsLookupCallback as unknown as NodeDnsLookupAllCallback);
+  const scheduleTimeout = deps.setTimeout ?? globalThis.setTimeout;
+  const cancelTimeout = deps.clearTimeout ?? globalThis.clearTimeout;
 
-        timer = setTimeout(() => {
-          finish(() => reject(new DnsLookupTimeoutError()));
-        }, timeoutMs);
-        timer.unref?.();
+  function lookup(
+    hostname: string,
+    signal?: AbortSignal | null,
+  ): Promise<readonly ResolvedSkillHostAddress[]>;
+  function lookup(
+    hostname: string,
+    timeoutMs?: number,
+    signal?: AbortSignal | null,
+  ): Promise<readonly ResolvedSkillHostAddress[]>;
+  async function lookup(
+    hostname: string,
+    timeoutMsOrSignal:
+      | number
+      | AbortSignal
+      | null = REMOTE_SKILL_DNS_TIMEOUT_MS,
+    signal?: AbortSignal | null,
+  ): Promise<readonly ResolvedSkillHostAddress[]> {
+    const timeoutMs =
+      typeof timeoutMsOrSignal === 'number'
+        ? timeoutMsOrSignal
+        : REMOTE_SKILL_DNS_TIMEOUT_MS;
+    const effectiveSignal =
+      typeof timeoutMsOrSignal === 'number'
+        ? signal
+        : (timeoutMsOrSignal ?? signal);
 
-        if (effectiveSignal) {
-          onAbort = () => {
-            finish(() => reject(createAbortError(effectiveSignal)));
+    throwIfAborted(effectiveSignal);
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+
+    try {
+      return await new Promise<readonly ResolvedSkillHostAddress[]>(
+        (resolve, reject) => {
+          let settled = false;
+          const finish = (fn: () => void): void => {
+            if (settled) return;
+            settled = true;
+            fn();
           };
-          effectiveSignal.addEventListener('abort', onAbort, { once: true });
-        }
 
-        dnsLookupCallback(
-          hostname,
-          { all: true, verbatim: true },
-          (err, addresses) => {
-            finish(() => {
-              if (err) {
-                reject(err);
-                return;
-              }
-              const list: ResolvedSkillHostAddress[] = [];
-              for (const entry of addresses ?? []) {
-                if (
-                  entry &&
-                  typeof entry.address === 'string' &&
-                  (entry.family === 4 || entry.family === 6)
-                ) {
-                  list.push({ address: entry.address, family: entry.family });
+          timer = scheduleTimeout(() => {
+            finish(() => reject(new DnsLookupTimeoutError()));
+          }, timeoutMs);
+          timer.unref?.();
+
+          if (effectiveSignal) {
+            onAbort = () => {
+              finish(() => reject(createAbortError(effectiveSignal)));
+            };
+            effectiveSignal.addEventListener('abort', onAbort, { once: true });
+          }
+
+          lookupImpl(
+            hostname,
+            { all: true, verbatim: true },
+            (err, addresses) => {
+              finish(() => {
+                if (err) {
+                  reject(err);
+                  return;
                 }
-              }
-              resolve(list);
-            });
-          },
-        );
-      },
-    );
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
-    if (effectiveSignal && onAbort) {
-      effectiveSignal.removeEventListener('abort', onAbort);
+                const list: ResolvedSkillHostAddress[] = [];
+                for (const entry of addresses ?? []) {
+                  if (
+                    entry &&
+                    typeof entry.address === 'string' &&
+                    (entry.family === 4 || entry.family === 6)
+                  ) {
+                    list.push({ address: entry.address, family: entry.family });
+                  }
+                }
+                resolve(list);
+              });
+            },
+          );
+        },
+      );
+    } finally {
+      if (timer !== undefined) {
+        cancelTimeout(timer);
+      }
+      if (effectiveSignal && onAbort) {
+        effectiveSignal.removeEventListener('abort', onAbort);
+      }
     }
   }
+
+  return lookup;
 }
+
+export const defaultRemoteSkillDnsLookup: DefaultRemoteSkillDnsLookup =
+  createDefaultRemoteSkillDnsLookup();
 
 function classifyDnsError(error: unknown): HttpError {
   const code =

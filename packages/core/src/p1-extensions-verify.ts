@@ -43,6 +43,7 @@ import {
   validateRemoteSkillUrl,
 } from './server/cli-extensions-service.js';
 import { type RunningCoreServer, startCoreServer } from './server/index.js';
+import { createDefaultRemoteSkillDnsLookup } from './server/remote-skill-url.js';
 import { HttpError } from './server/validation.js';
 
 interface VerifyCliOptions {
@@ -1960,9 +1961,21 @@ async function runP1ExtensionsVerify(
           () =>
             defaultRemoteSkillDnsLookup(
               'fcode.example.org',
-              null,
+              undefined,
               preAbortedController.signal,
             ),
+          (err: unknown) => err === preAbortReason,
+        );
+        // Runtime defensive fallback for untyped callers passing (host, null, signal)
+        await assert.rejects(
+          () =>
+            (
+              defaultRemoteSkillDnsLookup as unknown as (
+                hostname: string,
+                timeoutMsOrSignal: unknown,
+                signal?: AbortSignal | null,
+              ) => Promise<readonly ResolvedSkillHostAddress[]>
+            )('fcode.example.org', null, preAbortedController.signal),
           (err: unknown) => err === preAbortReason,
         );
 
@@ -1998,31 +2011,44 @@ async function runP1ExtensionsVerify(
 
           const createdTimers: ReturnType<typeof setTimeout>[] = [];
           const clearedTimers: ReturnType<typeof setTimeout>[] = [];
-          const origSetTimeout = globalThis.setTimeout;
-          const origClearTimeout = globalThis.clearTimeout;
-          globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
-            const handle = origSetTimeout(...args);
-            createdTimers.push(handle);
-            return handle;
-          }) as typeof setTimeout;
-          globalThis.clearTimeout = ((
-            handle?: ReturnType<typeof setTimeout>,
-          ) => {
-            if (handle !== undefined) {
-              clearedTimers.push(handle);
-            }
-            return origClearTimeout(handle);
-          }) as typeof clearTimeout;
+          let pendingLookupCallback:
+            | ((
+                err: NodeJS.ErrnoException | null,
+                addresses: readonly { address: string; family: number }[],
+              ) => void)
+            | undefined;
+          let lookupCalls = 0;
+
+          const deterministicDnsLookup = createDefaultRemoteSkillDnsLookup({
+            lookup: (_hostname, _options, callback) => {
+              lookupCalls += 1;
+              pendingLookupCallback = callback;
+            },
+            setTimeout: ((...args: Parameters<typeof setTimeout>) => {
+              const handle = globalThis.setTimeout(...args);
+              createdTimers.push(handle);
+              return handle;
+            }) as typeof setTimeout,
+            clearTimeout: ((handle?: ReturnType<typeof setTimeout>) => {
+              if (handle !== undefined) {
+                clearedTimers.push(handle);
+              }
+              return globalThis.clearTimeout(handle);
+            }) as typeof clearTimeout,
+          });
 
           try {
             const inFlightStartMs = Date.now();
-            const inFlightLookupPromise = defaultRemoteSkillDnsLookup(
+            const inFlightLookupPromise = deterministicDnsLookup(
               'in-flight-abort.invalid',
               signal,
             );
-            // Restore setTimeout immediately after synchronous timer registration
-            globalThis.setTimeout = origSetTimeout;
 
+            assert.equal(
+              lookupCalls,
+              1,
+              'defaultRemoteSkillDnsLookup must invoke underlying lookup once',
+            );
             assert.equal(
               createdTimers.length,
               1,
@@ -2039,6 +2065,10 @@ async function runP1ExtensionsVerify(
               () => inFlightLookupPromise,
               (err: unknown) => err === inFlightDnsReason,
             );
+            // Late DNS settlement after abort must be safely ignored
+            pendingLookupCallback?.(null, [
+              { address: '93.184.216.34', family: 4 },
+            ]);
             assert.ok(
               Date.now() - inFlightStartMs < 1_000,
               'In-flight defaultRemoteSkillDnsLookup abort must reject immediately',
@@ -2055,8 +2085,6 @@ async function runP1ExtensionsVerify(
               'defaultRemoteSkillDnsLookup must remove its abort listener on in-flight abort',
             );
           } finally {
-            globalThis.setTimeout = origSetTimeout;
-            globalThis.clearTimeout = origClearTimeout;
             signal.addEventListener = origAddEventListener;
             signal.removeEventListener = origRemoveEventListener;
           }
